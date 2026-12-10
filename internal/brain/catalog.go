@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -226,31 +227,52 @@ func memoryVersion(ctx context.Context, q queryRower) (int, error) {
 	return v, nil
 }
 func dsn(path, mode string) string {
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	q := u.Query()
+	return dsnForPath(path, mode, runtime.GOOS == "windows")
+}
+
+func dsnForPath(path, mode string, windows bool) string {
+	if windows {
+		path = strings.ReplaceAll(path, `\`, "/")
+		if len(path) >= 3 && path[1] == ':' && path[2] == '/' {
+			path = "/" + path
+		}
+	} else {
+		path = filepath.ToSlash(path)
+	}
+	escapedPath := (&url.URL{Path: path}).EscapedPath()
+	scheme := "file:"
+	if strings.HasPrefix(path, "/") {
+		scheme = "file://"
+	}
+	q := url.Values{}
 	q.Set("mode", mode)
 	q.Set("_busy_timeout", "100")
 	q.Set("_txlock", "immediate")
 	q.Set("_secure_delete", "on")
 	q.Set("_foreign_keys", "on")
-	u.RawQuery = q.Encode()
-	return u.String()
+	return scheme + escapedPath + "?" + q.Encode()
 }
 func privateDir(path string) error {
 	if !filepath.IsAbs(path) {
 		return ErrInvalid
 	}
 	clean := filepath.Clean(path)
-	parts := strings.Split(strings.TrimPrefix(clean, string(filepath.Separator)), string(filepath.Separator))
-	current := string(filepath.Separator)
-	for _, p := range parts {
-		current = filepath.Join(current, p)
-		i, e := os.Lstat(current)
+	volume := filepath.VolumeName(clean) + string(filepath.Separator)
+	root, err := os.OpenRoot(volume)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	for _, part := range strings.Split(strings.TrimPrefix(clean, volume), string(filepath.Separator)) {
+		if part == "" {
+			continue
+		}
+		i, e := root.Lstat(part)
 		if errors.Is(e, os.ErrNotExist) {
-			if e = os.Mkdir(current, 0700); e != nil && !errors.Is(e, os.ErrExist) {
+			if e = root.Mkdir(part, 0700); e != nil && !errors.Is(e, os.ErrExist) {
 				return e
 			}
-			i, e = os.Lstat(current)
+			i, e = root.Lstat(part)
 		}
 		if e != nil {
 			return e
@@ -258,8 +280,19 @@ func privateDir(path string) error {
 		if !i.IsDir() || i.Mode()&os.ModeSymlink != 0 {
 			return boundedio.ErrNonRegular
 		}
+		next, e := root.OpenRoot(part)
+		if e != nil {
+			return e
+		}
+		_ = root.Close()
+		root = next
 	}
-	return os.Chmod(clean, 0700)
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Chmod(0700)
 }
 func (c *Catalog) privateFiles() error {
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {

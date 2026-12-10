@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -95,13 +96,28 @@ CREATE TABLE IF NOT EXISTS brain_worktrees (
 INSERT OR IGNORE INTO brain_workspace_meta(key,value) VALUES('schema_version','1');`
 
 func sqliteDSN(path, mode string) string {
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	q := u.Query()
+	return sqliteDSNForPath(path, mode, runtime.GOOS == "windows")
+}
+
+func sqliteDSNForPath(path, mode string, windows bool) string {
+	if windows {
+		path = strings.ReplaceAll(path, `\`, "/")
+		if len(path) >= 3 && path[1] == ':' && path[2] == '/' {
+			path = "/" + path
+		}
+	} else {
+		path = filepath.ToSlash(path)
+	}
+	escapedPath := (&url.URL{Path: path}).EscapedPath()
+	scheme := "file:"
+	if strings.HasPrefix(path, "/") {
+		scheme = "file://"
+	}
+	q := url.Values{}
 	q.Set("mode", mode)
 	q.Set("_busy_timeout", "100")
 	q.Set("_foreign_keys", "on")
-	u.RawQuery = q.Encode()
-	return u.String()
+	return scheme + escapedPath + "?" + q.Encode()
 }
 
 // privateDirectory walks beneath a pinned filesystem root. Only the final
