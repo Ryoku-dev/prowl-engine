@@ -20,6 +20,7 @@ Go and a C compiler are required. Use the Go version in `go.mod`.
 
 ```sh
 cd /path/to/project
+prowl git status
 prowl init --no-input
 prowl overview
 prowl search "how is authentication validated"
@@ -58,6 +59,11 @@ installed agent does not invoke it. No gateway or background service is required
 Knowledge learning starts automatically after normal workspace setup; there is
 no separate memory initialization. `prowl knowledge init` is only for an optional
 reviewed OKF bundle. See [knowledge](docs/KNOWLEDGE.md) for the distinction.
+
+For agent Git workflows, [Git controls](docs/GIT.md) covers bounded status,
+exact staged-candidate preflights, host-declared task paths, and explicit
+publication gates. These commands need no source index and never mutate Git.
+Agent-facing output stays TOON by default; use `--json` for JSON-parsing scripts.
 
 ## Recovered intelligence work
 

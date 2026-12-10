@@ -1,15 +1,18 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"fmt"
-	"os/exec"
+	"os"
 	"path/filepath"
 	"sort"
-	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/neur0map/prowl/internal/query"
+	"github.com/neur0map/prowl/internal/review"
 )
 
 // ChangedResult maps a working set of git changes to the indexed files each one
@@ -40,28 +43,41 @@ type ChangedImpact struct {
 // changedFiles returns the project files that differ from base (default HEAD),
 // as slash paths relative to the git root. With base HEAD it also includes
 // untracked, non-ignored files, so newly added files are covered.
-func changedFiles(root, base string) ([]string, error) {
-	set := map[string]bool{}
-	collect := func(args ...string) ([]byte, error) {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = root
-		return cmd.Output()
-	}
-	out, err := collect("diff", "--name-only", base)
+func changedFiles(ctx context.Context, root, base string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	handle, err := os.Open(root)
 	if err != nil {
-		return nil, fmt.Errorf("git diff against %q failed (is this a git repo?): %w", base, err)
+		return nil, err
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line != "" {
-			set[filepath.ToSlash(line)] = true
+	defer handle.Close()
+	runner := review.ExecGit{Timeout: 5 * time.Second, WorkspaceRoot: root, WorkspaceHandle: handle}
+	out, err := runner.NameStatus(ctx, root, 1<<20, false, base)
+	if err != nil {
+		return nil, fmt.Errorf("git comparison against %q failed: %w", base, err)
+	}
+	fields := bytes.Split(out, []byte{0})
+	if len(fields) > 0 && len(fields[len(fields)-1]) == 0 {
+		fields = fields[:len(fields)-1]
+	}
+	if len(fields)%2 != 0 {
+		return nil, fmt.Errorf("invalid Git name/status metadata")
+	}
+	set := map[string]bool{}
+	for i := 0; i < len(fields); i += 2 {
+		if len(fields[i]) == 0 || len(fields[i+1]) == 0 {
+			return nil, fmt.Errorf("invalid Git name/status metadata")
 		}
+		set[filepath.ToSlash(string(fields[i+1]))] = true
 	}
 	if base == "HEAD" {
-		if un, err := collect("ls-files", "--others", "--exclude-standard"); err == nil {
-			for _, line := range strings.Split(strings.TrimSpace(string(un)), "\n") {
-				if line != "" {
-					set[filepath.ToSlash(line)] = true
-				}
+		untracked, err := runner.Output(ctx, root, 1<<20, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range bytes.Split(untracked, []byte{0}) {
+			if len(name) > 0 {
+				set[filepath.ToSlash(string(name))] = true
 			}
 		}
 	}
@@ -91,7 +107,7 @@ func newChangedCmd() *cobra.Command {
 			}
 			defer closer()
 
-			files, err := changedFiles(ws.Root, base)
+			files, err := changedFiles(cmd.Context(), ws.Root, base)
 			if err != nil {
 				return err
 			}

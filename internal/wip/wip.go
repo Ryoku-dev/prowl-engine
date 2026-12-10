@@ -10,7 +10,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -20,7 +19,7 @@ import (
 
 	"github.com/neur0map/prowl/internal/boundedio"
 	"github.com/neur0map/prowl/internal/query"
-	"github.com/neur0map/prowl/internal/rootcwd"
+	"github.com/neur0map/prowl/internal/review"
 )
 
 // DefaultMarkers are the unfinished-work tags scanned inside uncommitted files.
@@ -133,7 +132,7 @@ func Investigate(ctx context.Context, root string, indexed map[string]bool, blas
 			return Report{}, fmt.Errorf("project root changed; refresh the index")
 		}
 	}
-	states, err := collectStates(ctx, root, rootFS, opts.ExpectedRoot != nil)
+	states, err := collectStates(ctx, root, rootFS)
 	if err != nil {
 		return Report{}, err
 	}
@@ -204,12 +203,18 @@ func countState(c *Counts, s fileState) {
 
 // collectStates merges staged, unstaged, and untracked git views into one map of
 // project-relative slash paths.
-func collectStates(ctx context.Context, root string, rootFS *os.Root, required bool) (map[string]fileState, error) {
+func collectStates(ctx context.Context, root string, rootFS *os.Root) (map[string]fileState, error) {
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
+	handle, err := rootFS.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer handle.Close()
+	runner := review.ExecGit{Timeout: gitTimeout, WorkspaceRoot: root, WorkspaceHandle: handle}
 	states := map[string]fileState{}
-	applyNameStatus := func(args []string, mark func(*fileState, byte)) error {
-		out, err := gitOutput(ctx, root, rootFS, required, args...)
+	applyNameStatus := func(staged bool, mark func(*fileState, byte)) error {
+		out, err := runner.NameStatus(ctx, root, maxGitOutput, staged, "")
 		if err != nil {
 			return err
 		}
@@ -232,7 +237,7 @@ func collectStates(ctx context.Context, root string, rootFS *os.Root, required b
 		}
 		return nil
 	}
-	if err := applyNameStatus([]string{"diff", "--relative", "--no-renames", "--name-status", "-z", "--cached", "--", "."}, func(s *fileState, code byte) {
+	if err := applyNameStatus(true, func(s *fileState, code byte) {
 		s.staged = true
 		if code == 'D' {
 			s.deleted = true
@@ -240,7 +245,7 @@ func collectStates(ctx context.Context, root string, rootFS *os.Root, required b
 	}); err != nil {
 		return nil, err
 	}
-	if err := applyNameStatus([]string{"diff", "--relative", "--no-renames", "--name-status", "-z", "--", "."}, func(s *fileState, code byte) {
+	if err := applyNameStatus(false, func(s *fileState, code byte) {
 		if code == 'D' {
 			s.deleted = true
 		} else {
@@ -249,7 +254,7 @@ func collectStates(ctx context.Context, root string, rootFS *os.Root, required b
 	}); err != nil {
 		return nil, err
 	}
-	out, err := gitOutput(ctx, root, rootFS, required, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+	out, err := runner.Output(ctx, root, maxGitOutput, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
 	if err != nil {
 		return nil, err
 	}
@@ -310,38 +315,4 @@ func scanMarkers(ctx context.Context, root *os.Root, path string, pattern *regex
 		}
 	}
 	return markers
-}
-
-func gitOutput(ctx context.Context, root string, rootFS *os.Root, required bool, args ...string) ([]byte, error) {
-	command := exec.CommandContext(ctx, "git", args...)
-	closeDir, err := rootcwd.Bind(command, rootFS, root, required)
-	if err != nil {
-		return nil, err
-	}
-	defer closeDir()
-	stdout, err := command.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := command.Start(); err != nil {
-		return nil, err
-	}
-	output := make([]byte, 0, 4096)
-	buf := make([]byte, 4096)
-	for {
-		n, readErr := stdout.Read(buf)
-		output = append(output, buf[:n]...)
-		if int64(len(output)) > maxGitOutput {
-			_ = command.Process.Kill()
-			_ = command.Wait()
-			return nil, fmt.Errorf("git %s output exceeds %d bytes", strings.Join(args, " "), maxGitOutput)
-		}
-		if readErr != nil {
-			break
-		}
-	}
-	if err := command.Wait(); err != nil {
-		return nil, fmt.Errorf("git %s failed (is this a git repo?): %w", strings.Join(args, " "), err)
-	}
-	return output, nil
 }

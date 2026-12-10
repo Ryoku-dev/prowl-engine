@@ -1,0 +1,16 @@
+name: git-preflight
+title: Inspect Git state and preflight an agent action
+description: Read bounded repository-wide status and exact index identities, then check host-declared commit scope or an explicit publication source without mutating Git.
+triggers: [git status, staged changes, partial staging, commit readiness, publish changes, shared worktree, unrelated staged files, merge conflict, rebase]
+requires: [local git repository]
+outputs: [candidate identity, paged status, operation flags, mechanical preflight blockers]
+privacy: local-only; remote freshness and authorization not checked
+read_only: true
+version: "1"
+prompts: []
+resources: []
+tools: []
+commands:
+  - prowl git status
+  - prowl git preflight --action commit --expect <candidate_id> --owned <path>
+  - prowl git preflight --action publish --expect <candidate_id> --source <full_HEAD_oid> --remote <alias> --target refs/heads/<branch>

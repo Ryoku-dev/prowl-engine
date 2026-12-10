@@ -1,11 +1,16 @@
-# Native large-change review: design
+# Native change review
 
-Prowl Agent will gain a native, delegation-first review subsystem for commits,
-branch ranges, and working-tree changes. Prowl will deterministically capture and
-partition a change, retrieve graph-aware repository context, and verify review
-coverage. A host coding agent will perform the semantic review. Prowl will not
-become a hosted reviewer, choose an LLM provider, or claim that deterministic
-coverage validation proves a finding is semantically correct.
+Prowl provides a native review subsystem for commits, branch ranges, and
+working-tree changes. It captures and partitions a change, retrieves bounded
+graph-aware context, and verifies coverage. The host agent performs semantic
+review; deterministic coverage is not proof that a finding is correct.
+
+Before choosing the scope, use `prowl git status`. A workspace plan reviews
+HEAD against final worktree bytes, not the staged index. A committed plan stays
+bound to immutable OIDs even if a branch moves. A complete `review check`
+therefore does not prove the current commit candidate or publication target is
+ready. [Git controls](GIT.md) supplies the separate read-only preflight; review,
+tests, hooks, host authorization, publication, and delivery remain distinct.
 
 The subsystem is mandatory in structured mode when a text change has more than
 300 raw changed lines. This is a strict threshold: 301 additions plus deletions

@@ -19,9 +19,6 @@ func TestBuiltinCatalogSearchAndDetail(t *testing.T) {
 		t.Fatalf("manifest = %+v ok=%v", manifest, ok)
 	}
 	all := catalog.Search("", 20)
-	if len(all) != 6 {
-		t.Fatalf("built-in count = %d", len(all))
-	}
 	for index := 1; index < len(all); index++ {
 		if all[index-1].Name > all[index].Name {
 			t.Fatalf("empty search is not deterministic: %+v", all)

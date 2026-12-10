@@ -54,6 +54,9 @@ func TestChangedCLIE2E(t *testing.T) {
 	if err := os.WriteFile(f, append(data, []byte("\n$new = rgb(010203)\n")...), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, "unindexed.opaque"), []byte{0, 1, 2}, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	run := func(args ...string) string {
 		t.Helper()
@@ -71,12 +74,12 @@ func TestChangedCLIE2E(t *testing.T) {
 	if !strings.Contains(out, "hypr/colors.conf") || !strings.Contains(out, "hypr/hyprland.conf") {
 		t.Fatalf("changed should show colors.conf -> hyprland.conf impact:\n%s", out)
 	}
-	// Default output excludes unindexed files (prowl's own init configs).
-	if strings.Contains(out, ".cursor/mcp.json") {
+	// The fixture owns this binary path; do not depend on detected client configs.
+	if strings.Contains(out, "unindexed.opaque") {
 		t.Fatalf("default changed should omit unindexed files:\n%s", out)
 	}
 	// --all includes them.
-	if all := run("changed", "--all"); !strings.Contains(all, ".cursor/mcp.json") {
+	if all := run("changed", "--all"); !strings.Contains(all, "unindexed.opaque") {
 		t.Fatalf("changed --all should include unindexed files:\n%s", all)
 	}
 }

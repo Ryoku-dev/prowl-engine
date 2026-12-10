@@ -14,6 +14,19 @@ essay. Capture the change with Prowl, fetch one bounded unit at a time, review i
 record its receipt, and only then proceed. Never invent IDs or citations, and
 never summarize omitted units away.
 
+## Establish the candidate and authority
+
+Run `prowl git status` before choosing the review scope. Preserve existing
+work and treat the path list as repository-wide evidence, not authorship.
+Reviewing does not authorize staging, committing, fetching, pushing, merging,
+commenting on GitHub, or closing a PR. Those remain host/user-controlled actions.
+
+A workspace review compares HEAD with final worktree bytes, not the staged
+index. Partial staging can therefore produce a different commit. A committed
+scope remains a valid review of its immutable OIDs even if a branch later moves;
+it is not a readiness check for the branch's current tip or a push destination.
+Use the returned exact identities and do not silently broaden or switch scope.
+
 ## Route and capture
 
 Start with the native plan command whose complete syntax is
@@ -113,3 +126,10 @@ locations, verifier data, recommendation consistency, and -- in structured mode
 -- exact unit and audit coverage all validate. If coverage cannot be completed,
 report that fact explicitly; never convert missing work into a summary or an
 approval.
+
+Passing `review check` establishes this report's validity, not test execution or
+permission to publish. If asked to commit or publish, first review the exact
+candidate and follow `prowl-change-safety` for a fresh `prowl git preflight`.
+The standard-index path check cannot prove shared-file hunk ownership or inspect
+a host's private commit index. Local upstream refs do not prove current remote
+state. Verify the authorized host operation before reporting delivery.

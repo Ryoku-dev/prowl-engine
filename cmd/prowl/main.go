@@ -45,6 +45,8 @@ questions about it from a cited index, over the CLI, MCP, and LSP.
 Agent quickstart (TOON output is token-lean; add --json for machine parsing):
   prowl init                                      index and configure the current project
   prowl agent boot                                discover capabilities and scoped memory
+  prowl git status                                inspect repository-wide Git state without indexing
+  prowl git preflight --help                       check exact commit/publication candidates; no writes
   prowl context search "<question>"                retrieve code and knowledge within a wire budget
   prowl batch --requests '<json>'                  share one budget across related read-only queries
   prowl learn recall "<question>"                  recover earlier observations and lessons

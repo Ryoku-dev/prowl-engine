@@ -34,6 +34,7 @@ const SKILL_RULES: ReadonlyArray<{ name: string; matches: readonly RegExp[] }> =
       /\b(fix|debug|implement|add|edit|change|modify|refactor|rename|delete|remove)\b.{0,80}\b(bug|feature|code|symbol|function|method|class|component|file|package|api|behavior|behaviour)\b/i,
       /\b(fix|debug|implement|add|edit|change|modify|refactor|rename|delete|remove)\b.{0,80}\b(where|locate|implemented|defined)\b/i,
       /\b(commit|pull request|open a pr|before (i|we) change)\b/i,
+      /\b(stage|staging|push|publish|merge|rebase|cherry.pick|worktree|resolve.{0,16}conflicts?)\b/i,
     ],
   },
   {

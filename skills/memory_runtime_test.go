@@ -62,6 +62,9 @@ await emit("before_agent_start",{prompt:"correction: Use sqlite_fts5 for this pr
 const end={messages:[{role:"assistant",stopReason:"stop",content:[{type:"text",text:"Cache investigation remains in progress."}]}]};
 await emit("agent_end",end);const after=count().length;await emit("agent_end",end);assert.equal(count().length,after);assert.equal(count().at(-1).kind,"handoff");
 const input={toolName:"bash",input:{command:"large output"},content:[{type:"text",text:"x".repeat(20000)}],isError:false};
+const {relevantProwlSkills}=await import("./extensions/prowl-routing.ts");
+assert(relevantProwlSkills("Preflight the staged commit before we push").includes("prowl-change-safety"));
+assert(relevantProwlSkills("Resolve merge conflicts before rebasing").includes("prowl-change-safety"));
 const unchanged=await emit("tool_result",input);assert(unchanged.every(v=>!v?.content&&!v?.isError));
 await emit("session_clear",{});await emit("before_agent_start",{prompt:"Where is CachePolicy defined?",reason:"prompt"});
 console.log("native lifecycle, deduplication, observed outcomes, and permission boundaries passed");
