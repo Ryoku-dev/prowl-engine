@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { createProwlMemory } from "../lib/prowl-memory.ts";
 
 // This extension keeps the routing rule close to the turn that needs it. OMP's
 // global skill catalogue can be large, so a short request-scoped reminder is
@@ -443,18 +444,23 @@ export function isBroadStructuralSearch(
 
 export default function prowlRouting(pi: ExtensionAPI) {
   let structuralTurn = false;
+  let advised = false;
+  const memory = createProwlMemory(pi);
 
-  pi.on("before_agent_start", async (event) => {
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (event.reason === "revive") return;
+    advised = false;
     const skills = relevantProwlSkills(event.prompt);
     structuralTurn = skills.includes("code-search");
-    if (skills.length === 0) return;
+    const discovery = await memory.before(event.prompt, ctx, structuralTurn);
+    if (skills.length === 0 && !discovery) return;
 
     const skillList = skills.map((name) => `\`skill://${name}\``).join(", ");
     const routing = structuralTurn ? ` ${ROUTING_REMINDER}` : "";
     return {
       message: {
         customType: "prowl-skill-routing",
-        content: `Relevant installed Prowl skill${skills.length === 1 ? "" : "s"}: ${skillList}. Read matching skills before acting.${routing}`,
+        content: `${skills.length ? `Relevant installed Prowl skill${skills.length === 1 ? "" : "s"}: ${skillList}. Read matching skills before acting.${routing}` : ""}${discovery ? ` ${discovery}` : ""}`,
         display: false,
         attribution: "agent",
       },
@@ -462,15 +468,15 @@ export default function prowlRouting(pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", async (event) => {
-    if (!structuralTurn) return;
+    if (!structuralTurn || advised) return;
     const input = event.input as Record<string, unknown>;
     if (!isBroadStructuralSearch(event.toolName, input)) return;
+    advised = true;
     return {
-      block: true,
-      reason:
+      additionalContext:
         "This turn asks a structural repository question. " +
         ROUTING_REMINDER +
-        " Retry with the matching Prowl command rather than a repository-wide scan.",
+        " This is routing advice, not a permission override; explicit literal searches remain valid.",
     };
   });
 }

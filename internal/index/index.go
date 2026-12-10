@@ -2,23 +2,29 @@ package index
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/neur0map/prowl/internal/boundedio"
+	"github.com/neur0map/prowl/internal/gomod"
 	"github.com/neur0map/prowl/internal/graph"
 	"github.com/neur0map/prowl/internal/parse"
 	"github.com/neur0map/prowl/internal/parse/extract"
 	"github.com/neur0map/prowl/internal/redact"
+	"github.com/neur0map/prowl/internal/sourcefilter"
 	"github.com/neur0map/prowl/internal/store"
 )
 
@@ -40,8 +46,9 @@ type Summary struct {
 // index. An empty language list, or one containing "auto", enables every
 // supported parser. Explicit lists use the canonical IDs returned by parse.Detect.
 type Options struct {
-	Ignore    []string
-	Languages []string
+	Ignore       []string
+	Languages    []string
+	ExpectedRoot os.FileInfo
 }
 
 type Progress struct {
@@ -85,7 +92,26 @@ func indexWithOptions(ctx context.Context, s *store.Store, root string, opt Opti
 	if err := reportProgress("walking", 0); err != nil {
 		return sum, err
 	}
-	rels, err := WalkContext(ctx, root, opt.Ignore)
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return sum, err
+	}
+	if !rootInfo.IsDir() {
+		return sum, fmt.Errorf("project root is not a directory")
+	}
+	rootDir, err := os.OpenRoot(root)
+	if err != nil {
+		return sum, err
+	}
+	defer rootDir.Close()
+	pinnedInfo, err := rootDir.Stat(".")
+	if err != nil {
+		return sum, err
+	}
+	if !os.SameFile(rootInfo, pinnedInfo) || (opt.ExpectedRoot != nil && !os.SameFile(opt.ExpectedRoot, pinnedInfo)) {
+		return sum, ErrSourcesChanged
+	}
+	rels, err := walkPinnedContext(ctx, rootDir, opt.Ignore)
 	if err != nil {
 		return sum, err
 	}
@@ -146,7 +172,7 @@ func indexWithOptions(ctx context.Context, s *store.Store, root string, opt Opti
 			}
 			go func(rel string, ch chan fileParse) {
 				defer func() { <-sem }()
-				ch <- parseFile(root, rel, opt, force, known)
+				ch <- parseFile(rootDir, rel, opt, force, known)
 			}(rel, ch)
 		}
 	}()
@@ -195,7 +221,7 @@ func indexWithOptions(ctx context.Context, s *store.Store, root string, opt Opti
 			drain()
 			return sum, err
 		}
-		if err := s.ReplaceFileGraph(fid, syms, ress, edges, chunks); err != nil {
+		if err := s.ReplaceFileGraph(fid, syms, ress, edges, chunks, fp.res.GoPackage, fp.goConstraint); err != nil {
 			drain()
 			return sum, err
 		}
@@ -228,15 +254,34 @@ func indexWithOptions(ctx context.Context, s *store.Store, root string, opt Opti
 
 	// Record package/module metadata before resolution. A generation cannot be
 	// marked complete if any of these writes fails.
+	modules, err := indexedGoModules(ctx, rootDir, rels)
+	if err != nil {
+		return sum, err
+	}
+	buildContext, err := indexedGoBuildContextRoot(ctx, root, rootDir, rels)
+	if err != nil {
+		return sum, err
+	}
+	encodedBuildContext, err := json.Marshal(buildContext)
+	if err != nil {
+		return sum, err
+	}
+	encodedModules, err := json.Marshal(modules)
+	if err != nil {
+		return sum, err
+	}
 	metadata := []struct {
 		key   string
 		value func() string
 	}{
-		{key: "go_module", value: func() string { return goModulePath(root) }},
-		{key: "rust_crates", value: func() string { return rustCrates(root, all) }},
-		{key: "ts_packages", value: func() string { return tsPackages(root, all) }},
-		{key: "dart_packages", value: func() string { return dartPackages(root, all) }},
-		{key: "ts_aliases", value: func() string { return tsAliases(root, all) }},
+		{key: "go_module", value: func() string { return modules["."] }},
+		{key: "go_modules", value: func() string { return string(encodedModules) }},
+		{key: "go_build_context", value: func() string { return string(encodedBuildContext) }},
+		{key: "go_work_mode", value: func() string { return goWorkspaceModeRoot(root, rootDir) }},
+		{key: "rust_crates", value: func() string { return rustCrates(rootDir, all) }},
+		{key: "ts_packages", value: func() string { return tsPackages(rootDir, all) }},
+		{key: "dart_packages", value: func() string { return dartPackages(rootDir, all) }},
+		{key: "ts_aliases", value: func() string { return tsAliases(rootDir, all) }},
 	}
 	for _, item := range metadata {
 		if err := ctx.Err(); err != nil {
@@ -252,7 +297,10 @@ func indexWithOptions(ctx context.Context, s *store.Store, root string, opt Opti
 	if err := reportProgress("resolving", 95); err != nil {
 		return sum, err
 	}
-	if err := graph.Resolve(s); err != nil {
+	if err := s.ResolveGoReceiverParents(); err != nil {
+		return sum, err
+	}
+	if err := graph.ResolveAtPinnedRoot(s, root, rootDir); err != nil {
 		return sum, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -268,6 +316,10 @@ func indexWithOptions(ctx context.Context, s *store.Store, root string, opt Opti
 	if err := s.SetMeta("index_version", ver); err != nil {
 		return sum, err
 	}
+	currentRoot, err := os.Stat(root)
+	if err != nil || !os.SameFile(rootInfo, currentRoot) {
+		return sum, ErrSourcesChanged
+	}
 	if err := s.SetMeta("index_state", "complete"); err != nil {
 		return sum, err
 	}
@@ -277,37 +329,94 @@ func indexWithOptions(ctx context.Context, s *store.Store, root string, opt Opti
 	return sum, nil
 }
 
+func goWorkspaceMode(root string) string {
+	pinned, err := os.OpenRoot(root)
+	if err != nil {
+		return "auto-parent"
+	}
+	defer pinned.Close()
+	return goWorkspaceModeRoot(root, pinned)
+}
+
+func goWorkspaceModeRoot(root string, pinned *os.Root) string {
+	workspace := os.Getenv("GOWORK")
+	switch workspace {
+	case "", "auto":
+		root, err := filepath.Abs(root)
+		if err != nil {
+			return "auto-parent"
+		}
+		if _, err := pinned.Stat("go.work"); err == nil || !os.IsNotExist(err) {
+			return "auto-parent"
+		}
+		for dir := filepath.Dir(root); dir != root; dir = filepath.Dir(dir) {
+			if _, err := os.Stat(filepath.Join(dir, "go.work")); err == nil || !os.IsNotExist(err) {
+				return "auto-parent"
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+		}
+		return "auto"
+	case "off":
+		return "off"
+	default:
+		if !filepath.IsAbs(workspace) || filepath.Base(workspace) != "go.work" {
+			return "other"
+		}
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			return "other"
+		}
+		rel, err := filepath.Rel(absRoot, filepath.Clean(workspace))
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "other"
+		}
+		return "work:" + filepath.ToSlash(rel)
+	}
+}
+
 // fileParse carries one file's parse result from a worker to the serial DB
 // writer. detected marks a supported, non-empty source (counts as Indexed);
 // changed marks a content-hash difference that must be written; hasExt marks a
 // registered extractor, so res is meaningful.
 type fileParse struct {
-	rel      string
-	detected bool
-	changed  bool
-	hasExt   bool
-	lang     string
-	hash     string
-	size     int64
-	mtime    int64
-	res      extract.Result
-	err      error
+	rel          string
+	detected     bool
+	changed      bool
+	hasExt       bool
+	lang         string
+	hash         string
+	size         int64
+	mtime        int64
+	res          extract.Result
+	goConstraint string
+	err          error
 }
 
 // parseFile performs one file's read, generated-content stripping, language
 // detection, hashing, and (when changed) tree-sitter extraction. It does no
 // database access -- the skip decision uses the pre-loaded hash map -- so it is
 // safe to run concurrently: parse.Parse builds a fresh parser per call.
-func parseFile(root, rel string, opt Options, force bool, known map[string]string) fileParse {
+func parseFile(root *os.Root, rel string, opt Options, force bool, known map[string]string) fileParse {
 	if isGeneratedArtifact(rel) {
 		return fileParse{rel: rel} // lockfile / minified bundle: skip before reading
 	}
-	full := filepath.Join(root, filepath.FromSlash(rel))
-	data, err := os.ReadFile(full)
+	file, err := boundedio.OpenRegular(root, filepath.FromSlash(rel))
 	if err != nil {
-		return fileParse{rel: rel, err: fmt.Errorf("%w: read indexed source %s: %v", ErrSourcesChanged, rel, err)}
+		return fileParse{rel: rel, err: fmt.Errorf("%w: open indexed source %s: %w", ErrSourcesChanged, rel, err)}
 	}
-	data = stripGeneratedContent(rel, data)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return fileParse{rel: rel, err: fmt.Errorf("%w: stat indexed source %s: %w", ErrSourcesChanged, rel, err)}
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return fileParse{rel: rel, err: fmt.Errorf("%w: read indexed source %s: %w", ErrSourcesChanged, rel, err)}
+	}
+	data = sourcefilter.Canonical(rel, data)
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return fileParse{rel: rel}
 	}
@@ -335,6 +444,9 @@ func parseFile(root, rel string, opt Options, force bool, known map[string]strin
 	}
 	fp.hasExt = true
 	res, _ := ex.Extract(data)
+	if lang == "go" {
+		fp.goConstraint = goReceiverConstraint(rel, data)
+	}
 	if lang == "qml" {
 		b := filepath.Base(rel)
 		res.Symbols = append(res.Symbols, extract.Symbol{
@@ -348,9 +460,7 @@ func parseFile(root, rel string, opt Options, force bool, known map[string]strin
 	if len(res.Symbols) > 0 {
 		extract.PopulateDocs(strings.Split(string(data), "\n"), res.Symbols)
 	}
-	if info, err := os.Stat(full); err == nil {
-		fp.mtime = info.ModTime().Unix()
-	}
+	fp.mtime = info.ModTime().Unix()
 	fp.res = res
 	return fp
 }
@@ -400,91 +510,47 @@ func languageAllowed(lang string, configured []string) bool {
 	return false
 }
 
-func stripGeneratedContent(rel string, data []byte) []byte {
-	// prowl-installed agent skills live at <harness>/skills/<name>/SKILL.md and
-	// are entirely prowl-authored guidance, not project source, so they never
-	// belong in the code index (same reasoning as the generated AGENTS.md block).
-	if isInstalledSkillPath(rel) {
-		return nil
-	}
-	if !strings.EqualFold(filepath.Base(rel), "AGENTS.md") {
-		return data
-	}
-	// Both the guidance block and the auto-generated map block are prowl-authored,
-	// so a purely-generated AGENTS.md strips to empty and is skipped by the caller.
-	markers := [][2]string{
-		{"<!-- prowl-agent -->", "<!-- /prowl-agent -->"},
-		{"<!-- prowl-agent:map -->", "<!-- /prowl-agent:map -->"},
-	}
-	content := string(data)
-	for _, m := range markers {
-		for {
-			start := strings.Index(content, m[0])
-			if start < 0 {
-				break
-			}
-			endRel := strings.Index(content[start:], m[1])
-			if endRel < 0 {
-				break
-			}
-			end := start + endRel + len(m[1])
-			content = content[:start] + content[end:]
-		}
-	}
-	return []byte(strings.TrimSpace(content))
-}
-
-// isInstalledSkillPath reports whether rel is a prowl-installed agent skill:
-// a SKILL.md inside a "skills" directory that sits under a harness config dir
-// (a path segment beginning with "."). A user's own docs/skills/x/SKILL.md is
-// left indexed because its "skills" parent is not a dotted harness dir.
-func isInstalledSkillPath(rel string) bool {
-	if !strings.EqualFold(filepath.Base(rel), "SKILL.md") {
-		return false
-	}
-	segments := strings.Split(filepath.ToSlash(rel), "/")
-	for i := 1; i < len(segments); i++ {
-		if segments[i] == "skills" && strings.HasPrefix(segments[i-1], ".") {
-			return true
-		}
-	}
-	return false
-}
-
-// Version returns the indexing-logic version (the binary's VCS revision). The
-// CLI compares it against the stored value to force a re-index after a prowl
-// upgrade even when the file fingerprint is unchanged.
+// Version identifies the worker executable so upgrades invalidate derived data.
 func Version() string { return indexVersion() }
 
-// indexVersion identifies the extraction/resolution logic the index was built
-// with, from the binary's VCS revision. When it changes (a binary upgrade), Index
-// forces a full re-parse so extractor and resolver fixes take effect, instead of
-// incremental hashing skipping unchanged files and serving stale data.
-func indexVersion() string {
-	if bi, ok := debug.ReadBuildInfo(); ok {
-		var rev, modified string
-		for _, s := range bi.Settings {
-			switch s.Key {
-			case "vcs.revision":
-				rev = s.Value
-			case "vcs.modified":
-				modified = s.Value
-			}
-		}
-		// A clean release build is identified by its commit. A dirty build shares
-		// that commit across edits, so fall through to the binary mtime below.
-		if rev != "" && modified != "true" {
-			return rev
+// The release build injects a unique identity into the executable itself. Unlike
+// a pathname, this remains attached to the worker that was actually started.
+var buildIdentity string
+
+var indexVersion = sync.OnceValue(func() string {
+	var nonce [16]byte
+	processID := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	if _, err := rand.Read(nonce[:]); err == nil {
+		processID = fmt.Sprintf("%x", nonce)
+	}
+	return platformIndexVersion(runtime.GOOS, buildIdentity, processID, binaryIndexVersion)
+})
+
+func platformIndexVersion(platform, build, processID string, read func(string) (string, error)) string {
+	if build != "" {
+		return "build-" + build
+	}
+	// On Linux procfs refers to the running inode even after path replacement.
+	if platform == "linux" {
+		if version, err := read("/proc/self/exe"); err == nil {
+			return version
 		}
 	}
-	// Dev or dirty build: key off the binary's own mtime so each rebuild forces a
-	// full reparse instead of reusing an index made by different extractor logic.
-	if exe, err := os.Executable(); err == nil {
-		if fi, err := os.Stat(exe); err == nil {
-			return "dev-" + strconv.FormatInt(fi.ModTime().UnixNano(), 10)
-		}
+	// An unstamped executable cannot safely identify its running image by path.
+	return "process-" + processID
+}
+
+func binaryIndexVersion(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
 	}
-	return "dev"
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("sha256-%x", hash.Sum(nil)), nil
 }
 
 // mapResult converts an extract.Result into store rows, masking every
@@ -505,7 +571,7 @@ func mapResult(r extract.Result) ([]store.Symbol, []store.Resource, []store.RawE
 	for i, s := range r.Symbols {
 		sig, _ := redact.Text(s.Signature)
 		doc, _ := redact.Text(s.Doc)
-		syms[i] = store.Symbol{Name: s.Name, Kind: s.Kind, Signature: sig, Doc: doc, StartLine: s.StartLine, EndLine: s.EndLine, ParentName: s.Parent, Complexity: s.Complexity}
+		syms[i] = store.Symbol{Name: s.Name, Kind: s.Kind, Signature: sig, Doc: doc, StartLine: s.StartLine, EndLine: s.EndLine, ParentName: s.Parent, NameOffset: s.NameOffset, ParentOffset: s.ParentOffset, Complexity: s.Complexity, GoReceiver: s.GoReceiver}
 	}
 	ress := make([]store.Resource, len(r.Resources))
 	for i, rs := range r.Resources {
@@ -529,19 +595,40 @@ func mapResult(r extract.Result) ([]store.Symbol, []store.Resource, []store.RawE
 	return syms, ress, edges, chunks, redacted
 }
 
-// goModulePath returns the module path declared in go.mod at root, or "" when
-// there is no go.mod. Used to resolve in-module Go imports to package files.
-func goModulePath(root string) string {
-	data, err := os.ReadFile(filepath.Join(root, "go.mod"))
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "module "); ok {
-			return strings.TrimSpace(rest)
+func indexedGoModules(ctx context.Context, dir *os.Root, rels []string) (gomod.Modules, error) {
+	modules := gomod.Modules{}
+	for _, rel := range rels {
+		if path.Base(rel) != "go.mod" {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		moduleDir := path.Dir(rel)
+		modules[moduleDir] = ""
+		file, err := boundedio.OpenRegular(dir, rel)
+		if err != nil {
+			continue
+		}
+		data, readErr := boundedio.ReadAllContext(ctx, file, 1<<20)
+		file.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if readErr == nil {
+			modules[moduleDir] = gomod.ParseModule(data)
 		}
 	}
-	return ""
+	return modules, nil
+}
+
+func readPinnedManifest(root *os.Root, rel string) ([]byte, error) {
+	file, err := boundedio.OpenRegular(root, filepath.FromSlash(rel))
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(file)
 }
 
 // rustCrates maps each workspace crate's import name (its Cargo.toml [package]
@@ -549,13 +636,13 @@ func goModulePath(root string) string {
 // `use other_crate::...` across a Cargo workspace. Returns a JSON object string,
 // or "" when there are no crates. Reads from the indexed file list (Cargo.toml
 // entries) so it costs no extra walk.
-func rustCrates(root string, files []store.File) string {
+func rustCrates(root *os.Root, files []store.File) string {
 	crates := map[string]string{}
 	for _, f := range files {
 		if filepath.Base(f.RelPath) != "Cargo.toml" {
 			continue
 		}
-		name := cargoPackageName(filepath.Join(root, filepath.FromSlash(f.RelPath)))
+		name := cargoPackageNameRoot(root, f.RelPath)
 		if name == "" {
 			continue
 		}
@@ -578,8 +665,8 @@ func rustCrates(root string, files []store.File) string {
 
 // cargoPackageName returns the [package] name from a Cargo.toml, or "" (e.g. a
 // virtual workspace manifest with no [package]).
-func cargoPackageName(path string) string {
-	data, err := os.ReadFile(path)
+func cargoPackageNameRoot(root *os.Root, rel string) string {
+	data, err := readPinnedManifest(root, rel)
 	if err != nil {
 		return ""
 	}
@@ -607,13 +694,13 @@ func cargoPackageName(path string) string {
 // string, or "" when no named packages exist. node_modules is gitignored, so
 // only first-party workspace packages are indexed. Reads from the indexed file
 // list (package.json entries) so it costs no extra walk.
-func tsPackages(root string, files []store.File) string {
+func tsPackages(root *os.Root, files []store.File) string {
 	pkgs := map[string]string{}
 	for _, f := range files {
 		if filepath.Base(f.RelPath) != "package.json" {
 			continue
 		}
-		name := packageJSONName(filepath.Join(root, filepath.FromSlash(f.RelPath)))
+		name := packageJSONNameRoot(root, f.RelPath)
 		if name == "" {
 			continue
 		}
@@ -631,8 +718,8 @@ func tsPackages(root string, files []store.File) string {
 
 // packageJSONName returns the "name" field of a package.json, or "" (e.g. a
 // private root manifest with no name).
-func packageJSONName(path string) string {
-	data, err := os.ReadFile(path)
+func packageJSONNameRoot(root *os.Root, rel string) string {
+	data, err := readPinnedManifest(root, rel)
 	if err != nil {
 		return ""
 	}
@@ -649,13 +736,13 @@ func packageJSONName(path string) string {
 // to its repo-relative directory, so the resolver can link a `package:<name>/x`
 // import to that package's lib/ source. Returns a JSON object string, or "" when
 // no pubspec is present. Covers single-package apps and melos-style monorepos.
-func dartPackages(root string, files []store.File) string {
+func dartPackages(root *os.Root, files []store.File) string {
 	pkgs := map[string]string{}
 	for _, f := range files {
 		if filepath.Base(f.RelPath) != "pubspec.yaml" {
 			continue
 		}
-		name := pubspecName(filepath.Join(root, filepath.FromSlash(f.RelPath)))
+		name := pubspecNameRoot(root, f.RelPath)
 		if name == "" {
 			continue
 		}
@@ -672,8 +759,8 @@ func dartPackages(root string, files []store.File) string {
 }
 
 // pubspecName returns the top-level `name:` field of a pubspec.yaml, or "".
-func pubspecName(path string) string {
-	data, err := os.ReadFile(path)
+func pubspecNameRoot(root *os.Root, rel string) string {
+	data, err := readPinnedManifest(root, rel)
 	if err != nil {
 		return ""
 	}
@@ -691,7 +778,7 @@ func pubspecName(path string) string {
 // repo-relative directory prefix (resolved against baseUrl), scoped to the
 // config's directory so a monorepo's per-package aliases stay correct. Returns a
 // JSON array string, or "" when no aliases are found.
-func tsAliases(root string, files []store.File) string {
+func tsAliases(root *os.Root, files []store.File) string {
 	type cfg struct {
 		Dir     string              `json:"dir"`
 		Aliases map[string][]string `json:"aliases"`
@@ -702,7 +789,7 @@ func tsAliases(root string, files []store.File) string {
 			continue
 		}
 		dir := filepath.ToSlash(filepath.Dir(f.RelPath))
-		aliases := tsConfigPaths(filepath.Join(root, filepath.FromSlash(f.RelPath)), dir)
+		aliases := tsConfigPathsRoot(root, f.RelPath, dir)
 		if len(aliases) > 0 {
 			out = append(out, cfg{Dir: dir, Aliases: aliases})
 		}
@@ -728,10 +815,18 @@ func tsConfigPaths(file, dir string) map[string][]string {
 }
 
 func tsConfigPathsDepth(file, dir string, depth int) map[string][]string {
+	return tsConfigPathsRead(file, dir, depth, os.ReadFile)
+}
+
+func tsConfigPathsRoot(root *os.Root, file, dir string) map[string][]string {
+	return tsConfigPathsRead(file, dir, 0, func(rel string) ([]byte, error) { return readPinnedManifest(root, rel) })
+}
+
+func tsConfigPathsRead(file, dir string, depth int, read func(string) ([]byte, error)) map[string][]string {
 	if depth > 3 {
 		return nil // guard against an extends cycle
 	}
-	data, err := os.ReadFile(file)
+	data, err := read(file)
 	if err != nil {
 		return nil
 	}
@@ -757,7 +852,7 @@ func tsConfigPathsDepth(file, dir string, depth int) map[string][]string {
 		}
 		baseFile := filepath.Join(filepath.Dir(file), filepath.FromSlash(ext))
 		baseDir := path.Clean(path.Join(dir, path.Dir(ext)))
-		return tsConfigPathsDepth(baseFile, baseDir, depth+1)
+		return tsConfigPathsRead(baseFile, baseDir, depth+1, read)
 	}
 	baseURL := cfg.CompilerOptions.BaseURL
 	if baseURL == "" {
@@ -852,6 +947,26 @@ func ValidateSnapshotContext(ctx context.Context, s *store.Store, root string) e
 // pre-signature's expected indexable paths. The reverse check prevents a source
 // that transiently disappeared during the index walk from being omitted.
 func ValidateSnapshotWithExpectedContext(ctx context.Context, s *store.Store, root string, opt Options, expected []string) error {
+	pinned, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer pinned.Close()
+	info, err := pinned.Stat(".")
+	if err != nil {
+		return err
+	}
+	if opt.ExpectedRoot != nil && !os.SameFile(opt.ExpectedRoot, info) {
+		return ErrSourcesChanged
+	}
+	readSource := func(rel string) ([]byte, error) {
+		f, err := boundedio.OpenRegular(pinned, filepath.FromSlash(rel))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		return io.ReadAll(f)
+	}
 	files, err := s.AllFiles()
 	if err != nil {
 		return err
@@ -862,11 +977,11 @@ func ValidateSnapshotWithExpectedContext(ctx context.Context, s *store.Store, ro
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(file.RelPath)))
+		data, err := readSource(file.RelPath)
 		if err != nil {
 			return fmt.Errorf("validate indexed file %s: %w", file.RelPath, err)
 		}
-		data = stripGeneratedContent(file.RelPath, data)
+		data = sourcefilter.Canonical(file.RelPath, data)
 		hash := strconv.FormatUint(xxhash.Sum64(data), 16)
 		if int64(len(data)) != file.Size || hash != file.Hash {
 			return fmt.Errorf("indexed file %s changed after it was read", file.RelPath)
@@ -879,11 +994,11 @@ func ValidateSnapshotWithExpectedContext(ctx context.Context, s *store.Store, ro
 		if isGeneratedArtifact(rel) {
 			continue // the indexer skips these; they are never expected in the store
 		}
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		data, err := readSource(rel)
 		if err != nil {
 			return fmt.Errorf("%w: validate expected source %s: %v", ErrSourcesChanged, rel, err)
 		}
-		data = stripGeneratedContent(rel, data)
+		data = sourcefilter.Canonical(rel, data)
 		if len(strings.TrimSpace(string(data))) == 0 {
 			continue
 		}
@@ -898,6 +1013,10 @@ func ValidateSnapshotWithExpectedContext(ctx context.Context, s *store.Store, ro
 		if _, ok := byPath[rel]; !ok {
 			return fmt.Errorf("%w: indexed source %s was omitted", ErrSourcesChanged, rel)
 		}
+	}
+	current, err := os.Stat(root)
+	if err != nil || !os.SameFile(info, current) {
+		return ErrSourcesChanged
 	}
 	return nil
 }

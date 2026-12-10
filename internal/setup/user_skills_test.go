@@ -40,7 +40,7 @@ func wantUserAssets(version string, clients []string) []wantAsset {
 	for _, client := range clients {
 		root := roots[client]
 		for _, asset := range skills.Native(nativeAssetClient(client)) {
-			content := strings.ReplaceAll(asset.Content, "{{VERSION}}", version)
+			content := strings.ReplaceAll(asset.Content, "{{VERSION}}", strings.TrimPrefix(version, "v"))
 			out = append(out, wantAsset{
 				AssetID:  client + ":" + asset.Path,
 				Dest:     root + "/" + asset.Path,
@@ -180,6 +180,7 @@ func TestUserSkillPlanOMPDestinations(t *testing.T) {
 	want := map[string]bool{
 		".omp/agent/agents/code-scout.md":        false,
 		".omp/agent/extensions/prowl-routing.ts": false,
+		".omp/agent/lib/prowl-memory.ts":         false,
 		".omp/agent/skills/code-search/SKILL.md": false,
 	}
 	for _, action := range plan.Actions {

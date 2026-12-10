@@ -2,7 +2,7 @@ package review
 
 // snapshot.go materializes an immutable head view for committed range/commit
 // review and resolves arbitrary base/head source bytes. A committed head is
-// enumerated with sanitized `ls-tree -rz --full-tree`, its regular and symlink
+// enumerated with sanitized, project-relative `ls-tree -rz`, its regular and symlink
 // blobs are read with sanitized `cat-file` (each echoed id, type, and size bound
 // to the request before a byte is written), and both are written into a private
 // snapshot below Git common state and indexed with a private Prowl store. The
@@ -18,6 +18,8 @@ package review
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -196,7 +198,7 @@ func (g *gitTreeResolver) read(ctx context.Context, p string, maxBytes int64) (S
 		return SourceEntry{}, err
 	}
 	out, err := g.runner.Output(ctx, g.root, snapshotGitOutputLimit,
-		"ls-tree", "-z", "--full-tree", "--end-of-options", g.treeish, "--", literalPathspec(clean))
+		"ls-tree", "-z", "--end-of-options", g.treeish, "--", literalPathspec(clean))
 	if err != nil {
 		return SourceEntry{}, err
 	}
@@ -447,7 +449,8 @@ type HeadViewOptions struct {
 
 	// SnapshotParent is the directory a materialized snapshot is created under.
 	// It defaults to <git-common-dir>/prowl/snapshots when empty.
-	SnapshotParent string
+	SnapshotParent     string
+	SnapshotParentRoot *os.Root
 
 	MaxEntries    int
 	MaxBlobBytes  int64
@@ -656,37 +659,67 @@ func materializeHeadView(ctx context.Context, opts HeadViewOptions, width int, o
 		}
 		parent = filepath.Join(common, "prowl", "snapshots")
 	}
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return nil, err
+	var parentRoot *os.Root
+	var err error
+	if opts.SnapshotParentRoot != nil {
+		parentRoot, err = opts.SnapshotParentRoot.OpenRoot(".")
+	} else {
+		if err = os.MkdirAll(parent, 0o700); err != nil {
+			return nil, err
+		}
+		parentRoot, err = os.OpenRoot(parent)
 	}
-	work, err := os.MkdirTemp(parent, "snap-")
 	if err != nil {
 		return nil, err
 	}
-	cleanup := func() { _ = os.RemoveAll(work) }
+	workName, err := mkdirSnapshotWork(parentRoot)
+	if err != nil {
+		_ = parentRoot.Close()
+		return nil, err
+	}
+	workRoot, err := parentRoot.OpenRoot(workName)
+	if err != nil {
+		_ = parentRoot.Close()
+		return nil, err
+	}
+	work := filepath.Join(parent, workName)
+	cleanup := func() {
+		original, originalErr := workRoot.Stat(".")
+		current, currentErr := parentRoot.Stat(workName)
+		if originalErr == nil && currentErr == nil && os.SameFile(original, current) {
+			_ = parentRoot.RemoveAll(workName)
+		}
+		_ = workRoot.Close()
+		_ = parentRoot.Close()
+	}
 
 	contentDir := filepath.Join(work, snapshotContentDir)
-	if err := os.MkdirAll(contentDir, 0o700); err != nil {
+	if err := workRoot.Mkdir(snapshotContentDir, 0o700); err != nil {
 		cleanup()
 		return nil, err
 	}
-
-	omissions, err := materializeTree(ctx, opts, width, contentDir)
+	contentRoot, err := workRoot.OpenRoot(snapshotContentDir)
 	if err != nil {
 		cleanup()
 		return nil, err
 	}
-
-	dbDir := filepath.Join(work, ".prowl")
-	if err := os.MkdirAll(dbDir, 0o700); err != nil {
-		cleanup()
-		return nil, err
-	}
-	db, err := store.Open(filepath.Join(dbDir, "index.db"))
+	defer contentRoot.Close()
+	omissions, err := materializeTreeRoot(ctx, opts, width, contentRoot)
 	if err != nil {
 		cleanup()
 		return nil, err
 	}
+	contentIdentity, err := contentRoot.Stat(".")
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	db, err := store.OpenMemory()
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	opt.ExpectedRoot = contentIdentity
 	if _, err := index.IndexWithOptionsContext(ctx, db, contentDir, opt); err != nil {
 		_ = db.Close()
 		cleanup()
@@ -721,6 +754,15 @@ type treeEntry struct {
 // written until every entry has passed validation and every blob size is known,
 // so a hostile stream can never leave a partial or escaping snapshot.
 func materializeTree(ctx context.Context, opts HeadViewOptions, width int, contentDir string) ([]Omission, error) {
+	root, err := os.OpenRoot(contentDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return materializeTreeRoot(ctx, opts, width, root)
+}
+
+func materializeTreeRoot(ctx context.Context, opts HeadViewOptions, width int, root *os.Root) ([]Omission, error) {
 	// Stream ls-tree through Pipe into an incremental NUL parser that stops at
 	// maxEntries+1. When the parser rejects a record (cap exceeded or a hostile
 	// entry) its Write returns an error, which the runner surfaces as a terminal
@@ -728,7 +770,7 @@ func materializeTree(ctx context.Context, opts HeadViewOptions, width int, conte
 	// fully buffered.
 	parser := newTreeStreamParser(width, opts.maxEntries())
 	pipeErr := opts.Runner.Pipe(ctx, opts.RepoRoot, snapshotGitOutputLimit,
-		bytes.NewReader(nil), parser, "ls-tree", "-rz", "--full-tree", "--end-of-options", opts.HeadTreeish)
+		bytes.NewReader(nil), parser, "ls-tree", "-rz", "--end-of-options", opts.HeadTreeish, "--", ".")
 	if parser.err != nil {
 		return nil, parser.err
 	}
@@ -786,12 +828,6 @@ func materializeTree(ctx context.Context, opts HeadViewOptions, width int, conte
 		}
 		remaining -= meta.size
 	}
-
-	root, err := os.OpenRoot(contentDir)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
 
 	symlink := opts.symlinker()
 	writeBlob := func(e treeEntry, data []byte) error {
@@ -1138,4 +1174,20 @@ func gitCommonDir(ctx context.Context, runner GitRunner, root string) (string, e
 		return "", errors.New("review: git common dir is empty")
 	}
 	return dir, nil
+}
+
+func mkdirSnapshotWork(parent *os.Root) (string, error) {
+	for range 100 {
+		var value [12]byte
+		if _, err := rand.Read(value[:]); err != nil {
+			return "", err
+		}
+		name := "snap-" + hex.EncodeToString(value[:])
+		if err := parent.Mkdir(name, 0700); err == nil {
+			return name, nil
+		} else if !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+	}
+	return "", errors.New("review: could not create snapshot directory")
 }

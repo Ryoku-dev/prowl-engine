@@ -25,17 +25,26 @@ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Pac
 		}
 		seen[candidate.ID] = true
 		content, usedMode := contentForMode(candidate, request.Mode)
+		if usedMode == ModeCompact && content == candidate.Summary {
+			content = ""
+		}
 		costText := candidate.Title + "\n" + candidate.Summary + "\n" + content
 		tokens := estimator.Tokens(costText)
 		bytesCost := len([]byte(costText))
 		if !fits(packet.Budget, request, tokens, bytesCost) && request.Mode != ModeCompact {
 			content, usedMode = contentForMode(candidate, ModeCompact)
+			if content == candidate.Summary {
+				content = ""
+			}
 			costText = candidate.Title + "\n" + candidate.Summary + "\n" + content
 			tokens = estimator.Tokens(costText)
 			bytesCost = len([]byte(costText))
 		}
 		if !fits(packet.Budget, request, tokens, bytesCost) {
 			packet.Omitted["budget"]++
+			if len(packet.OmittedIDs) < 8 {
+				packet.OmittedIDs = append(packet.OmittedIDs, candidate.ID)
+			}
 			continue
 		}
 		item := candidate.Item
@@ -58,7 +67,7 @@ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Pac
 	}
 	packet.Summary = fmt.Sprintf("Selected %d context item(s) within the requested estimated budget.", len(packet.Items))
 	if packet.Omitted["budget"] > 0 {
-		packet.Next = append(packet.Next, "Increase the budget or fetch a selected detail_resource directly.")
+		packet.Next = append(packet.Next, "Recover omitted_ids with prowl context get <id> --mode full --budget-bytes 8192; stale IDs require a new search.")
 	}
 	return packet, nil
 }

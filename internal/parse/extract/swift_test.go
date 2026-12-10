@@ -2,6 +2,18 @@ package extract
 
 import "testing"
 
+func TestSwiftFileValues(t *testing.T) {
+	r := mustExtract(t, "swift", "let tokenLimit = 73\nvar serverName: String = \"a\"\nlet (left, (middle, right)) = (1, (2, 3))\nlet first = 1, second = 2\nfunc run() { let hidden = 1 }\n")
+	for _, name := range []string{"tokenLimit", "serverName", "left", "middle", "right", "first", "second"} {
+		if !has(symNames(r, "variable"), name) {
+			t.Errorf("missing file variable %s: %+v", name, r.Symbols)
+		}
+	}
+	if has(symNames(r, "variable"), "hidden") {
+		t.Fatal("included a function-local variable")
+	}
+}
+
 func TestSwiftExtract(t *testing.T) {
 	src := []byte(`import SwiftUI
 import Foundation

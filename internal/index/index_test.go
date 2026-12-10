@@ -461,10 +461,6 @@ func TestSourceSnapshotCandidateLimitPinsRootAcrossRenameReplacement(t *testing.
 	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("ORIGINAL-SENTINEL\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	baseline, err := SourceSnapshotWithOptionsLimitContext(context.Background(), root, Options{}, 2000)
-	if err != nil {
-		t.Fatal(err)
-	}
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "a.go"), []byte("OUTSIDE-SENTINEL\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -483,12 +479,9 @@ func TestSourceSnapshotCandidateLimitPinsRootAcrossRenameReplacement(t *testing.
 		}
 		return snapshotCandidateEntry(ctx, candidate, rel, entry)
 	}
-	pinned, err := sourceSnapshotWithOptionsInspectContext(context.Background(), root, Options{}, 2000, inspect)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pinned.Signature != baseline.Signature || !reflect.DeepEqual(pinned.Paths, baseline.Paths) {
-		t.Fatalf("replacement-root snapshot %+v differs from original %+v", pinned, baseline)
+	_, err := sourceSnapshotWithOptionsInspectContext(context.Background(), root, Options{}, 2000, inspect)
+	if !errors.Is(err, ErrSourcesChanged) {
+		t.Fatalf("snapshot accepted a replaced project root: %v", err)
 	}
 }
 
@@ -799,5 +792,274 @@ func TestReindexUpdatesStoredDoc(t *testing.T) {
 	}
 	if got := symbolDoc(t, s, "svc.go", "Serve"); got != "// Serve betaunique takes the listener offline" {
 		t.Fatalf("stored doc not updated on reindex (stale?): %q", got)
+	}
+}
+
+func TestNestedGoModuleMetadataRefreshAndBoundaries(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, value string) {
+		t.Helper()
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/root\n")
+	write("nested/go.mod", "module example.com/child\n")
+	write("nested/store/store.go", "package store\nfunc Save() {}\n")
+	s := openStore(t)
+	check := func(want string, ok bool) {
+		t.Helper()
+		if _, err := Index(s, root, nil); err != nil {
+			t.Fatal(err)
+		}
+		modules, err := s.GoModules()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, found := modules.PackageImportPath("nested/store/store.go")
+		if got != want || found != ok {
+			t.Fatalf("modules=%v got %q %v, want %q %v", modules, got, found, want, ok)
+		}
+		if _, found := modules.ImportDir("example.com/root/nested/store"); found && want != "example.com/root/nested/store" {
+			t.Fatalf("root module crossed nested boundary: %v", modules)
+		}
+	}
+	check("example.com/child/store", true)
+	write("nested/go.mod", "module example.com/newchild\n")
+	check("example.com/newchild/store", true)
+	write("nested/go.mod", "module invalid path\n")
+	check("", false)
+	if err := os.Remove(filepath.Join(root, "nested/go.mod")); err != nil {
+		t.Fatal(err)
+	}
+	check("example.com/root/nested/store", true)
+}
+
+func TestGoWorkspaceLinksLocalModules(t *testing.T) {
+	t.Setenv("GOWORK", "auto")
+	root := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.work", "go 1.23\nuse (\n ./app\n ./lib\n)\n")
+	write("app/go.mod", "module example.com/app\n\ngo 1.23\n")
+	write("app/main.go", "package app\nimport \"example.com/lib/store\"\nfunc Run() { store.Save() }\n")
+	write("lib/go.mod", "module example.com/lib\n\ngo 1.23\n")
+	write("lib/store/store.go", "package store\nfunc Save() {}\n")
+	s := openStore(t)
+	if _, err := Index(s, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.FileID("lib/store/store.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.IncomingEdges("file", target, "pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges) != 1 || edges[0].File != "app/main.go" {
+		t.Fatalf("workspace dependency missing: %+v", edges)
+	}
+}
+
+func TestGoWorkspaceReplacementLinksLocalDependency(t *testing.T) {
+	t.Setenv("GOWORK", "auto")
+	root := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.work", "go 1.23\nuse ./app\nreplace example.com/lib => ./fork\n")
+	write("app/go.mod", "module example.com/app\n\ngo 1.23\nrequire example.com/lib v0.0.0\n")
+	write("app/main.go", "package app\nimport \"example.com/lib/store\"\nfunc Run() { store.Save() }\n")
+	write("fork/go.mod", "module example.com/lib\n\ngo 1.23\n")
+	write("fork/store/store.go", "package store\nfunc Save() {}\n")
+	s := openStore(t)
+	if _, err := Index(s, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.FileID("fork/store/store.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.IncomingEdges("file", target, "pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges) != 1 || edges[0].File != "app/main.go" {
+		t.Fatalf("workspace replacement dependency missing: %+v", edges)
+	}
+}
+
+func TestGoWorkspaceDoesNotLinkUnlistedModule(t *testing.T) {
+	t.Setenv("GOWORK", "auto")
+	root := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.work", "go 1.23\nuse ./app\n")
+	write("app/go.mod", "module example.com/app\n\ngo 1.23\n")
+	write("app/main.go", "package app\nimport \"example.com/lib/store\"\nfunc Run() { store.Save() }\n")
+	write("lib/go.mod", "module example.com/lib\n\ngo 1.23\n")
+	write("lib/store/store.go", "package store\nfunc Save() {}\n")
+	s := openStore(t)
+	if _, err := Index(s, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.FileID("lib/store/store.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.IncomingEdges("file", target, "pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges) != 0 {
+		t.Fatalf("unlisted workspace module incorrectly linked: %+v", edges)
+	}
+}
+
+func TestGoWorkspaceDisabledByEnvironment(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	root := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.work", "go 1.23\nuse (\n ./app\n ./lib\n)\n")
+	write("app/go.mod", "module example.com/app\n\ngo 1.23\n")
+	write("app/main.go", "package app\nimport \"example.com/lib/store\"\nfunc Run() { store.Save() }\n")
+	write("lib/go.mod", "module example.com/lib\n\ngo 1.23\n")
+	write("lib/store/store.go", "package store\nfunc Save() {}\n")
+	s := openStore(t)
+	if _, err := Index(s, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.FileID("lib/store/store.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.IncomingEdges("file", target, "pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges) != 0 {
+		t.Fatalf("disabled workspace incorrectly linked: %+v", edges)
+	}
+}
+
+func TestGoWorkspaceModeChangesSourceSignature(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GOWORK", "off")
+	a, err := Signature(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOWORK", "auto")
+	b, err := Signature(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == b {
+		t.Fatal("workspace mode did not change signature")
+	}
+}
+
+func TestGoLocalReplacementLinksDirectRequirement(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	root := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/app\n\ngo 1.23\n\nrequire example.com/lib v0.0.0\nreplace example.com/lib => ./lib\n")
+	write("main.go", "package app\nimport \"example.com/lib/store\"\nfunc Run() { store.Save() }\n")
+	write("lib/go.mod", "module example.com/lib\n\ngo 1.23\n")
+	write("lib/store/store.go", "package store\nfunc Save() {}\n")
+	s := openStore(t)
+	if _, err := Index(s, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.FileID("lib/store/store.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.IncomingEdges("file", target, "pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges) != 1 || edges[0].File != "main.go" {
+		t.Fatalf("local replacement dependency missing: %+v", edges)
+	}
+}
+
+func TestGoUnusedLocalReplacementDoesNotCreateEdge(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	root := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/app\n\ngo 1.23\n\nreplace example.com/lib => ./lib\n")
+	write("main.go", "package app\nimport \"example.com/lib/store\"\nfunc Run() { store.Save() }\n")
+	write("lib/go.mod", "module example.com/lib\n\ngo 1.23\n")
+	write("lib/store/store.go", "package store\nfunc Save() {}\n")
+	s := openStore(t)
+	if _, err := Index(s, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.FileID("lib/store/store.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.IncomingEdges("file", target, "pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges) != 0 {
+		t.Fatalf("unused replacement incorrectly linked: %+v", edges)
 	}
 }

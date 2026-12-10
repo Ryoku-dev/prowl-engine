@@ -2,7 +2,10 @@ package store
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	sqlite_vec "github.com/asg017/sqlite-vec-go-bindings/cgo"
 )
@@ -20,13 +23,23 @@ type ChunkText struct {
 // recreating it if the dimension changed (e.g. a different embedding model).
 func (s *Store) EnableVectors(dim int, model string) error {
 	if cur, _ := s.GetMeta("embed_dim"); cur != "" && cur != strconv.Itoa(dim) {
-		if _, err := s.sql().Exec(`DROP TABLE IF EXISTS vec_chunks`); err != nil {
+		if err := s.ResetVectors(); err != nil {
 			return err
 		}
 	}
 	q := fmt.Sprintf(`CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(embedding float[%d])`, dim)
 	if _, err := s.sql().Exec(q); err != nil {
 		return err
+	}
+	for _, stmt := range []string{
+		fmt.Sprintf(`CREATE VIRTUAL TABLE IF NOT EXISTS vec_extra_windows USING vec0(embedding float[%d])`, dim),
+		`CREATE TABLE IF NOT EXISTS vec_primary_offsets (chunk_id INTEGER PRIMARY KEY, start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS vec_window_offsets (id INTEGER PRIMARY KEY, chunk_id INTEGER NOT NULL, start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS vec_window_offsets_chunk ON vec_window_offsets(chunk_id)`,
+	} {
+		if _, err := s.sql().Exec(stmt); err != nil {
+			return err
+		}
 	}
 	if err := s.SetMeta("embed_dim", strconv.Itoa(dim)); err != nil {
 		return err
@@ -65,8 +78,10 @@ func (s *Store) VectorsComplete() bool {
 // ResetVectors removes embeddings and their model/dimension metadata so every
 // current chunk is re-embedded after an embedding model change.
 func (s *Store) ResetVectors() error {
-	if _, err := s.sql().Exec(`DROP TABLE IF EXISTS vec_chunks`); err != nil {
-		return err
+	for _, table := range []string{"vec_chunks", "vec_extra_windows", "vec_primary_offsets", "vec_window_offsets"} {
+		if _, err := s.sql().Exec(`DROP TABLE IF EXISTS ` + table); err != nil {
+			return err
+		}
 	}
 	if err := s.SetMeta("embed_dim", ""); err != nil {
 		return err
@@ -87,29 +102,191 @@ func (s *Store) UpsertChunkVector(chunkID int64, vec []float32) error {
 	return err
 }
 
+type VectorWindow struct {
+	Start, End int
+	Vector     []float32
+}
+
+func (s *Store) UpsertChunkVectorWindows(chunkID int64, windows []VectorWindow) error {
+	if len(windows) == 0 {
+		return fmt.Errorf("no embedding windows")
+	}
+	return s.writeTransaction(func(tx writeRunner) error {
+		var text string
+		if err := tx.QueryRow(`SELECT text FROM chunks WHERE id=?`, chunkID).Scan(&text); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM vec_extra_windows WHERE rowid IN (SELECT id FROM vec_window_offsets WHERE chunk_id=?)`, chunkID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM vec_window_offsets WHERE chunk_id=?`, chunkID); err != nil {
+			return err
+		}
+		cursor, line := 0, 0
+		validUTF8 := utf8.ValidString(text)
+		for i, w := range windows {
+			if w.Start < cursor || w.End <= w.Start || w.End > len(text) {
+				return fmt.Errorf("invalid embedding window")
+			}
+			if validUTF8 && (!utf8.RuneStart(text[w.Start]) || (w.End < len(text) && !utf8.RuneStart(text[w.End]))) {
+				return fmt.Errorf("embedding window splits a UTF-8 rune")
+			}
+			if strings.TrimSpace(text[cursor:w.Start]) != "" {
+				return fmt.Errorf("embedding windows omit source content")
+			}
+			if strings.TrimSpace(text[w.Start:w.End]) == "" {
+				return fmt.Errorf("content-free embedding window")
+			}
+			line += strings.Count(text[cursor:w.Start], "\n")
+			startLine := line
+			line += strings.Count(text[w.Start:w.End], "\n")
+			endLine := line
+			if text[w.End-1] == '\n' {
+				endLine--
+			}
+			cursor = w.End
+			b, err := sqlite_vec.SerializeFloat32(w.Vector)
+			if err != nil {
+				return err
+			}
+			if i == 0 {
+				if _, err := tx.Exec(`INSERT OR REPLACE INTO vec_chunks(rowid, embedding) VALUES(?,?)`, chunkID, b); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`INSERT OR REPLACE INTO vec_primary_offsets(chunk_id,start_byte,end_byte,start_line,end_line) VALUES(?,?,?,?,?)`, chunkID, w.Start, w.End, startLine, endLine); err != nil {
+					return err
+				}
+				continue
+			}
+			res, err := tx.Exec(`INSERT INTO vec_window_offsets(chunk_id,start_byte,end_byte,start_line,end_line) VALUES(?,?,?,?,?)`, chunkID, w.Start, w.End, startLine, endLine)
+			if err != nil {
+				return err
+			}
+			id, err := res.LastInsertId()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO vec_extra_windows(rowid,embedding) VALUES(?,?)`, id, b); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(text[cursor:]) != "" {
+			return fmt.Errorf("embedding windows omit source content")
+		}
+		return nil
+	})
+}
+
 // VectorSearch returns the k nearest chunks to vec, ordered by distance.
 func (s *Store) VectorSearch(vec []float32, k int) ([]ChunkHit, error) {
+	if k <= 0 {
+		return nil, nil
+	}
 	b, err := sqlite_vec.SerializeFloat32(vec)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.sql().Query(`
-		SELECT f.rel_path, c.start_line, c.end_line, substr(c.text,1,160)
-		FROM vec_chunks v JOIN chunks c ON c.id=v.rowid JOIN files f ON f.id=c.file_id
-		WHERE v.embedding MATCH ? AND k = ? ORDER BY v.distance`, b, k)
+	var hasWindows int
+	if err := s.sql().QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vec_window_offsets'`).Scan(&hasWindows); err != nil {
+		return nil, err
+	}
+	if hasWindows == 0 {
+		sql := `SELECT f.rel_path,c.start_line,c.end_line,substr(c.text,1,160) FROM vec_chunks v JOIN chunks c ON c.id=v.rowid JOIN files f ON f.id=c.file_id WHERE v.embedding MATCH ? AND k=? ORDER BY v.distance`
+		if k > 4096 {
+			sql = `SELECT f.rel_path,c.start_line,c.end_line,substr(c.text,1,160) FROM vec_chunks v JOIN chunks c ON c.id=v.rowid JOIN files f ON f.id=c.file_id ORDER BY vec_distance_l2(v.embedding,?) LIMIT ?`
+		}
+		rows, err := s.sql().Query(sql, b, k)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []ChunkHit
+		for rows.Next() {
+			var h ChunkHit
+			if err := rows.Scan(&h.File, &h.StartLine, &h.EndLine, &h.Snippet); err != nil {
+				return nil, err
+			}
+			out = append(out, h)
+		}
+		return out, rows.Err()
+	}
+	type hit struct {
+		id                 int64
+		file, snippet      string
+		startLine, endLine int
+		distance           float64
+	}
+	query := func(sql string, count int) ([]hit, error) {
+		rows, err := s.sql().Query(sql, b, count)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var hits []hit
+		for rows.Next() {
+			var h hit
+			if err := rows.Scan(&h.id, &h.file, &h.startLine, &h.endLine, &h.snippet, &h.distance); err != nil {
+				return nil, err
+			}
+			hits = append(hits, h)
+		}
+		return hits, rows.Err()
+	}
+	primarySQL := `SELECT c.id,f.rel_path,c.start_line+COALESCE(o.start_line,0),CASE WHEN o.end_line IS NULL THEN c.end_line ELSE c.start_line+o.end_line END,CASE WHEN o.chunk_id IS NULL THEN substr(c.text,1,160) ELSE substr(CAST(substr(CAST(c.text AS BLOB),o.start_byte+1,o.end_byte-o.start_byte) AS TEXT),1,160) END,v.distance FROM vec_chunks v JOIN chunks c ON c.id=v.rowid JOIN files f ON f.id=c.file_id LEFT JOIN vec_primary_offsets o ON o.chunk_id=c.id WHERE v.embedding MATCH ? AND k=? ORDER BY v.distance`
+	if k > 4096 {
+		primarySQL = `SELECT c.id,f.rel_path,c.start_line+COALESCE(o.start_line,0),CASE WHEN o.end_line IS NULL THEN c.end_line ELSE c.start_line+o.end_line END,CASE WHEN o.chunk_id IS NULL THEN substr(c.text,1,160) ELSE substr(CAST(substr(CAST(c.text AS BLOB),o.start_byte+1,o.end_byte-o.start_byte) AS TEXT),1,160) END,vec_distance_l2(v.embedding,?) AS distance FROM vec_chunks v JOIN chunks c ON c.id=v.rowid JOIN files f ON f.id=c.file_id LEFT JOIN vec_primary_offsets o ON o.chunk_id=c.id ORDER BY distance LIMIT ?`
+	}
+	primary, err := query(primarySQL, k)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []ChunkHit
-	for rows.Next() {
-		var h ChunkHit
-		if err := rows.Scan(&h.File, &h.StartLine, &h.EndLine, &h.Snippet); err != nil {
+	var extra []hit
+	count := min(k, 4096)
+	for {
+		extra, err = query(`SELECT c.id,f.rel_path,c.start_line+o.start_line,c.start_line+o.end_line,substr(CAST(substr(CAST(c.text AS BLOB),o.start_byte+1,o.end_byte-o.start_byte) AS TEXT),1,160),v.distance FROM vec_extra_windows v JOIN vec_window_offsets o ON o.id=v.rowid JOIN chunks c ON c.id=o.chunk_id JOIN files f ON f.id=c.file_id WHERE v.embedding MATCH ? AND k=? ORDER BY v.distance`, count)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, h)
+		all := append(append([]hit(nil), primary...), extra...)
+		sort.SliceStable(all, func(i, j int) bool { return all[i].distance < all[j].distance })
+		seen := make(map[int64]bool)
+		cutoff := 0.0
+		for _, h := range all {
+			if !seen[h.id] {
+				seen[h.id] = true
+				cutoff = h.distance
+				if len(seen) == k {
+					break
+				}
+			}
+		}
+		if len(extra) < count || (len(seen) >= k && len(extra) > 0 && cutoff <= extra[len(extra)-1].distance) {
+			break
+		}
+		if count == 4096 {
+			extra, err = query(`WITH scored AS (SELECT o.id,o.chunk_id,o.start_byte,o.end_byte,o.start_line,o.end_line,vec_distance_l2(v.embedding,?) AS distance FROM vec_extra_windows v JOIN vec_window_offsets o ON o.id=v.rowid), ranked AS (SELECT *,row_number() OVER (PARTITION BY chunk_id ORDER BY distance,id) AS rank FROM scored) SELECT c.id,f.rel_path,c.start_line+r.start_line,c.start_line+r.end_line,substr(CAST(substr(CAST(c.text AS BLOB),r.start_byte+1,r.end_byte-r.start_byte) AS TEXT),1,160),r.distance FROM ranked r JOIN chunks c ON c.id=r.chunk_id JOIN files f ON f.id=c.file_id WHERE r.rank=1 ORDER BY r.distance LIMIT ?`, k)
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
+		count = min(count*2, 4096)
 	}
-	return out, rows.Err()
+	all := append(primary, extra...)
+	sort.SliceStable(all, func(i, j int) bool { return all[i].distance < all[j].distance })
+	seen := make(map[int64]bool)
+	var out []ChunkHit
+	for _, h := range all {
+		if seen[h.id] {
+			continue
+		}
+		seen[h.id] = true
+		out = append(out, ChunkHit{File: h.file, StartLine: h.startLine, EndLine: h.endLine, Snippet: h.snippet})
+		if len(out) == k {
+			break
+		}
+	}
+	return out, nil
 }
 
 // chunkHasContent excludes content-free chunks from embedding. Such a chunk
@@ -117,9 +294,8 @@ func (s *Store) VectorSearch(vec []float32, k int) ([]ChunkHit, error) {
 // query than real code does, so a handful of them monopolize every KNN result.
 // The chunker no longer emits them; this keeps indexes built by older versions
 // from poisoning vector search until they are re-chunked.
-// SQLite's one-argument trim() strips spaces only, so the whitespace set is given
-// explicitly: tab, newline, carriage return, and space.
-const chunkWhitespace = `' ' || char(9) || char(10) || char(13)`
+// Match Go's strings.TrimSpace so backlog selection and window validation agree.
+const chunkWhitespace = `' ' || char(9,10,11,12,13,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)`
 
 const chunkHasContent = `trim(c.text, ` + chunkWhitespace + `) <> ''`
 
@@ -198,6 +374,21 @@ func deleteChunkVectors(tx writeRunner, fileID int64) error {
 	var n int
 	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vec_chunks'`).Scan(&n); err != nil || n == 0 {
 		return nil
+	}
+	var windowTables int
+	if err := tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='vec_window_offsets'`).Scan(&windowTables); err != nil {
+		return err
+	}
+	if windowTables > 0 {
+		if _, err := tx.Exec(`DELETE FROM vec_extra_windows WHERE rowid IN (SELECT id FROM vec_window_offsets WHERE chunk_id IN (SELECT id FROM chunks WHERE file_id=?))`, fileID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM vec_window_offsets WHERE chunk_id IN (SELECT id FROM chunks WHERE file_id=?)`, fileID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM vec_primary_offsets WHERE chunk_id IN (SELECT id FROM chunks WHERE file_id=?)`, fileID); err != nil {
+			return err
+		}
 	}
 	_, err := tx.Exec(`DELETE FROM vec_chunks WHERE rowid IN (SELECT id FROM chunks WHERE file_id=?)`, fileID)
 	return err

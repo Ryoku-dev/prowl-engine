@@ -1,9 +1,45 @@
 package embed
 
 import (
+	"context"
+	"errors"
 	"math"
+	"strings"
 	"testing"
 )
+
+type cancelAfterChecks struct {
+	context.Context
+	checks   int
+	cancelAt int
+}
+
+func (c *cancelAfterChecks) Err() error {
+	c.checks++
+	if c.checks >= c.cancelAt {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestEmbedHonorsCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m := &Model{vocab: map[string]int{"[UNK]": 0}, matrix: []float32{0}, rows: 1, dim: 1, maxChars: 100}
+	for _, texts := range [][]string{nil, {"hello"}} {
+		if _, err := m.Embed(ctx, texts); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Embed(%v) error = %v, want cancellation", texts, err)
+		}
+	}
+	ctxAfterFirst := &cancelAfterChecks{Context: context.Background(), cancelAt: 3}
+	if result, err := m.Embed(ctxAfterFirst, []string{"first", "second"}); !errors.Is(err, context.Canceled) || result != nil {
+		t.Fatalf("interrupted batch returned %v, %v", result, err)
+	}
+	ctxDuringInput := &cancelAfterChecks{Context: context.Background(), cancelAt: 7}
+	if result, err := m.Embed(ctxDuringInput, []string{strings.Repeat("hello ", 300)}); !errors.Is(err, context.Canceled) || result != nil {
+		t.Fatalf("interrupted input returned %v, %v", result, err)
+	}
+}
 
 func almost(got, want []float32) bool {
 	if len(got) != len(want) {

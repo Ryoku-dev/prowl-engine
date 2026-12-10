@@ -131,6 +131,9 @@ func TestHeadViewMaterializesCommittedTree(t *testing.T) {
 
 	hv := openMaterialized(t, f, "sha1", base, head)
 	defer hv.Close()
+	if _, err := os.Stat(filepath.Join(hv.Root, ".prowl", "index.db")); !os.IsNotExist(err) {
+		t.Fatalf("snapshot index unexpectedly persisted: %v", err)
+	}
 
 	if hits, err := hv.Query.FindSymbol("FooV2"); err != nil || len(hits) == 0 {
 		t.Fatalf("FindSymbol(FooV2)=%v err=%v; want a hit from the private index", hits, err)
@@ -165,6 +168,29 @@ func TestHeadViewMaterializesCommittedTree(t *testing.T) {
 
 // TestHeadViewMaterializesSHA256Tree proves object-format handling for a
 // SHA-256 repository.
+func TestHeadViewScopesNestedProject(t *testing.T) {
+	f := newGitFixture(t)
+	f.write(t, "app/main.go", "package app\nfunc InsideLantern() {}\n")
+	f.write(t, "outside.go", "package outside\nfunc OutsideLantern() {}\n")
+	f.commit(t, "seed")
+	head := f.revParse(t, "HEAD")
+	hv, err := OpenHeadView(context.Background(), HeadViewOptions{
+		Runner: f.runner, RepoRoot: filepath.Join(f.root, "app"), ObjectFormat: "sha1", HeadTreeish: head, SnapshotParent: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hv.Close()
+	inside, err := hv.Query.FindSymbol("InsideLantern")
+	if err != nil || len(inside) != 1 || inside[0].File != "main.go" {
+		t.Fatalf("inside = %+v, %v", inside, err)
+	}
+	outside, err := hv.Query.FindSymbol("OutsideLantern")
+	if err != nil || len(outside) != 0 {
+		t.Fatalf("outside indexed: %+v, %v", outside, err)
+	}
+}
+
 func TestHeadViewMaterializesSHA256Tree(t *testing.T) {
 	f := newSHA256Fixture(t)
 	f.write(t, "pkg/foo.go", "package pkg\n\nfunc Sha256Func() int { return 3 }\n")
@@ -810,5 +836,121 @@ func TestHeadViewOversizedSymlinkOmitted(t *testing.T) {
 	}
 	if hits, err := hv.Query.FindSymbol("Kept"); err != nil || len(hits) == 0 {
 		t.Fatalf("FindSymbol(Kept)=%v err=%v; materialization aborted", hits, err)
+	}
+}
+
+func TestHeadViewCleanupRemainsInPinnedSnapshotParent(t *testing.T) {
+	f := newGitFixture(t)
+	f.write(t, "main.go", "package p\nfunc Lantern() {}\n")
+	f.commit(t, "seed")
+	head := f.revParse(t, "HEAD")
+	parent := filepath.Join(t.TempDir(), "snapshots")
+	if err := os.Mkdir(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	hv, err := OpenHeadView(context.Background(), HeadViewOptions{Runner: f.runner, RepoRoot: f.root, ObjectFormat: "sha1", HeadTreeish: head, SnapshotParent: parent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(hv.Root)
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(outside, name), 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(outside, name, "keep")
+	if err := os.WriteFile(marker, []byte("safe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(parent, parent+"-pinned"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, parent); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := hv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("outside snapshot deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(parent+"-pinned", name)); !os.IsNotExist(err) {
+		t.Fatalf("original snapshot retained: %v", err)
+	}
+}
+
+func TestHeadViewCleanupPreservesReplacedSnapshotEntry(t *testing.T) {
+	f := newGitFixture(t)
+	f.write(t, "main.go", "package p\nfunc Lantern() {}\n")
+	f.commit(t, "seed")
+	head := f.revParse(t, "HEAD")
+	parent := t.TempDir()
+	hv, err := OpenHeadView(context.Background(), HeadViewOptions{Runner: f.runner, RepoRoot: f.root, ObjectFormat: "sha1", HeadTreeish: head, SnapshotParent: parent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(hv.Root, hv.Root+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(hv.Root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(hv.Root, "keep")
+	if err := os.WriteFile(marker, []byte("safe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := hv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("replacement removed: %v", err)
+	}
+}
+
+type retargetSnapshotRunner struct {
+	GitRunner
+	parent  string
+	outside string
+	swapped bool
+}
+
+func (r *retargetSnapshotRunner) Pipe(ctx context.Context, root string, limit int64, stdin io.Reader, stdout io.Writer, args ...string) error {
+	if !r.swapped && len(args) > 0 && args[0] == "ls-tree" {
+		entries, err := os.ReadDir(r.parent)
+		if err != nil {
+			return err
+		}
+		if len(entries) != 1 {
+			return fmt.Errorf("unexpected work directory count: %d", len(entries))
+		}
+		content := filepath.Join(r.parent, entries[0].Name(), snapshotContentDir)
+		if err := os.Rename(content, content+"-original"); err != nil {
+			return err
+		}
+		if err := os.Symlink(r.outside, content); err != nil {
+			return err
+		}
+		r.swapped = true
+	}
+	return r.GitRunner.Pipe(ctx, root, limit, stdin, stdout, args...)
+}
+
+func TestHeadViewRejectsRetargetedContentWithoutOutsideWrites(t *testing.T) {
+	f := newGitFixture(t)
+	f.write(t, "main.go", "package p\nfunc Lantern() {}\n")
+	f.commit(t, "seed")
+	head := f.revParse(t, "HEAD")
+	parent, outside := t.TempDir(), t.TempDir()
+	runner := &retargetSnapshotRunner{GitRunner: f.runner, parent: parent, outside: outside}
+	hv, err := OpenHeadView(context.Background(), HeadViewOptions{Runner: runner, RepoRoot: f.root, ObjectFormat: "sha1", HeadTreeish: head, SnapshotParent: parent})
+	if hv != nil {
+		hv.Close()
+		t.Fatal("accepted replaced snapshot content")
+	}
+	if err == nil || !runner.swapped {
+		t.Fatalf("expected retarget failure, swapped=%v err=%v", runner.swapped, err)
+	}
+	entries, readErr := os.ReadDir(outside)
+	if readErr != nil || len(entries) != 0 {
+		t.Fatalf("outside modified: %v %v", entries, readErr)
 	}
 }

@@ -35,34 +35,6 @@ func selectTier() string {
 	return tier
 }
 
-// selectBackend asks which backend powers the higher-quality half of semantic
-// assist. Semantic search itself is always on via the built-in in-process
-// embedder; a local Ollama model gives higher-quality embeddings, while a
-// coding-agent CLI needs no daemon and adds query rewrite + reranking.
-func selectBackend(agentCommand string, ollamaInstalled bool) string {
-	choice := "agent"
-	if ollamaInstalled {
-		choice = "ollama"
-	}
-	form := huh.NewForm(huh.NewGroup(
-		huh.NewSelect[string]().
-			Title("Choose the semantic-assist upgrade").
-			Description("Semantic search is already on (built-in embedder); pick an optional upgrade.").
-			Options(
-				huh.NewOption("Local model (Ollama): higher-quality embeddings, needs VRAM/disk", "ollama"),
-				huh.NewOption("Coding agent ("+agentCommand+"): rewrite + reranking, no daemon, cheap", "agent"),
-			).
-			Value(&choice),
-	))
-	if form.Run() != nil {
-		if ollamaInstalled {
-			return "ollama"
-		}
-		return "agent"
-	}
-	return choice
-}
-
 // setupAI is an optional upgrade for the generate/rerank half only: it ensures
 // Ollama is installed, brings the daemon up, pulls the tier's assist model, and
 // warms it. Semantic vector search never depends on any of this -- embeddings

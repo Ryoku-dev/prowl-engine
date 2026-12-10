@@ -6,12 +6,78 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
+
+func TestOpenDatabasePathWithURIMetacharacters(t *testing.T) {
+	for _, name := range []string{"hash#fragment", "percent%20encoded", "question?query"} {
+		if runtime.GOOS == "windows" && strings.Contains(name, "?") {
+			continue
+		}
+		for _, open := range []struct {
+			name string
+			call func(string) (*Store, error)
+		}{
+			{"open", Open},
+			{"context", func(path string) (*Store, error) { return OpenContext(context.Background(), path) }},
+		} {
+			t.Run(name+"/"+open.name, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), name)
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, "index.db")
+				s, err := open.call(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(path); err != nil {
+					t.Fatalf("database not created at requested path: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestSQLiteDSNForWindowsPaths(t *testing.T) {
+	for _, tt := range []struct{ path, want string }{
+		{`C:\Users\Nero #1\index.db`, `file:///C:/Users/Nero%20%231/index.db`},
+		{`C:relative\index.db`, `file:C:relative/index.db`},
+		{`\\server\share\folder #1\index.db`, `file:////server/share/folder%20%231/index.db`},
+		{`relative\index.db`, `file:relative/index.db`},
+	} {
+		got := sqliteDSNForPath(tt.path, 5000, true)
+		if !strings.HasPrefix(got, tt.want+"?") {
+			t.Errorf("sqliteDSNForPath(%q) = %q, want prefix %q", tt.path, got, tt.want+"?")
+		}
+	}
+}
+
+func TestOpenDatabasePathWithDoubleLeadingSlash(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix path test")
+	}
+	path := "/" + filepath.Join(t.TempDir(), "index.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestOpenMigrate(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "i.db")
@@ -23,8 +89,8 @@ func TestOpenMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v != "5" {
-		t.Fatalf("schema_version=%q want 5", v)
+	if v != strconv.Itoa(SchemaVersion) {
+		t.Fatalf("schema_version=%q want %d", v, SchemaVersion)
 	}
 	if err := s.SetMeta("x", "y"); err != nil {
 		t.Fatal(err)
@@ -129,7 +195,7 @@ func TestOpenBacksUpAndMigratesVersionOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if version, _ := s.GetMeta("schema_version"); version != "5" {
+	if version, _ := s.GetMeta("schema_version"); version != strconv.Itoa(SchemaVersion) {
 		t.Fatalf("version after migration = %q", version)
 	}
 	if fixture, _ := s.GetMeta("fixture"); fixture != "preserved" {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -33,11 +34,13 @@ type InferencerProvider func(context.Context, config.Config) assist.Inferencer
 // always available and never require an inferencer.
 type Options struct {
 	EnableAI           bool
+	ReviewStateRoot    string
 	InferencerProvider InferencerProvider
 	// VectorProgress, when set, receives semantic-index build progress. A binary
 	// upgrade re-chunks the repository and so invalidates every vector; rebuilding
 	// them is fast but not instant, and a transport that can report it should.
 	VectorProgress func(index.VectorPass)
+	VectorBudget   index.VectorBudget
 }
 
 // inferencerEmbeds reports whether an inferencer can produce embeddings. A
@@ -76,22 +79,25 @@ type RefreshResult struct {
 // Project is the shared, deterministic project service graph. It starts no
 // goroutines. Close owns the underlying Store and is idempotent.
 type Project struct {
-	Workspace    *workspace.Workspace
-	Config       config.Config
-	Store        *store.Store
-	Capabilities *capability.Catalog
-	Query        *query.Querier
-	Context      *contextpacket.Service
-	Knowledge    *knowledge.Repository
-	Review       *review.Service
-	Inferencer   assist.Inferencer
-	ReadGuard    store.ReadGuard
+	Workspace      *workspace.Workspace
+	Config         config.Config
+	Store          *store.Store
+	Capabilities   *capability.Catalog
+	Query          *query.Querier
+	Context        *contextpacket.Service
+	Knowledge      *knowledge.Repository
+	Review         *review.Service
+	Inferencer     assist.Inferencer
+	ReadGuard      store.ReadGuard
+	rootIdentity   os.FileInfo
+	rootIdentityMu sync.RWMutex
 	// InitialRefresh is non-zero when OpenProject repaired or refreshed stale
 	// project state during assembly.
 	InitialRefresh RefreshResult
 
 	refreshGate    chan struct{}
 	vectorProgress func(index.VectorPass)
+	vectorBudget   index.VectorBudget
 	closeOnce      sync.Once
 	closeErr       error
 	closed         atomic.Bool
@@ -100,6 +106,18 @@ type Project struct {
 	// afterIndex is a package-private test seam invoked while generation writes
 	// are still uncommitted and before post-index signature validation.
 	afterIndex func()
+}
+
+func (p *Project) setRootIdentity(info os.FileInfo) {
+	p.rootIdentityMu.Lock()
+	defer p.rootIdentityMu.Unlock()
+	p.rootIdentity = info
+}
+
+func (p *Project) RootIdentity() os.FileInfo {
+	p.rootIdentityMu.RLock()
+	defer p.rootIdentityMu.RUnlock()
+	return p.rootIdentity
 }
 
 // WithRoot scopes an explicit project root to ctx. OpenProject then resolves a
@@ -199,12 +217,17 @@ func assembleProject(
 	readGuard := generationReadGuard(filepath.Join(state.Derived, "index-refresh.lock"))
 	querier.RequirePublishedGeneration().WithReadGuard(readGuard)
 	contextService := &contextpacket.Service{Store: database, Knowledge: knowledgeRepo, Root: state.Root, Tracer: contextpacket.StoreTracer{Store: database}, RequirePublished: true, ReadGuard: readGuard}
-	if inferencer != nil {
-		reranker := contextpacket.AssistSemanticReranker{Inferencer: inferencer}
+	configureContextMemory(ctx, state, cfg, contextService, inferencer, opts.EnableAI)
+	helper := inferencer
+	if composite, ok := inferencer.(assist.Composite); ok {
+		helper = composite.Assist
+	}
+	if helper != nil {
+		reranker := contextpacket.AssistSemanticReranker{Inferencer: helper}
 		// Agent CLIs answer via a subprocess completion, slower than a local
 		// daemon, so give reranking a longer budget before it falls back to the
 		// deterministic order.
-		if _, ok := inferencer.(*assist.AgentCLI); ok {
+		if _, ok := helper.(*assist.AgentCLI); ok {
 			reranker.Timeout = 45 * time.Second
 		}
 		contextService.Reranker = reranker
@@ -221,16 +244,18 @@ func assembleProject(
 		ReadGuard:      readGuard,
 		refreshGate:    make(chan struct{}, 1),
 		vectorProgress: opts.VectorProgress,
+		vectorBudget:   opts.VectorBudget,
 	}
 	project.Review = review.NewService(review.ServiceOptions{
-		Root:          state.Root,
-		WorkspacePath: state.Path,
-		Config:        cfg,
-		Store:         database,
-		Query:         querier,
-		Context:       contextService,
-		Knowledge:     knowledgeRepo,
-		Git:           review.ExecGit{},
+		Root:            state.Root,
+		WorkspacePath:   state.Path,
+		ReviewStateRoot: opts.ReviewStateRoot,
+		Config:          cfg,
+		Store:           database,
+		Query:           querier,
+		Context:         contextService,
+		Knowledge:       knowledgeRepo,
+		Git:             review.ExecGit{},
 		Refresh: func(ctx context.Context) (string, error) {
 			if _, err := project.Refresh(ctx); err != nil {
 				return "", err
@@ -308,7 +333,7 @@ func (p *Project) refreshWithProgress(ctx context.Context, report index.Progress
 	err := p.withRefreshLock(ctx, func() error {
 		var err error
 		for range 2 {
-			result, err = p.refresh(ctx, reporter, index.VectorBudget{})
+			result, err = p.refresh(ctx, reporter, p.vectorBudget)
 			if !errors.Is(err, errSourcesChanged) {
 				break
 			}
@@ -336,7 +361,7 @@ func (p *Project) refreshVectors(ctx context.Context, budget index.VectorBudget)
 		return RefreshResult{}, err
 	}
 	stored, _ := p.Store.GetMeta("embed_model")
-	if remaining == 0 && stored == p.embedModel() {
+	if remaining == 0 && stored == p.embedModel() && (p.Store.VectorsComplete() || !p.Store.VectorsInitialized()) {
 		return RefreshResult{}, nil
 	}
 	var result RefreshResult
@@ -363,6 +388,7 @@ func (p *Project) refresh(ctx context.Context, report index.ProgressReporter, bu
 	if err != nil {
 		return result, err
 	}
+	opt.ExpectedRoot = preSnapshot.RootIdentity
 	preSignature := preSnapshot.Signature
 	generation, err := p.Store.BeginGeneration(ctx)
 	if err != nil {
@@ -407,6 +433,7 @@ func (p *Project) refresh(ctx context.Context, report index.ProgressReporter, bu
 	if err := generation.Commit(); err != nil {
 		return result, err
 	}
+	p.setRootIdentity(preSnapshot.RootIdentity)
 
 	// Vectors are a derived cache, not part of the atomic structural generation.
 	// Embedding them after the commit is what makes a large repo tractable: a
@@ -465,7 +492,8 @@ func (p *Project) BuildSemanticIndex(ctx context.Context, progress func(index.Ve
 // rather than creeping back over hundreds of invocations.
 func (p *Project) ensureFresh(ctx context.Context) (RefreshResult, error) {
 	opt := index.Options{Ignore: p.Config.Ignore, Languages: p.Config.Languages}
-	sig, sigErr := index.SignatureWithOptionsContext(ctx, p.Workspace.Root, opt)
+	snapshot, sigErr := index.SourceSnapshotWithOptionsContext(ctx, p.Workspace.Root, opt)
+	sig := snapshot.Signature
 	if sigErr != nil && ctx.Err() != nil {
 		return RefreshResult{}, ctx.Err()
 	}
@@ -473,7 +501,8 @@ func (p *Project) ensureFresh(ctx context.Context) (RefreshResult, error) {
 	oldVersion, _ := p.Store.GetMeta("index_version")
 	indexState, _ := p.Store.GetMeta("index_state")
 	if sigErr == nil && indexState == "complete" && oldVersion == index.Version() && oldSig == strconv.FormatUint(sig, 16) {
-		return p.refreshVectors(ctx, index.VectorBudget{})
+		p.setRootIdentity(snapshot.RootIdentity)
+		return p.refreshVectors(ctx, p.vectorBudget)
 	}
 	return p.Refresh(ctx)
 }

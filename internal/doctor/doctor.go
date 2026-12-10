@@ -7,11 +7,13 @@ package doctor
 import (
 	"context"
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/neur0map/prowl/internal/config"
 	"github.com/neur0map/prowl/internal/index"
@@ -224,7 +226,7 @@ func excludedSecretRollup(excluded []Finding, prefixes []string) *Finding {
 }
 
 func checkCycles(s *store.Store, _ Options) ([]Finding, error) {
-	edges, err := s.FileDepEdges("includes")
+	edges, err := s.FileDepEdges("includes", "includes_system", "includes_compiler_macro", "includes_compiler_macro_direct", "includes_relative")
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +421,7 @@ func checkOrphanScripts(s *store.Store, _ Options) ([]Finding, error) {
 
 func checkDangling(s *store.Store, _ Options) ([]Finding, error) {
 	var out []Finding
-	dang, err := s.UnresolvedEdges("includes")
+	dang, err := s.UnresolvedEdges("includes", "includes_relative")
 	if err != nil {
 		return nil, err
 	}
@@ -581,14 +583,25 @@ func checkChurn(s *store.Store, opt Options) []Finding {
 	if opt.Root == "" {
 		return nil
 	}
-	out, err := exec.Command("git", "-C", opt.Root, "log", "--no-merges",
-		"--pretty=format:", "--name-only", "-n", strconv.Itoa(opt.ChurnCommits)).Output()
-	if err != nil {
-		return nil // not a git repo
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", opt.Root, "log", "--no-merges",
+		"--pretty=format:", "--name-only", "--relative", "-z", "-n", strconv.Itoa(opt.ChurnCommits), "--", ".")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		return nil
+	}
+	out, readErr := io.ReadAll(io.LimitReader(stdout, (1<<20)+1))
+	if len(out) > 1<<20 {
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil || waitErr != nil || len(out) > 1<<20 {
+		return nil // History is best-effort when Git fails or exceeds its budget.
 	}
 	counts := map[string]int{}
-	for _, line := range strings.Split(string(out), "\n") {
-		if line = strings.TrimSpace(line); line != "" {
+	for _, line := range strings.Split(string(out), "\x00") {
+		if line != "" {
 			counts[line]++
 		}
 	}

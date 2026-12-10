@@ -2,6 +2,23 @@ package extract
 
 import "testing"
 
+func TestDartFileValues(t *testing.T) {
+	r := mustExtract(t, "dart", "var alpha = 1, beta = 2;\nint gamma = 3, delta;\nlate String name;\nconst value = 4;\nclass C { int member = 1, other; static const int flag = 3; }\nvoid f() { int hidden = 2; }\n")
+	for _, name := range []string{"alpha", "beta", "gamma", "delta", "name", "value"} {
+		if !has(symNames(r, "variable"), name) {
+			t.Errorf("missing file variable %s: %+v", name, r.Symbols)
+		}
+	}
+	if has(symNames(r, "variable"), "hidden") {
+		t.Fatal("included a function-local variable")
+	}
+	for _, name := range []string{"member", "other", "flag"} {
+		if !has(symNames(r, "property"), name) {
+			t.Errorf("missing property %s: %+v", name, r.Symbols)
+		}
+	}
+}
+
 func TestDartExtractor(t *testing.T) {
 	src := "import 'dart:async';\n" +
 		"import 'package:flutter/material.dart';\n" +

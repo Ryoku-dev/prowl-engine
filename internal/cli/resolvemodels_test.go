@@ -123,7 +123,7 @@ func TestBundledEmbedderLoadsWithNoNetworkOrPath(t *testing.T) {
 func TestMaybeInferencerUsesOllamaForAssistOnly(t *testing.T) {
 	stubEmbedder(t, fakeEmbedder{}, nil)
 	srv := tagsServer(t, `{"models":[{"name":"gemma3:1b"}]}`)
-	cfg := config.Config{AI: config.AI{Enabled: true, AssistModel: "gemma3:1b", OllamaURL: srv.URL}}
+	cfg := config.Config{AI: config.AI{Enabled: true, Provider: "ollama", AssistModel: "gemma3:1b", OllamaURL: srv.URL}}
 	c, ok := application.DefaultInferencer(context.Background(), cfg).(assist.Composite)
 	if !ok {
 		t.Fatal("want assist.Composite")
@@ -142,7 +142,7 @@ func TestMaybeInferencerStaticWhenNoAssistModel(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // hide any claude/codex/omp
 	stubEmbedder(t, fakeEmbedder{}, nil)
 	srv := tagsServer(t, `{"models":[{"name":"some-other-model:latest"}]}`)
-	cfg := config.Config{AI: config.AI{Enabled: true, AssistModel: "gemma3:1b", OllamaURL: srv.URL}}
+	cfg := config.Config{AI: config.AI{Enabled: true, Provider: "ollama", AssistModel: "gemma3:1b", OllamaURL: srv.URL}}
 	c, ok := application.DefaultInferencer(context.Background(), cfg).(assist.Composite)
 	if !ok {
 		t.Fatal("want assist.Composite (bundled embeddings) when no Ollama assist model")
@@ -157,7 +157,7 @@ func TestMaybeInferencerStaticWhenNoAssistModel(t *testing.T) {
 func TestMaybeInferencerStaticPlusAgent(t *testing.T) {
 	stubEmbedder(t, fakeEmbedder{}, nil)
 	srv := tagsServer(t, `{"models":[{"name":"some-other-model:latest"}]}`)
-	cfg := config.Config{AI: config.AI{Enabled: true, OllamaURL: srv.URL, AgentCommand: "go"}}
+	cfg := config.Config{AI: config.AI{Enabled: true, Provider: "agent", OllamaURL: srv.URL, AgentCommand: "go"}}
 	c, ok := application.DefaultInferencer(context.Background(), cfg).(assist.Composite)
 	if !ok {
 		t.Fatal("want assist.Composite")
@@ -172,7 +172,7 @@ func TestMaybeInferencerStaticPlusAgent(t *testing.T) {
 func TestMaybeInferencerAgentOnlyWhenEmbedderUnavailable(t *testing.T) {
 	stubEmbedder(t, nil, fmt.Errorf("offline"))
 	srv := tagsServer(t, `{"models":[{"name":"some-other-model:latest"}]}`)
-	cfg := config.Config{AI: config.AI{Enabled: true, OllamaURL: srv.URL, AgentCommand: "go"}}
+	cfg := config.Config{AI: config.AI{Enabled: true, Provider: "agent", OllamaURL: srv.URL, AgentCommand: "go"}}
 	if _, ok := application.DefaultInferencer(context.Background(), cfg).(*assist.AgentCLI); !ok {
 		t.Fatal("want *assist.AgentCLI when embedder unavailable but agent present")
 	}

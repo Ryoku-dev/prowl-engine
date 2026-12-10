@@ -17,8 +17,10 @@ import (
 type Symbol struct {
 	Name, Kind, Signature, Parent string
 	StartLine, EndLine            int
+	NameOffset, ParentOffset      int
 	Complexity                    int
 	Doc                           string
+	GoReceiver                    string
 }
 
 // Resource is a shared value (color/font/path/var) declared or used in a file.
@@ -47,6 +49,7 @@ type Result struct {
 	Resources []Resource
 	Edges     []RawEdge
 	Chunks    []Chunk
+	GoPackage string
 }
 
 // Extractor derives a Result from a file's bytes.

@@ -3,12 +3,16 @@ package query
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
+	"github.com/cespare/xxhash/v2"
+	"github.com/neur0map/prowl/internal/boundedio"
 	"github.com/neur0map/prowl/internal/parse/extract"
+	"github.com/neur0map/prowl/internal/sourcefilter"
 	"github.com/neur0map/prowl/internal/store"
 )
 
@@ -66,16 +70,44 @@ func (q *Querier) Definition(root, target string) (Definition, error) {
 			return Definition{}, fmt.Errorf("no symbol named %q (try prowl find)", target)
 		}
 		hit = hits[0]
+		var exact store.SymbolHit
+		found := false
+		visit := func(candidate store.SymbolHit) bool {
+			if !found || findRank(candidate) < findRank(exact) {
+				exact, found = candidate, true
+			}
+			return findRank(exact) != 0
+		}
+		if err := q.s.VisitSymbolsByName(target, visit); err != nil {
+			return Definition{}, err
+		}
+		if !found {
+			separator, width := strings.LastIndex(target, "::"), 2
+			if dot := strings.LastIndex(target, "."); dot > separator {
+				separator, width = dot, 1
+			}
+			if separator > 0 && separator+width < len(target) {
+				if err := q.s.VisitSymbolsByOwnerAndName(target[:separator], target[separator+width:], target[separator:separator+width], visit); err != nil {
+					return Definition{}, err
+				}
+			}
+		}
+		if found {
+			hit = exact
+		}
 	}
 
-	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(hit.File)))
+	data, err := q.readIndexedFile(root, hit.File)
 	if err != nil {
-		return Definition{}, fmt.Errorf("read %s: %w", hit.File, err)
+		return Definition{}, err
 	}
 	lines := strings.Split(string(data), "\n")
 	start := hit.Line
 	if start < 1 {
 		start = 1
+	}
+	if start > len(lines) || (start == len(lines) && lines[start-1] == "") {
+		return Definition{}, fmt.Errorf("indexed symbol range for %s is no longer present; refresh the index", hit.File)
 	}
 	end := hit.EndLine
 	if end < start {
@@ -106,4 +138,36 @@ func (q *Querier) Definition(root, target string) (Definition, error) {
 		Code:      strings.Join(body, "\n"),
 		Truncated: truncated,
 	}, nil
+}
+
+func (q *Querier) readIndexedFile(root, name string) ([]byte, error) {
+	pinned, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", name, err)
+	}
+	defer pinned.Close()
+	if q.expectedRoot != nil {
+		info, statErr := pinned.Stat(".")
+		if statErr != nil || !os.SameFile(q.expectedRoot, info) {
+			return nil, fmt.Errorf("project root changed; refresh the index")
+		}
+	}
+	f, err := boundedio.OpenRegular(pinned, filepath.FromSlash(name))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", name, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", name, err)
+	}
+	data = sourcefilter.Canonical(name, data)
+	file, ok, err := q.s.GetFileByPath(name)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || file.Hash != strconv.FormatUint(xxhash.Sum64(data), 16) {
+		return nil, fmt.Errorf("indexed file %s changed; refresh the index", name)
+	}
+	return data, nil
 }

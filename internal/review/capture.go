@@ -95,6 +95,7 @@ type CaptureRunner interface {
 // accounting bounds without materializing gigabytes.
 type Capturer struct {
 	Root             string
+	ExpectedRoot     os.FileInfo
 	Runner           CaptureRunner
 	AfterFingerprint func() // test seam only
 
@@ -228,6 +229,12 @@ func (s *captureState) captureWorkspace() (Capture, error) {
 		return Capture{}, fmt.Errorf("review: open workspace root: %w", err)
 	}
 	defer root.Close()
+	if s.c.ExpectedRoot != nil {
+		identity, err := root.Stat(".")
+		if err != nil || !os.SameFile(identity, s.c.ExpectedRoot) {
+			return Capture{}, fmt.Errorf("%w: workspace root changed", ErrConcurrentModification)
+		}
+	}
 	s.root = root
 	s.baseHex = hex.EncodeToString(s.scope.Base.Value)
 
@@ -568,7 +575,7 @@ func (s *captureState) gitlinkTreeSide(rev, path string) (sideData, error) {
 		return sideData{}, fmt.Errorf("%w: missing tree/path for gitlink", ErrGitlinkUnresolved)
 	}
 	out, err := s.c.Runner.Output(s.ctx, s.c.Root, captureGitOutputLimit,
-		"ls-tree", "-z", "--full-tree", rev, "--", literalPathspec(path))
+		"ls-tree", "-z", rev, "--", literalPathspec(path))
 	if err != nil {
 		return sideData{}, err
 	}

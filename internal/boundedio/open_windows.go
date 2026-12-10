@@ -156,56 +156,6 @@ func openRegularNoFollow(root *os.Root, comps []string, name string) (*os.File, 
 	return os.NewFile(uintptr(handle), filepath.Join(root.Name(), name)), nil
 }
 
-type reparseDataHeader struct {
-	ReparseTag        uint32
-	ReparseDataLength uint16
-	Reserved          uint16
-}
-
-type symbolicLinkReparseBuffer struct {
-	SubstituteNameOffset uint16
-	SubstituteNameLength uint16
-	PrintNameOffset      uint16
-	PrintNameLength      uint16
-	Flags                uint32
-	PathBuffer           [1]uint16
-}
-
-type mountPointReparseBuffer struct {
-	SubstituteNameOffset uint16
-	SubstituteNameLength uint16
-	PrintNameOffset      uint16
-	PrintNameLength      uint16
-	PathBuffer           [1]uint16
-}
-
-func decodeReparseTarget(buf []byte) (string, error) {
-	if len(buf) < int(unsafe.Sizeof(reparseDataHeader{})) {
-		return "", fmt.Errorf("%w: truncated reparse buffer", os.ErrInvalid)
-	}
-	header := (*reparseDataHeader)(unsafe.Pointer(&buf[0]))
-	body := unsafe.Pointer(&buf[unsafe.Sizeof(reparseDataHeader{})])
-	pick := func(pathBuffer *uint16, printOff, printLen, substOff, substLen uint16) string {
-		off, length := printOff, printLen
-		if length == 0 {
-			off, length = substOff, substLen
-		}
-		words := (*[0xffff]uint16)(unsafe.Pointer(pathBuffer))
-		start := off / 2
-		return windows.UTF16ToString(words[start : start+length/2])
-	}
-	switch header.ReparseTag {
-	case windows.IO_REPARSE_TAG_SYMLINK:
-		data := (*symbolicLinkReparseBuffer)(body)
-		return pick(&data.PathBuffer[0], data.PrintNameOffset, data.PrintNameLength, data.SubstituteNameOffset, data.SubstituteNameLength), nil
-	case windows.IO_REPARSE_TAG_MOUNT_POINT:
-		data := (*mountPointReparseBuffer)(body)
-		return pick(&data.PathBuffer[0], data.PrintNameOffset, data.PrintNameLength, data.SubstituteNameOffset, data.SubstituteNameLength), nil
-	default:
-		return "", fmt.Errorf("%w: not a symbolic link", os.ErrInvalid)
-	}
-}
-
 func readlinkNoFollow(root *os.Root, comps []string, name string) (string, error) {
 	parent, release, err := walkParentsWindows(root, comps, name)
 	if err != nil {

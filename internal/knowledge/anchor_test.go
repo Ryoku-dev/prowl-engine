@@ -261,3 +261,56 @@ func TestRenamedSymbolAnchorRelocates(t *testing.T) {
 		t.Errorf("sizeless symbol anchor = %v, want missing", got.Status)
 	}
 }
+
+func TestFillMissingAnchorHashesRejectsOutsideProject(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.go")
+	if err := os.WriteFile(secret, []byte("secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(root, "link.go")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	rel, err := filepath.Rel(root, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := &Document{Prowl: Metadata{Anchors: []Anchor{{Path: "link.go", LineStart: 1, LineEnd: 1}, {Path: rel, LineStart: 1, LineEnd: 1}}}}
+	FillMissingAnchorHashes(doc, root, nil)
+	for _, a := range doc.Prowl.Anchors {
+		if a.ContentHash != "" {
+			t.Fatalf("hashed outside project: %+v", a)
+		}
+	}
+}
+
+func TestSnapshotBundleFilesRootStaysPinned(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "knowledge")
+	other := t.TempDir()
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "note.md"), []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "note.md"), []byte("outside"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := os.Rename(dir, dir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, dir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	snapshots, err := snapshotBundleFilesRoot(NewRepository(dir, nil), root, "note.md")
+	if err != nil || len(snapshots) != 1 || string(snapshots[0].data) != "original" {
+		t.Fatalf("snapshots=%+v err=%v", snapshots, err)
+	}
+}

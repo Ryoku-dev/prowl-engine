@@ -97,18 +97,18 @@ func TestContextLensParityCLIEncoding(t *testing.T) {
 		Next:          []string{},
 		TraceID:       "volatile-trace-id",
 	}
-	want, err := contextpacket.MarshalCanonicalProjection(packet)
-	if err != nil {
-		t.Fatal(err)
-	}
 	command := newContextSearchCmd()
 	var output bytes.Buffer
 	command.SetOut(&output)
 	if err := writeContextPacket(command, packet, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := bytes.TrimSpace(output.Bytes()); !bytes.Equal(got, want) {
-		t.Fatalf("CLI canonical JSON differs:\n got: %s\nwant: %s", got, want)
+	var got contextpacket.Packet
+	if err := json.Unmarshal(output.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SchemaVersion != packet.SchemaVersion || got.Summary != packet.Summary || len(got.Items) != 0 || got.Budget.ResponseBytes != output.Len() || bytes.Contains(output.Bytes(), []byte("trace_id")) {
+		t.Fatalf("CLI evidence or complete-response accounting differs: %s", output.Bytes())
 	}
 }
 

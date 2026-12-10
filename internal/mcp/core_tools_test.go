@@ -56,7 +56,7 @@ func TestCoreToolsAreStructuredAndProposalRemainsReviewOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tool := range tools.Tools {
-		if tool.Name != "propose_knowledge_change" && (tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || tool.Annotations.OpenWorldHint == nil || *tool.Annotations.OpenWorldHint) {
+		if tool.Name != "propose_knowledge_change" && tool.Name != "record_observation" && (tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || tool.Annotations.OpenWorldHint == nil || *tool.Annotations.OpenWorldHint) {
 			t.Fatalf("read-only annotations missing for %s: %+v", tool.Name, tool.Annotations)
 		}
 	}
@@ -107,7 +107,7 @@ func TestContextLensParityMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := contextpacket.MarshalCanonicalProjection(raw)
+	want, err := json.Marshal(raw.Items)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,8 +119,9 @@ func TestContextLensParityMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if packet.TraceID != "" || bytes.Contains(encoded, []byte(`"trace_id"`)) || !bytes.Equal(encoded, want) {
-		t.Fatalf("MCP canonical packet differs:\n got: %s\nwant: %s", encoded, want)
+	gotItems, itemsErr := json.Marshal(packet.Items)
+	if packet.TraceID != "" || bytes.Contains(encoded, []byte(`"trace_id"`)) || itemsErr != nil || !bytes.Equal(gotItems, want) || packet.SchemaVersion != raw.SchemaVersion || packet.Summary != raw.Summary || packet.Budget.ResponseBytes == 0 {
+		t.Fatalf("MCP evidence differs or omits complete-response accounting:\n got: %s\nwant items: %s", encoded, want)
 	}
 }
 

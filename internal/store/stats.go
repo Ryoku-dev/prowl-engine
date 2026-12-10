@@ -1,8 +1,11 @@
 package store
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"strconv"
+	"strings"
 )
 
 // Stats are cumulative usage counters behind the savings report:
@@ -75,39 +78,75 @@ func (s *Store) FileSizes() (map[string]int64, error) {
 // once per query the CLI or MCP server answers, so 'prowl status' reflects
 // every delivery path, not just MCP.
 func (s *Store) RecordAnswer(out any) error {
-	data, err := json.Marshal(out)
+	measurement, err := s.MeasureAnswer(out)
 	if err != nil {
 		return err
 	}
+	return s.BumpStats(1, measurement.AnswerBytes, measurement.BaselineBytes)
+}
+
+// MeasureAnswer estimates the whole-file baseline for one answer without updating counters.
+func (s *Store) MeasureAnswer(out any) (Stats, error) {
+	data, err := json.Marshal(out)
+	if err != nil {
+		return Stats{}, err
+	}
 	refs := map[string]bool{}
-	var walk func(v any)
-	walk = func(v any) {
+	var walk func(v any, key string)
+	walk = func(v any, key string) {
 		switch t := v.(type) {
 		case string:
-			refs[t] = true
+			if key == "file" || key == "path" || key == "files" || key == "direct_files" || key == "new_path" {
+				refs[t] = true
+			}
 		case []any:
 			for _, e := range t {
-				walk(e)
+				walk(e, key)
 			}
 		case map[string]any:
-			for _, e := range t {
-				walk(e)
+			for field, e := range t {
+				walk(e, field)
 			}
 		}
 	}
 	var generic any
 	if json.Unmarshal(data, &generic) == nil {
-		walk(generic)
-	}
-	sizes, err := s.FileSizes()
-	if err != nil {
-		return err
+		walk(generic, "")
 	}
 	var baseline int64
+	runner := s.sql()
+	if s.tx == nil && len(refs) > 256 {
+		tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return Stats{}, err
+		}
+		defer tx.Rollback()
+		runner = tx
+	}
+	batch := make([]any, 0, 256)
+	measureBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		query := `SELECT COALESCE(SUM(size), 0) FROM files WHERE rel_path IN (` + strings.TrimRight(strings.Repeat("?,", len(batch)), ",") + `)`
+		var size int64
+		if err := runner.QueryRow(query, batch...).Scan(&size); err != nil {
+			return err
+		}
+		baseline += size
+		batch = batch[:0]
+		return nil
+	}
 	for p := range refs {
-		if sz, ok := sizes[p]; ok {
-			baseline += sz
+		batch = append(batch, p)
+		if len(batch) == cap(batch) {
+			if err := measureBatch(); err != nil {
+				return Stats{}, err
+			}
 		}
 	}
-	return s.BumpStats(1, int64(len(data)), baseline)
+	if err := measureBatch(); err != nil {
+		return Stats{}, err
+	}
+	return Stats{Queries: 1, AnswerBytes: int64(len(data)), BaselineBytes: baseline}, nil
 }

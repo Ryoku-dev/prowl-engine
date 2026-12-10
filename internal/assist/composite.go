@@ -9,6 +9,17 @@ type Embedder interface {
 	Embed(ctx context.Context, texts []string) ([][]float32, error)
 }
 
+type TextWindow struct{ Start, End int }
+
+func (c Composite) EmbeddingWindows(ctx context.Context, text string) ([]TextWindow, error) {
+	if splitter, ok := c.Emb.(interface {
+		EmbeddingWindows(context.Context, string) ([]TextWindow, error)
+	}); ok {
+		return splitter.EmbeddingWindows(ctx, text)
+	}
+	return []TextWindow{{Start: 0, End: len(text)}}, nil
+}
+
 // Composite serves embeddings from Emb and generation/rerank from Assist. Assist
 // may be nil: rewrite becomes a no-op and rerank keeps the input order, so vector
 // + FTS search still works with no local LLM or coding agent. It exists so the

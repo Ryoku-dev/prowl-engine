@@ -16,12 +16,14 @@ const (
 
 // Request asks the compiler for bounded project context.
 type Request struct {
-	Question     string            `json:"question,omitempty"`
-	IDs          []string          `json:"ids"`
-	Mode         Mode              `json:"mode"`
-	BudgetTokens int               `json:"budget_tokens,omitempty"`
-	BudgetBytes  int               `json:"budget_bytes,omitempty"`
-	Filters      map[string]string `json:"filters"`
+	Question       string            `json:"question,omitempty"`
+	IDs            []string          `json:"ids,omitempty"`
+	Mode           Mode              `json:"mode,omitempty"`
+	BudgetTokens   int               `json:"budget_tokens,omitempty"`
+	BudgetBytes    int               `json:"budget_bytes,omitempty"`
+	ResponseBytes  int               `json:"response_bytes,omitempty"`
+	ResponseTokens int               `json:"response_tokens,omitempty"`
+	Filters        map[string]string `json:"filters,omitempty"`
 	// Reranker overrides the service-level semantic reranker for a single
 	// request. It is runtime-only and never serialized.
 	Reranker SemanticReranker `json:"-"`
@@ -54,11 +56,15 @@ type Item struct {
 
 // Budget reports requested and consumed estimated context cost.
 type Budget struct {
-	RequestedTokens int `json:"requested_tokens,omitempty"`
-	RequestedBytes  int `json:"requested_bytes,omitempty"`
-	EstimatedTokens int `json:"estimated_tokens"`
-	EstimatedBytes  int `json:"estimated_bytes"`
-	ExactBytes      int `json:"exact_bytes"`
+	RequestedTokens         int `json:"requested_tokens,omitempty"`
+	RequestedBytes          int `json:"requested_bytes,omitempty"`
+	EstimatedTokens         int `json:"estimated_tokens"`
+	EstimatedBytes          int `json:"estimated_bytes"`
+	ExactBytes              int `json:"exact_bytes"`
+	ResponseRequestedBytes  int `json:"response_requested_bytes,omitempty"`
+	ResponseRequestedTokens int `json:"response_requested_tokens,omitempty"`
+	ResponseBytes           int `json:"response_bytes,omitempty"`
+	ResponseEstimatedTokens int `json:"response_estimated_tokens,omitempty"`
 }
 
 // Packet is the stable context result shared by every transport.
@@ -70,7 +76,10 @@ type Packet struct {
 	Budget        Budget         `json:"budget"`
 	Omitted       map[string]int `json:"omitted"`
 	Next          []string       `json:"next"`
-	TraceID       string         `json:"trace_id,omitempty"`
+	PacketID      string         `json:"packet_id,omitempty"`
+	Generation    string         `json:"generation,omitempty"`
+	OmittedIDs    []string       `json:"omitted_ids,omitempty"`
+	TraceID       string         `json:"-"`
 }
 
 // Validate rejects ambiguous or unbounded requests.
@@ -83,11 +92,14 @@ func (request *Request) Validate() error {
 	default:
 		return fmt.Errorf("unknown context mode %q", request.Mode)
 	}
-	if request.BudgetTokens < 0 || request.BudgetBytes < 0 {
+	if request.BudgetTokens < 0 || request.BudgetBytes < 0 || request.ResponseBytes < 0 || request.ResponseTokens < 0 {
 		return fmt.Errorf("context budgets cannot be negative")
 	}
 	if request.Mode == ModeFull && request.BudgetTokens == 0 && request.BudgetBytes == 0 {
 		return fmt.Errorf("full context requires --budget-tokens or --budget-bytes")
+	}
+	if len(request.Question) > 8192 || len(request.IDs) > 128 {
+		return fmt.Errorf("context request exceeds its question or ID limit")
 	}
 	if request.IDs == nil {
 		request.IDs = []string{}
@@ -101,6 +113,6 @@ func (request *Request) Validate() error {
 func emptyPacket(request Request) Packet {
 	return Packet{
 		SchemaVersion: PacketSchemaVersion, Question: request.Question, Items: []Item{}, Omitted: map[string]int{}, Next: []string{},
-		Budget: Budget{RequestedTokens: request.BudgetTokens, RequestedBytes: request.BudgetBytes},
+		Budget: Budget{RequestedTokens: request.BudgetTokens, RequestedBytes: request.BudgetBytes, ResponseRequestedBytes: request.ResponseBytes, ResponseRequestedTokens: request.ResponseTokens},
 	}
 }

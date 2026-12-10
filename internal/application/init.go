@@ -63,7 +63,10 @@ func InitializeProject(ctx context.Context, opt InitOptions) (index.Summary, err
 	if opt.AssistModel != "" {
 		cfg.AI.AssistModel = opt.AssistModel
 	}
-	if opt.Provider != "" {
+	if opt.Provider == "static" {
+		cfg.AI.Provider = ""
+		cfg.AI.AgentCommand = ""
+	} else if opt.Provider != "" {
 		cfg.AI.Provider = opt.Provider
 	}
 	if opt.AgentCommand != "" {

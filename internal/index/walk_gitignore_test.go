@@ -1,10 +1,101 @@
 package index
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestSubfolderHonorsRepositoryGitignore(t *testing.T) {
+	repo := t.TempDir()
+	for name, body := range map[string]string{
+		".gitignore":               "apps/*/dist\n",
+		"apps/server/src/main.ts":  "export const value = 1",
+		"apps/server/dist/main.js": "generated",
+	} {
+		path := filepath.Join(repo, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(repo, "apps/server")
+	walked, err := Walk(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := sourceSnapshotWithOptionsContext(context.Background(), root, Options{}, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, paths := range map[string][]string{"walk": walked, "bounded": snapshot.Paths} {
+		foundSource := false
+		for _, path := range paths {
+			if path == "dist/main.js" {
+				t.Errorf("%s included ignored build output: %v", name, paths)
+			}
+			if path == "src/main.ts" {
+				foundSource = true
+			}
+		}
+		if !foundSource {
+			t.Errorf("%s omitted source: %v", name, paths)
+		}
+	}
+}
+
+func TestAncestorGitignorePrecedenceAndRepositoryBoundary(t *testing.T) {
+	base := t.TempDir()
+	write := func(name, contents string) {
+		path := filepath.Join(base, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".gitignore", "*.ts\n")
+	write("repo/.gitignore", "*.log\n*.tmp\n")
+	write("repo/apps/.gitignore", "!keep.tmp\n")
+	write("repo/apps/server/src/main.ts", "source")
+	write("repo/apps/server/keep.tmp", "keep")
+	write("repo/apps/server/drop.log", "ignored")
+	write("repo/apps/server/drop.tmp", "ignored")
+	if err := os.Mkdir(filepath.Join(base, "repo/.git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(base, "repo/apps/server")
+	for _, bounded := range []bool{false, true} {
+		var paths []string
+		if bounded {
+			snapshot, err := sourceSnapshotWithOptionsContext(context.Background(), root, Options{}, 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			paths = snapshot.Paths
+		} else {
+			var err error
+			paths, err = Walk(root, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		found := make(map[string]bool)
+		for _, path := range paths {
+			found[path] = true
+		}
+		if !found["src/main.ts"] || !found["keep.tmp"] || found["drop.log"] || found["drop.tmp"] {
+			t.Errorf("bounded=%v: unexpected paths %v", bounded, paths)
+		}
+	}
+}
 
 // TestWalkNegationReinclude covers the monorepo pattern of ignoring a tree and
 // re-including a subtree (`packages/*/*/` then `!packages/*/src/`), plus the

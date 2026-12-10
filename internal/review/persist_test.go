@@ -724,7 +724,7 @@ func TestPlanStoreLeaseSymlinkRejected(t *testing.T) {
 // different device (so the move would not be atomic), leaving it caller-owned.
 func TestPlanStoreLeaseCrossDeviceRejected(t *testing.T) {
 	store := newStore(t)
-	store.sameDevice = func(_, _ string) (bool, error) { return false, nil }
+	store.sameDevice = func(_, _ os.FileInfo) (bool, error) { return false, nil }
 	ctx := context.Background()
 	a := makeArtifacts("xdev")
 	lease := makeLease(t, store, "marker")
@@ -1160,7 +1160,7 @@ func TestPlanStoreLeaseSymlinkSwapDuringConsume(t *testing.T) {
 	lease := makeLease(t, store, "marker")
 	// Emulate a concurrent actor: replace the validated lease directory with a
 	// symlink to the victim just as the device check runs, then allow the move.
-	store.sameDevice = func(x, y string) (bool, error) {
+	store.sameDevice = func(x, y os.FileInfo) (bool, error) {
 		if err := os.RemoveAll(lease.Dir()); err != nil {
 			return false, err
 		}
@@ -1224,10 +1224,10 @@ func TestPlanStoreRollbackPreservesSnapshotWhenRestoreFails(t *testing.T) {
 	}
 	// Let the lease move succeed but force the rollback restore to fail.
 	calls := 0
-	store.renameFn = func(oldpath, newpath string) error {
+	store.renameFn = func(oldRoot *os.Root, oldName string, newRoot *os.Root, newName string) error {
 		calls++
 		if calls == 1 {
-			return os.Rename(oldpath, newpath) // the lease move into temp
+			return renameBetweenRoots(oldRoot, oldName, newRoot, newName) // the lease move into temp
 		}
 		return fmt.Errorf("forced rollback failure")
 	}

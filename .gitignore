@@ -25,3 +25,19 @@
 # Prowl-generated local artifacts (from dogfooding in this repo).
 /AGENTS.md
 .prowl-setup.lock
+# prowl-agent: derived state
+!.prowl/
+.prowl/*
+!.prowl/config.toml
+!.prowl/rules.toml
+!.prowl/knowledge/
+!.prowl/knowledge/**
+!.prowl/proposals/
+!.prowl/proposals/**
+.prowl/index.db*
+.prowl/cache/
+.prowl/logs/
+.prowl/editor/
+.prowl/setup-applies.json
+.prowl-setup.lock
+# /prowl-agent: derived state

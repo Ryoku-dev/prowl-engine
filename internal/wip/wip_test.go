@@ -34,6 +34,35 @@ func write(t *testing.T, root, rel, content string) {
 	}
 }
 
+func TestInvestigateScopesNestedProjectAndDoesNotReadOutsideSymlinks(t *testing.T) {
+	repo := t.TempDir()
+	git(t, repo, "init")
+	git(t, repo, "config", "user.email", "wip@example.test")
+	git(t, repo, "config", "user.name", "WIP Test")
+	write(t, repo, "app/line\tbreak.go", "package sample\n")
+	write(t, repo, "outside.go", "package outside\n")
+	git(t, repo, "add", ".")
+	git(t, repo, "commit", "-m", "base")
+	write(t, repo, "app/line\tbreak.go", "package sample\n// TODO: inside\n")
+	write(t, repo, "outside.go", "package outside\n// TODO: outside\n")
+	write(t, repo, "app/new\nfile.go", "package sample\n// FIXME: new\n")
+	write(t, repo, "outside-new.go", "package outside\n// TODO: outside\n")
+	if err := os.Symlink(filepath.Join(repo, "outside.go"), filepath.Join(repo, "app", "linked.go")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	report, err := Investigate(context.Background(), filepath.Join(repo, "app"), nil, nil, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := map[string]FileReport{}
+	for _, f := range report.Files {
+		byPath[f.Path] = f
+	}
+	if len(byPath) != 3 || len(byPath["line\tbreak.go"].Markers) != 1 || len(byPath["new\nfile.go"].Markers) != 1 || len(byPath["linked.go"].Markers) != 0 {
+		t.Fatalf("unexpected nested report: %+v", report)
+	}
+}
+
 func TestInvestigateReportsStatusesMarkersAndImpact(t *testing.T) {
 	root := t.TempDir()
 	git(t, root, "init")
@@ -128,5 +157,29 @@ func TestInvestigateCustomMarkersOnly(t *testing.T) {
 	markers := report.Files[0].Markers
 	if len(markers) != 1 || markers[0].Kind != "REVIEW" {
 		t.Fatalf("markers = %+v, want only the custom REVIEW marker", markers)
+	}
+}
+
+func TestInvestigateRejectsRetargetedExpectedRoot(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	other := filepath.Join(base, "other")
+	for _, dir := range []string{root, other} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expected, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(root, filepath.Join(base, "original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Investigate(context.Background(), root, nil, nil, Options{ExpectedRoot: expected}); err == nil {
+		t.Fatal("accepted retargeted root")
 	}
 }

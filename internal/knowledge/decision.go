@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -112,25 +113,63 @@ func (inbox *ReviewInbox) Describe(id string) (ProposalState, error) {
 // Decide applies or rejects a proposal under an exclusive proposal-inbox lock.
 // It checks the optimistic version before mutation, records a rooted rollback
 // plan, and writes exactly one immutable audit record per idempotency key.
-func (inbox *ReviewInbox) Decide(ctx context.Context, request DecisionRequest, now time.Time) (DecisionResult, error) {
+func (inbox *ReviewInbox) Decide(ctx context.Context, request DecisionRequest, now time.Time) (result DecisionResult, resultErr error) {
 	if err := request.validate(); err != nil {
 		return DecisionResult{}, err
 	}
 	if inbox == nil || inbox.Repository == nil || inbox.Repository.Codec == nil {
 		return DecisionResult{}, errors.New("knowledge repository is required")
 	}
-	if err := os.MkdirAll(inbox.Root, 0o755); err != nil {
-		return DecisionResult{}, err
+	if inbox.pinnedRoot != nil {
+		unlock, err := inbox.lockPinnedTransaction(ctx)
+		if err != nil {
+			return DecisionResult{}, err
+		}
+		defer unlock()
+		defer func() {
+			if err := inbox.checkProjectBinding(); err != nil {
+				result = DecisionResult{}
+				resultErr = errors.Join(resultErr, err)
+			}
+		}()
+	} else {
+		if err := os.MkdirAll(inbox.Root, 0o755); err != nil {
+			return DecisionResult{}, err
+		}
+		if !supportsPinnedDecisionLock(runtime.GOOS) {
+			lock := flock.New(filepath.Join(inbox.Root, ".decision.lock"))
+			locked, err := lock.TryLockContext(ctx, decisionLockTimeout)
+			if err != nil {
+				return DecisionResult{}, err
+			}
+			if !locked {
+				return DecisionResult{}, ErrDecisionInProgress
+			}
+			defer func() { _ = lock.Unlock() }()
+		} else {
+			root, err := os.OpenRoot(inbox.Root)
+			if err != nil {
+				return DecisionResult{}, err
+			}
+			defer root.Close()
+			unlock, err := lockPinnedInbox(ctx, root)
+			if err != nil {
+				return DecisionResult{}, err
+			}
+			defer unlock()
+			bundle, err := inbox.Repository.openRoot()
+			if err != nil {
+				return DecisionResult{}, err
+			}
+			defer bundle.Close()
+			pinnedRepo := *inbox.Repository
+			pinnedRepo.pinnedRoot = bundle
+			pinnedInbox := *inbox
+			pinnedInbox.pinnedRoot = root
+			pinnedInbox.Repository = &pinnedRepo
+			inbox = &pinnedInbox
+		}
 	}
-	lock := flock.New(filepath.Join(inbox.Root, ".decision.lock"))
-	locked, err := lock.TryLockContext(ctx, decisionLockTimeout)
-	if err != nil {
-		return DecisionResult{}, err
-	}
-	if !locked {
-		return DecisionResult{}, ErrDecisionInProgress
-	}
-	defer func() { _ = lock.Unlock() }()
 	if err := inbox.recoverDecisionTransaction(request.ProposalID); err != nil {
 		return DecisionResult{}, err
 	}
@@ -199,6 +238,15 @@ func (inbox *ReviewInbox) Decide(ctx context.Context, request DecisionRequest, n
 	return DecisionResult{Proposal: *proposal, Version: actualVersion, Audit: *proposal.Decision}, nil
 }
 
+func supportsPinnedDecisionLock(goos string) bool {
+	switch goos {
+	case "linux", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly":
+		return true
+	default:
+		return false
+	}
+}
+
 func (request DecisionRequest) validate() error {
 	if request.Action != DecisionAccept && request.Action != DecisionReject || !validDecisionField(request.ProposalID) || !validDecisionField(request.ExpectedVersion) || !validDecisionField(request.IdempotencyKey) || !validDecisionField(request.PrincipalID) {
 		return ErrInvalidDecisionRequest
@@ -239,7 +287,7 @@ func (inbox *ReviewInbox) proposalVersion(proposal *Proposal) (string, error) {
 	if proposal == nil {
 		return "", errors.New("proposal is required")
 	}
-	candidate, err := readRootFile(inbox.Root, proposal.CandidatePath, MaxDocumentBytes)
+	candidate, err := inbox.readRootFile(proposal.CandidatePath, MaxDocumentBytes)
 	if err != nil {
 		return "", err
 	}

@@ -134,28 +134,30 @@ func (inbox *ReviewInbox) recoverDecisionTransaction(id string) error {
 	if err := inbox.validDecisionTransaction(transaction, id); err != nil {
 		return err
 	}
+	stored, err := inbox.load(id)
+	if err != nil {
+		return err
+	}
+	// The proposal record commits last; later decisions may already have changed
+	// the shared index and log, so a committed journal must never roll them back.
+	if stored.Decision != nil {
+		if !sameProposal(*stored, transaction.Proposal) {
+			return errors.New("proposal decision transaction conflicts with proposal record")
+		}
+		return inbox.removeDecisionTransaction(id)
+	}
 	original := volatileSnapshots(transaction.Snapshots)
 	results := volatileSnapshots(transaction.Results)
 	current, err := snapshotBundleFiles(inbox.Repository, transaction.Proposal.TargetPath, "index.md", "log.md")
 	if err != nil {
 		return err
 	}
-	candidate, candidateErr := readRootFile(inbox.Root, transaction.Proposal.CandidatePath, MaxDocumentBytes)
+	candidate, candidateErr := inbox.readRootFile(transaction.Proposal.CandidatePath, MaxDocumentBytes)
 	candidateMatches := candidateErr == nil && bytes.Equal(candidate, transaction.Candidate)
 	if candidateErr != nil && !os.IsNotExist(candidateErr) {
 		return candidateErr
 	}
 	if candidateMatches && snapshotsMatch(current, results) {
-		stored, err := inbox.load(id)
-		if err != nil {
-			return err
-		}
-		if stored.Decision != nil {
-			if !sameProposal(*stored, transaction.Proposal) {
-				return errors.New("proposal decision transaction conflicts with proposal record")
-			}
-			return inbox.removeDecisionTransaction(id)
-		}
 		if stored.Status != "proposed" || !sameProposal(*stored, transaction.Proposal, "Decision", "Status", "ReviewedAt") {
 			return errors.New("proposal decision transaction conflicts with proposal record")
 		}
@@ -223,7 +225,7 @@ func (inbox *ReviewInbox) writeCanonicalSnapshots(snapshots, expected []fileSnap
 	if len(snapshots) != len(expected) {
 		return errors.New("canonical snapshot count mismatch")
 	}
-	root, err := os.OpenRoot(inbox.Repository.Root)
+	root, err := inbox.Repository.openRoot()
 	if err != nil {
 		return err
 	}
@@ -232,7 +234,7 @@ func (inbox *ReviewInbox) writeCanonicalSnapshots(snapshots, expected []fileSnap
 		if !snapshot.exists || snapshot.path != expected[index].path {
 			return errors.New("invalid canonical result")
 		}
-		current, err := snapshotBundleFiles(inbox.Repository, snapshot.path)
+		current, err := snapshotBundleFilesRoot(inbox.Repository, root, snapshot.path)
 		if err != nil {
 			return err
 		}
@@ -247,7 +249,7 @@ func (inbox *ReviewInbox) writeCanonicalSnapshots(snapshots, expected []fileSnap
 }
 
 func (inbox *ReviewInbox) readDecisionTransaction(id string) (*decisionTransaction, error) {
-	data, err := readRootFile(inbox.Root, filepath.ToSlash(filepath.Join(id, decisionTransactionFile)), maxDecisionTransactionBytes)
+	data, err := inbox.readRootFile(filepath.ToSlash(filepath.Join(id, decisionTransactionFile)), maxDecisionTransactionBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +271,7 @@ func (inbox *ReviewInbox) writeDecisionTransaction(transaction *decisionTransact
 	if int64(len(data)) > maxDecisionTransactionBytes {
 		return errors.New("proposal decision transaction exceeds bounds")
 	}
-	root, err := os.OpenRoot(inbox.Root)
+	root, err := inbox.openRoot()
 	if err != nil {
 		return err
 	}
@@ -278,7 +280,7 @@ func (inbox *ReviewInbox) writeDecisionTransaction(transaction *decisionTransact
 }
 
 func (inbox *ReviewInbox) removeDecisionTransaction(id string) error {
-	root, err := os.OpenRoot(inbox.Root)
+	root, err := inbox.openRoot()
 	if err != nil {
 		return err
 	}

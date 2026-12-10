@@ -18,7 +18,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/neur0map/prowl/internal/boundedio"
 	"github.com/neur0map/prowl/internal/query"
+	"github.com/neur0map/prowl/internal/rootcwd"
 )
 
 // DefaultMarkers are the unfinished-work tags scanned inside uncommitted files.
@@ -43,6 +45,7 @@ type Options struct {
 	Markers      []string
 	MaxFileBytes int64
 	MaxMarkers   int
+	ExpectedRoot os.FileInfo
 }
 
 func (o Options) markers() []string {
@@ -119,9 +122,23 @@ func Investigate(ctx context.Context, root string, indexed map[string]bool, blas
 	if root == "" {
 		return Report{Clean: true, Files: []FileReport{}}, nil
 	}
-	states, err := collectStates(ctx, root)
+	rootFS, err := os.OpenRoot(root)
 	if err != nil {
 		return Report{}, err
+	}
+	defer rootFS.Close()
+	if opts.ExpectedRoot != nil {
+		info, err := rootFS.Stat(".")
+		if err != nil || !os.SameFile(opts.ExpectedRoot, info) {
+			return Report{}, fmt.Errorf("project root changed; refresh the index")
+		}
+	}
+	states, err := collectStates(ctx, root, rootFS, opts.ExpectedRoot != nil)
+	if err != nil {
+		return Report{}, err
+	}
+	if len(states) > 1000 {
+		return Report{}, fmt.Errorf("too many changed files to investigate (maximum 1000)")
 	}
 	paths := make([]string, 0, len(states))
 	for path := range states {
@@ -138,7 +155,7 @@ func Investigate(ctx context.Context, root string, indexed map[string]bool, blas
 		state := states[path]
 		fr := FileReport{Path: path, Status: state.label(), Indexed: indexed[path]}
 		if !state.deleted {
-			markers := scanMarkers(filepath.Join(root, filepath.FromSlash(path)), pattern, opts.maxFileBytes(), opts.maxMarkers())
+			markers := scanMarkers(ctx, rootFS, filepath.FromSlash(path), pattern, opts.maxFileBytes(), opts.maxMarkers())
 			fr.Markers = markers
 			report.Counts.Markers += len(markers)
 		}
@@ -187,32 +204,35 @@ func countState(c *Counts, s fileState) {
 
 // collectStates merges staged, unstaged, and untracked git views into one map of
 // project-relative slash paths.
-func collectStates(ctx context.Context, root string) (map[string]fileState, error) {
+func collectStates(ctx context.Context, root string, rootFS *os.Root, required bool) (map[string]fileState, error) {
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
 	states := map[string]fileState{}
 	applyNameStatus := func(args []string, mark func(*fileState, byte)) error {
-		out, err := gitOutput(ctx, root, args...)
+		out, err := gitOutput(ctx, root, rootFS, required, args...)
 		if err != nil {
 			return err
 		}
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-			if line == "" {
-				continue
+		fields := bytes.Split(out, []byte{0})
+		if len(fields) > 0 && len(fields[len(fields)-1]) == 0 {
+			fields = fields[:len(fields)-1]
+		}
+		if len(fields)%2 != 0 {
+			return fmt.Errorf("invalid git status output")
+		}
+		for i := 0; i < len(fields); i += 2 {
+			if len(fields[i]) == 0 || len(fields[i+1]) == 0 {
+				return fmt.Errorf("invalid git status output")
 			}
-			fields := strings.Split(line, "\t")
-			if len(fields) < 2 {
-				continue
-			}
-			code := fields[0][0]
-			path := filepath.ToSlash(fields[len(fields)-1])
+			code := fields[i][0]
+			path := filepath.ToSlash(string(fields[i+1]))
 			state := states[path]
 			mark(&state, code)
 			states[path] = state
 		}
 		return nil
 	}
-	if err := applyNameStatus([]string{"diff", "--name-status", "--cached"}, func(s *fileState, code byte) {
+	if err := applyNameStatus([]string{"diff", "--relative", "--no-renames", "--name-status", "-z", "--cached", "--", "."}, func(s *fileState, code byte) {
 		s.staged = true
 		if code == 'D' {
 			s.deleted = true
@@ -220,7 +240,7 @@ func collectStates(ctx context.Context, root string) (map[string]fileState, erro
 	}); err != nil {
 		return nil, err
 	}
-	if err := applyNameStatus([]string{"diff", "--name-status"}, func(s *fileState, code byte) {
+	if err := applyNameStatus([]string{"diff", "--relative", "--no-renames", "--name-status", "-z", "--", "."}, func(s *fileState, code byte) {
 		if code == 'D' {
 			s.deleted = true
 		} else {
@@ -229,15 +249,15 @@ func collectStates(ctx context.Context, root string) (map[string]fileState, erro
 	}); err != nil {
 		return nil, err
 	}
-	out, err := gitOutput(ctx, root, "ls-files", "--others", "--exclude-standard")
+	out, err := gitOutput(ctx, root, rootFS, required, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
 	if err != nil {
 		return nil, err
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if line == "" {
+	for _, line := range bytes.Split(out, []byte{0}) {
+		if len(line) == 0 {
 			continue
 		}
-		path := filepath.ToSlash(line)
+		path := filepath.ToSlash(string(line))
 		state := states[path]
 		state.untracked = true
 		states[path] = state
@@ -262,12 +282,13 @@ func markerPattern(markers []string) (*regexp.Regexp, error) {
 // scanMarkers reads a working-tree file and returns its unfinished-work markers.
 // Missing, oversized, or binary files yield no markers rather than an error, so
 // one unreadable file never fails the whole report.
-func scanMarkers(absPath string, pattern *regexp.Regexp, maxBytes int64, maxMarkers int) []Marker {
-	info, err := os.Stat(absPath)
-	if err != nil || info.IsDir() || info.Size() > maxBytes {
+func scanMarkers(ctx context.Context, root *os.Root, path string, pattern *regexp.Regexp, maxBytes int64, maxMarkers int) []Marker {
+	file, err := boundedio.OpenRegularNoFollow(root, path)
+	if err != nil {
 		return nil
 	}
-	data, err := os.ReadFile(absPath)
+	defer file.Close()
+	data, err := boundedio.ReadAllContext(ctx, file, maxBytes)
 	if err != nil || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return nil
 	}
@@ -291,15 +312,17 @@ func scanMarkers(absPath string, pattern *regexp.Regexp, maxBytes int64, maxMark
 	return markers
 }
 
-func gitOutput(ctx context.Context, root string, args ...string) ([]byte, error) {
+func gitOutput(ctx context.Context, root string, rootFS *os.Root, required bool, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, "git", args...)
-	command.Dir = root
+	closeDir, err := rootcwd.Bind(command, rootFS, root, required)
+	if err != nil {
+		return nil, err
+	}
+	defer closeDir()
 	stdout, err := command.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
-	var stderr bytes.Buffer
-	command.Stderr = &stderr
 	if err := command.Start(); err != nil {
 		return nil, err
 	}

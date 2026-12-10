@@ -2,6 +2,21 @@ package extract
 
 import "testing"
 
+func TestCSharpProperties(t *testing.T) {
+	r := mustExtract(t, "csharp", `class Cache { public int Limit { get; set; } public static bool Enabled => true; }`)
+	for _, name := range []string{"Limit", "Enabled"} {
+		found := false
+		for _, symbol := range r.Symbols {
+			if symbol.Name == name && symbol.Kind == "property" && symbol.Parent == "Cache" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing property %s: %+v", name, r.Symbols)
+		}
+	}
+}
+
 func TestCsharpExtractor(t *testing.T) {
 	src := "using System;\n" +
 		"using App.Services;\n" +

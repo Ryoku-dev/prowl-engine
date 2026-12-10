@@ -28,24 +28,21 @@ var LoadEmbedder = func(context.Context) (assist.Embedder, error) {
 // Stored vectors are keyed by their producing model. Choosing an embedder by
 // whether another service is reachable would invalidate and rebuild the vector
 // index whenever that service came or went. One embedder keeps the vector space
-// stable. Generation and rerank need a language model: Ollama when reachable,
-// then a coding-agent CLI, then no helper while vector and lexical search remain.
+// stable. Generation and reranking are opt-in through an explicit provider;
+// merely finding an installed coding agent never invokes it or spends a quota.
 func DefaultInferencer(ctx context.Context, cfg config.Config) assist.Inferencer {
 	if !cfg.AI.Enabled {
 		return nil
 	}
 	var helper assist.Inferencer
-	if cfg.AI.Provider != "agent" && cfg.AI.AssistModel != "" {
+	if cfg.AI.Provider == "ollama" && cfg.AI.AssistModel != "" {
 		ollama := assist.NewOllama(cfg.AI.OllamaURL, cfg.AI.AssistModel)
 		if ollama.Available(ctx) && ollama.HasModel(ctx, cfg.AI.AssistModel) {
 			helper = ollama
 		}
 	}
-	if helper == nil {
+	if cfg.AI.Provider == "agent" {
 		command := cfg.AI.AgentCommand
-		if command == "" {
-			command = DetectAgentCLI()
-		}
 		if command != "" {
 			if agent := assist.NewAgentCLI(command); agent.Available(ctx) {
 				helper = agent

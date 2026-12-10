@@ -66,6 +66,49 @@ func TestResolvePythonAbsoluteImports(t *testing.T) {
 	}
 }
 
+func TestResolvePythonStubAndWindowsSource(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "i.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	mk := func(rel string) int64 {
+		id, err := s.UpsertFile(store.File{RelPath: rel, Lang: "python", Hash: rel, Size: 1, MTime: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	stub := mk("pkg/types.pyi")
+	window := mk("pkg/window.pyw")
+	packageStub := mk("pkg/service/__init__.pyi")
+	srcStub := mk("src/shared.pyi")
+	implementation := mk("pkg/both.py")
+	shadowedStub := mk("pkg/both.pyi")
+	caller := mk("pkg/main.py")
+	if err := s.ReplaceFileGraph(caller, nil, nil, []store.RawEdge{
+		{Kind: "includes", Raw: "pkg.types", Line: 1},
+		{Kind: "includes", Raw: ".window", Line: 2},
+		{Kind: "includes", Raw: "pkg.service", Line: 3},
+		{Kind: "includes", Raw: "shared", Line: 4},
+		{Kind: "includes", Raw: "pkg.both", Line: 5},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := Resolve(s); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{stub, window, packageStub, srcStub, implementation} {
+		incoming, err := s.IncomingEdges("file", id, "includes")
+		if err != nil || len(incoming) != 1 || incoming[0].File != "pkg/main.py" {
+			t.Errorf("file %d incoming=%+v err=%v", id, incoming, err)
+		}
+	}
+	if incoming, err := s.IncomingEdges("file", shadowedStub, "includes"); err != nil || len(incoming) != 0 {
+		t.Errorf("stub must not replace Python implementation: incoming=%+v err=%v", incoming, err)
+	}
+}
+
 func TestResolvePythonRelativeImports(t *testing.T) {
 	s, err := store.Open(filepath.Join(t.TempDir(), "i.db"))
 	if err != nil {

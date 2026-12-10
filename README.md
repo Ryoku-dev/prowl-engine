@@ -30,6 +30,11 @@ prowl outline internal/auth/service.go
 prowl impact internal/auth/service.go
 prowl peek internal/auth/service.go:40-90
 prowl context search "authentication flow"
+prowl agent boot --json
+prowl batch --requests '[{"question":"authentication flow"},{"question":"token expiry tests"}]' --json
+prowl learn recall "authentication"
+prowl traverse internal/auth/service.go --depth 2
+prowl orient
 prowl changed
 prowl wip
 prowl doctor
@@ -39,21 +44,25 @@ Queries refresh changed files before answering. Results carry file and line
 citations. TOON is the default output; use `--json`, `--format human`, or
 `--format markdown` when needed. Bare `prowl` prints command help.
 
-Additional tools include documentation indexing, project knowledge proposals,
-Git-aware review plans and bounded review units, dependency graphs, UI sketches,
-symbol history, and token-savings estimates. `prowl serve` provides MCP over
-stdio, and `prowl lsp` provides editor navigation. `prowl init` and `prowl skills`
-configure code-intelligence integrations through owned, previewable writes.
+Additional tools include searchable automatic project observations, recoverable
+tool-output artifacts, documentation indexing, reviewed knowledge proposals,
+Git-aware review plans, typed dependency traversal, structural communities,
+UI sketches, and symbol history. `prowl serve` provides MCP over stdio, and
+`prowl lsp` provides editor navigation.
 
-Structural and lexical indexing work independently of optional local semantic
-helpers. The built-in model remains available without Ollama or another helper.
+See [agent intelligence](docs/AGENT_INTELLIGENCE.md) for complete-response
+budgets, automatic memory, native OMP/Claude hooks, and optional static companion
+models. External generation/reranking helpers are explicit opt-ins; finding an
+installed agent does not invoke it. No gateway or background service is required.
 
 ## Recovered intelligence work
 
-`consolidation/` retains additional source implementations and language-analysis
-fixes recovered from Hyakki, Rashin, and legacy embedded Prowl. These are reference
-sources, not silently merged into the root implementation. See its inventory
-before adopting a fix. Model files and upstream license notices are retained.
+`consolidation/` retains additional implementations and language-analysis fixes
+recovered from Hyakki, Rashin, and legacy embedded Prowl. The active engine now
+includes the recovered parser/module-resolution, canonical source-snapshot,
+Unicode normalization, embedded refresh/watch, citation-proof, and rollback
+improvements. Other variants remain reference sources; model files and upstream
+license notices are retained.
 
 ## Development
 

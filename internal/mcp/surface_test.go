@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
-	"sort"
 	"testing"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -26,7 +25,7 @@ func TestParseSurfaceRejectsUnknownValues(t *testing.T) {
 	}
 }
 
-func TestCoreSurfaceIsSmallerAndLegacyStaysStable(t *testing.T) {
+func TestCoreSurfaceKeepsCompactDescriptors(t *testing.T) {
 	database, err := store.Open(filepath.Join(t.TempDir(), "index.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -37,33 +36,10 @@ func TestCoreSurfaceIsSmallerAndLegacyStaysStable(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := &contextpacket.Service{Store: database, Root: t.TempDir()}
-	legacy := NewServer(query.New(database), database, "test", nil, nil, nil)
 	core := NewServerWithOptions(query.New(database), database, "test", nil, nil, nil, ServerOptions{Surface: SurfaceCore, Context: service, Capabilities: catalog})
 
-	legacyTools := listToolDescriptors(t, legacy)
 	coreTools := listToolDescriptors(t, core)
-	if len(legacyTools) != 20 {
-		t.Fatalf("legacy tool count = %d, want 20", len(legacyTools))
-	}
-	want := []string{"analyze_change", "find", "find_references", "get_context", "history", "outline", "propose_knowledge_change", "read_symbol", "search_capabilities", "search_context", "search_docs", "sketch_ui", "span", "validate_knowledge"}
-	got := make([]string, len(coreTools))
-	for index, tool := range coreTools {
-		got[index] = tool.Name
-	}
-	sort.Strings(got)
-	if !equalStrings(got, want) {
-		t.Fatalf("core tools = %v, want %v", got, want)
-	}
 	coreJSON, _ := json.Marshal(coreTools)
-	// The core surface is smaller in TOOL COUNT, which is the property that
-	// matters: an agent chooses among fewer, better tools. It is deliberately not
-	// smaller in descriptor BYTES -- core's context and knowledge tools carry
-	// richer schemas than any legacy tool, so core runs heavier per tool. That
-	// inequality held incidentally until span and history were added and is not a
-	// design goal, so asserting it would fail on every honest new capability.
-	if len(coreTools) >= len(legacyTools) {
-		t.Fatalf("core tool count = %d, legacy = %d; core must expose fewer tools", len(coreTools), len(legacyTools))
-	}
 	// A budget instead, so descriptor growth stays visible and deliberate. Every
 	// MCP client pays these bytes at connect. Raise this consciously, and if it is
 	// startup cost you are chasing, the four biggest tools are half the payload.

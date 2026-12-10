@@ -5,6 +5,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/neur0map/prowl/internal/boundedio"
 )
 
 // MaxDocumentBytes bounds canonical Markdown and proposal candidates. Knowledge
@@ -17,7 +19,11 @@ func readRootFile(rootPath, relativePath string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer root.Close()
-	file, err := root.Open(filepath.FromSlash(relativePath))
+	return readFileInRoot(root, relativePath, limit)
+}
+
+func readFileInRoot(root *os.Root, relativePath string, limit int64) ([]byte, error) {
+	file, err := boundedio.OpenRegular(root, filepath.FromSlash(relativePath))
 	if err != nil {
 		return nil, err
 	}

@@ -16,8 +16,8 @@ fi
 # 2. Reject em-dashes, AI-authorship tells, and marketing filler in added lines
 #    (excluding this hooks dir, which names the patterns; the bundled model data
 #    files, whose vocabulary legitimately contains such substrings; testdata;
-#    and preserved upstream reference sources, which retain their original text).
-added=$(git diff --cached -U0 --no-color -- . ':(exclude).githooks/' ':(exclude)internal/embed/models/' ':(exclude)testdata/' ':(exclude)consolidation/' | grep -E '^\+[^+]')
+#    and preserved upstream sources, including vendored normalization code).
+added=$(git diff --cached -U0 --no-color -- . ':(exclude).githooks/' ':(exclude)internal/embed/models/' ':(exclude)testdata/' ':(exclude)consolidation/' ':(exclude)third_party/' ':(exclude)internal/embed/unicode9/' | grep -E '^\+[^+]')
 hits=$(printf '%s\n' "$added" | grep -nE "$forbidden")
 if [ -n "$hits" ]; then
   echo "pre-commit: forbidden content in staged changes:" >&2

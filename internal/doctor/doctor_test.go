@@ -3,6 +3,7 @@ package doctor
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,58 @@ import (
 	"github.com/neur0map/prowl/internal/redact"
 	"github.com/neur0map/prowl/internal/store"
 )
+
+func TestChurnUsesOnlyNestedProjectHistory(t *testing.T) {
+	repo := t.TempDir()
+	root := filepath.Join(repo, "app")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com", "GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s: %v", args, out, err)
+		}
+	}
+	git("init", "-q")
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-qm", "initial")
+	for i := 0; i < 6; i++ {
+		if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte(fmt.Sprintf("outside %d\n", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "main.go")
+		git("commit", "-qm", "outside")
+	}
+	s, err := store.Open(filepath.Join(t.TempDir(), "i.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.UpsertFile(store.File{RelPath: "main.go", Lang: "go", Size: 12, Hash: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkChurn(s, Options{Root: root, ChurnCommits: 200}); len(got) != 0 {
+		t.Fatalf("outside changes counted: %+v", got)
+	}
+	for i := 0; i < 5; i++ {
+		if err := os.WriteFile(filepath.Join(root, "main.go"), []byte(fmt.Sprintf("package app\n// %d\n", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "app/main.go")
+		git("commit", "-qm", "inside")
+	}
+	got := checkChurn(s, Options{Root: root, ChurnCommits: 200})
+	if len(got) != 1 || got[0].File != "main.go" {
+		t.Fatalf("inside changes not counted: %+v", got)
+	}
+}
 
 func TestDoctor(t *testing.T) {
 	s, err := store.Open(filepath.Join(t.TempDir(), "i.db"))

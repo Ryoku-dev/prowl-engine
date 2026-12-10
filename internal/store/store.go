@@ -4,12 +4,17 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +26,7 @@ import (
 var schemaSQL string
 
 // SchemaVersion is bumped whenever Open must migrate an existing cache.
-const SchemaVersion = 5
+const SchemaVersion = 8
 
 // ErrGenerationIncomplete indicates that a failed refresh deliberately withheld
 // publication and readers must wait for a successful repair.
@@ -102,6 +107,48 @@ func (g *Generation) Commit() error {
 	if g == nil || g.done {
 		return fmt.Errorf("store generation already completed")
 	}
+	disjoint, err := g.Store.GetMeta("reference_cursor_disjoint")
+	if err != nil {
+		return err
+	}
+	if disjoint == "" {
+		var overlap bool
+		if err := g.Store.sql().QueryRow(`SELECT EXISTS (SELECT 1 FROM (
+			SELECT start_line, end_line, LAG(end_line) OVER (PARTITION BY file_id ORDER BY start_line,id) AS previous_end
+			FROM chunks) WHERE start_line < 1 OR end_line < start_line OR start_line <= previous_end)`).Scan(&overlap); err != nil {
+			return err
+		}
+		if err := g.Store.SetMeta("reference_cursor_disjoint", strconv.FormatBool(!overlap)); err != nil {
+			return err
+		}
+	}
+	valid, err := g.Store.GetMeta("reference_cursor_valid")
+	if err != nil {
+		return err
+	}
+	if valid == "" {
+		var invalid bool
+		if err := g.Store.sql().QueryRow(`SELECT EXISTS (SELECT 1 FROM chunks WHERE start_line < 1 OR end_line < start_line)`).Scan(&invalid); err != nil {
+			return err
+		}
+		if err := g.Store.SetMeta("reference_cursor_valid", strconv.FormatBool(!invalid)); err != nil {
+			return err
+		}
+	}
+	var cursorKey [32]byte
+	if _, err := rand.Read(cursorKey[:]); err != nil {
+		return err
+	}
+	if err := g.Store.SetMeta("reference_cursor_key", hex.EncodeToString(cursorKey[:])); err != nil {
+		return err
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	if err := g.Store.SetMeta("reference_generation", hex.EncodeToString(nonce[:])); err != nil {
+		return err
+	}
 	g.done = true
 	return g.tx.Commit()
 }
@@ -115,14 +162,58 @@ func (g *Generation) Rollback() error {
 	return g.tx.Rollback()
 }
 
+func sqliteDSN(path string, busyMillis int64) string {
+	return sqliteDSNForPath(path, busyMillis, runtime.GOOS == "windows")
+}
+
+func sqliteDSNForPath(path string, busyMillis int64, windows bool) string {
+	if windows {
+		path = strings.ReplaceAll(path, `\`, "/")
+		if len(path) >= 3 && path[1] == ':' && path[2] == '/' {
+			path = "/" + path
+		}
+	} else {
+		path = filepath.ToSlash(path)
+	}
+	escapedPath := (&url.URL{Path: path}).EscapedPath()
+	scheme := "file:"
+	if strings.HasPrefix(path, "/") {
+		scheme = "file://"
+	}
+	return scheme + escapedPath + "?_journal_mode=WAL&_foreign_keys=on&_recursive_triggers=on&_busy_timeout=" + strconv.FormatInt(busyMillis, 10)
+}
+
 // Open opens (creating if needed) the index database at path, applies the
 // schema, and records the schema version. WAL mode lets `index` write while
 // the MCP server reads.
 func Open(path string) (*Store, error) {
 	_, statErr := os.Stat(path)
 	existed := statErr == nil
-	dsn := "file:" + path + "?_journal_mode=WAL&_foreign_keys=on&_recursive_triggers=on&_busy_timeout=5000"
-	db, err := sql.Open("sqlite3", dsn)
+	return open(path, sqliteDSN(path, 5000), existed, false)
+}
+
+// OpenMemory creates an isolated, process-local index without a database file.
+func OpenMemory() (*Store, error) {
+	var name [16]byte
+	if _, err := rand.Read(name[:]); err != nil {
+		return nil, err
+	}
+	return open("", "file:prowl-"+hex.EncodeToString(name[:])+"?mode=memory&cache=shared&_journal_mode=MEMORY&_foreign_keys=on&_recursive_triggers=on", false, true)
+}
+
+func init() {
+	sql.Register("prowl-memory", &sqlite3.SQLiteDriver{ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+		_, err := conn.Exec("PRAGMA temp_store=MEMORY", nil)
+		return err
+	}})
+}
+
+func open(path, dsn string, existed, memory bool) (*Store, error) {
+	driver := "sqlite3"
+	if memory {
+		driver = "prowl-memory"
+	}
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -159,6 +250,13 @@ func Open(path string) (*Store, error) {
 		_ = tx.Rollback()
 		db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
+	}
+	if existed && current < 8 {
+		if _, err := tx.Exec(`DELETE FROM meta WHERE key='index_version'`); err != nil {
+			_ = tx.Rollback()
+			db.Close()
+			return nil, fmt.Errorf("invalidate legacy index: %w", err)
+		}
 	}
 	// Additive migration for indexes created before the symbols.complexity column
 	// existed. CREATE TABLE IF NOT EXISTS above does not alter an existing table,
@@ -208,7 +306,7 @@ func OpenContext(ctx context.Context, path string) (*Store, error) {
 			busyMillis = remaining
 		}
 	}
-	dsn := "file:" + path + "?_journal_mode=WAL&_foreign_keys=on&_recursive_triggers=on&_busy_timeout=" + strconv.FormatInt(busyMillis, 10)
+	dsn := sqliteDSN(path, busyMillis)
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, err
@@ -245,6 +343,11 @@ func OpenContext(ctx context.Context, path string) (*Store, error) {
 	}
 	if _, err := tx.ExecContext(ctx, schemaSQL); err != nil {
 		return rollback(fmt.Errorf("apply schema: %w", err))
+	}
+	if existed && current < 8 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key='index_version'`); err != nil {
+			return rollback(fmt.Errorf("invalidate legacy index: %w", err))
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE symbols ADD COLUMN complexity INTEGER NOT NULL DEFAULT 1`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 		return rollback(fmt.Errorf("migrate symbols complexity: %w", err))

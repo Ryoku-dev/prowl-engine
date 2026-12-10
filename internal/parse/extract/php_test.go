@@ -40,8 +40,8 @@ func TestPHPExtractor(t *testing.T) {
 	if has(edgeRaws(r, "includes"), "Repo") {
 		t.Errorf("alias name should not be an import edge: %v", edgeRaws(r, "includes"))
 	}
-	if !has(edgeRaws(r, "includes"), "/helpers.php") {
-		t.Errorf("require path = %v, want /helpers.php", edgeRaws(r, "includes"))
+	if !has(edgeRaws(r, "includes_relative"), "helpers.php") {
+		t.Errorf("require path = %v, want helpers.php", edgeRaws(r, "includes_relative"))
 	}
 
 	// send: if + foreach = 2 decisions -> complexity 3.
@@ -60,6 +60,18 @@ func TestPHPExtractor(t *testing.T) {
 	}
 	if !gotNS {
 		t.Errorf("namespace resource App\\Service not recorded: %+v", r.Resources)
+	}
+}
+
+func TestPHPDirectoryIncludesAreStaticAndRelative(t *testing.T) {
+	r := mustExtract(t, "php", `<?php require __DIR__ . '/helpers.php'; include __DIR__ . '/../other.php'; require '/absolute.php'; include $base . '/dynamic.php';`)
+	for _, want := range []string{"helpers.php", "../other.php"} {
+		if !has(edgeRaws(r, "includes_relative"), want) {
+			t.Errorf("missing %q: %+v", want, r.Edges)
+		}
+	}
+	if !has(edgeRaws(r, "includes"), "/absolute.php") || has(edgeRaws(r, "includes"), "/dynamic.php") {
+		t.Errorf("incorrect static includes: %+v", r.Edges)
 	}
 }
 

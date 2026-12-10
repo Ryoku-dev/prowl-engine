@@ -195,7 +195,17 @@ func anchorRegion(a Anchor, data []byte, resolve SymbolResolver) (int, int, bool
 // otherwise leaves anchors untracked and permanently reported stale. An
 // unreadable path or unresolved region is left empty for lint to report.
 func FillMissingAnchorHashes(doc *Document, sourceRoot string, resolve SymbolResolver) {
-	if doc == nil {
+	root, err := os.OpenRoot(sourceRoot)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	FillMissingAnchorHashesRoot(doc, root, resolve)
+}
+
+// FillMissingAnchorHashesRoot reads evidence through the caller's pinned root.
+func FillMissingAnchorHashesRoot(doc *Document, root *os.Root, resolve SymbolResolver) {
+	if doc == nil || root == nil {
 		return
 	}
 	for i := range doc.Prowl.Anchors {
@@ -203,7 +213,11 @@ func FillMissingAnchorHashes(doc *Document, sourceRoot string, resolve SymbolRes
 		if a.ContentHash != "" || a.Path == "" {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(sourceRoot, filepath.FromSlash(a.Path)))
+		clean := filepath.Clean(filepath.FromSlash(a.Path))
+		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(filepath.ToSlash(clean), "../") {
+			continue
+		}
+		data, err := readFileInRoot(root, clean, MaxDocumentBytes)
 		if err != nil {
 			continue
 		}
@@ -227,6 +241,17 @@ func CheckAnchor(sourceRoot string, anchor Anchor) AnchorCheck {
 // anchor re-resolves its line range via resolve, so it stays current across line
 // shifts and stales only when the symbol's body changes.
 func CheckAnchorResolved(sourceRoot string, anchor Anchor, resolve SymbolResolver) AnchorCheck {
+	return checkAnchorWithReader(anchor, resolve, func(path string) ([]byte, error) { return readRootFile(sourceRoot, path, MaxDocumentBytes) })
+}
+
+// CheckAnchorRoot verifies evidence beneath an already pinned workspace root.
+func CheckAnchorRoot(root *os.Root, anchor Anchor) AnchorCheck {
+	return checkAnchorWithReader(anchor, nil, func(path string) ([]byte, error) {
+		return readFileInRoot(root, path, MaxDocumentBytes)
+	})
+}
+
+func checkAnchorWithReader(anchor Anchor, resolve SymbolResolver, read func(string) ([]byte, error)) AnchorCheck {
 	result := AnchorCheck{Anchor: anchor, Expected: anchor.ContentHash}
 	clean := filepath.Clean(filepath.FromSlash(anchor.Path))
 	if anchor.Path == "" || filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(filepath.ToSlash(clean), "../") {
@@ -234,7 +259,7 @@ func CheckAnchorResolved(sourceRoot string, anchor Anchor, resolve SymbolResolve
 		result.Message = "unsafe or empty source path"
 		return result
 	}
-	data, err := readRootFile(sourceRoot, filepath.ToSlash(clean), MaxDocumentBytes)
+	data, err := read(filepath.ToSlash(clean))
 	if os.IsNotExist(err) {
 		result.Status = AnchorMissing
 		result.Message = "source file is missing"

@@ -1,15 +1,22 @@
 {
   "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "prowl _agent-hook", "timeout": 5 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "prowl _agent-hook", "timeout": 5 }] }
+    ],
     "PreToolUse": [
-      {
-        "matcher": "Grep|Glob|Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "prowl _search-advisory"
-          }
-        ]
-      }
+      { "matcher": "Grep|Glob|Bash", "hooks": [{ "type": "command", "command": "prowl _search-advisory" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "prowl _agent-hook", "timeout": 5 }] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "prowl _agent-hook", "timeout": 5 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "prowl _agent-hook", "timeout": 5 }] }
     ]
   }
 }

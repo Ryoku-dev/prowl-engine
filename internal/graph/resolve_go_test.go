@@ -16,6 +16,9 @@ func TestResolveGoPackages(t *testing.T) {
 	if err := s.SetMeta("go_module", "example.com/proj"); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.SetMeta("go_modules", `{".":"example.com/proj"}`); err != nil {
+		t.Fatal(err)
+	}
 
 	mk := func(rel string) int64 {
 		id, err := s.UpsertFile(store.File{RelPath: rel, Lang: "go", Hash: rel, Size: 1, MTime: 1})
@@ -102,5 +105,39 @@ func TestResolveGoPackagesNoModule(t *testing.T) {
 	dep, _ := s.TransitiveDependents(id)
 	if len(dep) != 0 {
 		t.Fatalf("no module: expected no pkg edges, got %+v", dep)
+	}
+}
+
+func TestResolveGoPackagesDoesNotConnectIndependentModules(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "i.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetMeta("go_modules", `{".":"example.com/root","nested":"example.com/child"}`); err != nil {
+		t.Fatal(err)
+	}
+	add := func(file string) int64 {
+		t.Helper()
+		id, err := s.UpsertFile(store.File{RelPath: file, Lang: "go", Hash: file, Size: 1, MTime: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	target := add("nested/pkg/store.go")
+	caller := add("main.go")
+	if err := s.ReplaceFileGraph(caller, nil, nil, []store.RawEdge{{Kind: "includes", Raw: "example.com/child/pkg", Line: 2}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := Resolve(s); err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.IncomingEdges("file", target, "pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(edges) != 0 {
+		t.Fatalf("independent module incorrectly resolved: %+v", edges)
 	}
 }

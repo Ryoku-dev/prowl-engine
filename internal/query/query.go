@@ -4,7 +4,15 @@ package query
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,10 +23,15 @@ import (
 
 // Querier answers structural queries against an index.
 type Querier struct {
-	s                *store.Store
-	inf              assist.Inferencer // optional; when set, SimilarCode is hybrid semantic
-	requirePublished bool
-	readGuard        store.ReadGuard
+	s                    *store.Store
+	expectedRoot         os.FileInfo
+	inf                  assist.Inferencer // optional; when set, SimilarCode is hybrid semantic
+	requirePublished     bool
+	rustCfg              map[string]bool
+	cargoFeatures        []string
+	cargoFeaturesKnown   bool
+	cargoPackageFeatures map[string][]string
+	readGuard            store.ReadGuard
 	// afterFirstRead is a package-private deterministic concurrency test seam.
 	afterFirstRead func()
 	// afterOverviewRead is a package-private deterministic cancellation seam.
@@ -27,6 +40,91 @@ type Querier struct {
 
 // New wraps a store for structural (FTS-only) queries.
 func New(s *store.Store) *Querier { return &Querier{s: s} }
+
+// WithRootIdentity binds live source reads to the root used for indexing.
+func (q *Querier) WithRootIdentity(info os.FileInfo) *Querier {
+	copy := *q
+	copy.expectedRoot = info
+	return &copy
+}
+
+// WithRustCfg selects the complete non-feature configuration for a Rust build.
+func (q *Querier) WithRustCfg(entries []string) (*Querier, error) {
+	if len(entries) > 1024 {
+		return nil, fmt.Errorf("too many Rust cfg entries")
+	}
+	cfg := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		if len(entry) > 1024 || strings.TrimSpace(entry) != entry {
+			return nil, fmt.Errorf("invalid Rust cfg entry")
+		}
+		parser := rustCfgParser{text: entry}
+		start := parser.pos
+		for parser.pos < len(entry) && ((entry[parser.pos] >= 'a' && entry[parser.pos] <= 'z') || (entry[parser.pos] >= 'A' && entry[parser.pos] <= 'Z') || (entry[parser.pos] >= '0' && entry[parser.pos] <= '9') || entry[parser.pos] == '_') {
+			parser.pos++
+		}
+		name := entry[start:parser.pos]
+		if name == "" || name == "feature" || (name[0] >= '0' && name[0] <= '9') {
+			return nil, fmt.Errorf("invalid Rust cfg entry")
+		}
+		parser.space()
+		key := name
+		if parser.take('=') {
+			parser.space()
+			literal := strings.TrimSpace(entry[parser.pos:])
+			if !strings.HasPrefix(literal, `"`) {
+				return nil, fmt.Errorf("invalid Rust cfg entry")
+			}
+			value, err := strconv.Unquote(literal)
+			if err != nil {
+				return nil, fmt.Errorf("invalid Rust cfg entry")
+			}
+			key += "=" + strconv.Quote(value)
+		} else if parser.pos != len(entry) {
+			return nil, fmt.Errorf("invalid Rust cfg entry")
+		}
+		cfg[key] = true
+	}
+	clone := *q
+	clone.rustCfg = cfg
+	return &clone, nil
+}
+
+// WithCargoFeatures returns a query copy for an explicitly resolved feature set.
+func (q *Querier) WithCargoFeatures(features []string) *Querier {
+	copyQuery := *q
+	copyQuery.cargoPackageFeatures = nil
+	copyQuery.cargoFeaturesKnown = true
+	copyQuery.cargoFeatures = append([]string(nil), features...)
+	sort.Strings(copyQuery.cargoFeatures)
+	copyQuery.cargoFeatures = slices.Compact(copyQuery.cargoFeatures)
+	return &copyQuery
+}
+
+// WithCargoPackageFeatures selects resolved features independently per Cargo manifest.
+func (q *Querier) WithCargoPackageFeatures(features map[string][]string) (*Querier, error) {
+	if len(features) > 256 {
+		return nil, fmt.Errorf("too many Cargo packages")
+	}
+	clone := *q
+	clone.cargoFeaturesKnown = false
+	clone.cargoFeatures = nil
+	clone.cargoPackageFeatures = make(map[string][]string, len(features))
+	for file, values := range features {
+		if file == "" || len(file) > 4096 || strings.Contains(file, "\\") || strings.HasPrefix(file, "/") || path.Clean(file) != file || file == ".." || strings.HasPrefix(file, "../") || path.Base(file) != "Cargo.toml" || len(values) > 256 {
+			return nil, fmt.Errorf("invalid Cargo package feature context")
+		}
+		values = append([]string{}, values...)
+		for _, feature := range values {
+			if strings.TrimSpace(feature) != feature || feature == "" || len(feature) > 128 {
+				return nil, fmt.Errorf("invalid Cargo feature")
+			}
+		}
+		sort.Strings(values)
+		clone.cargoPackageFeatures[file] = slices.Compact(values)
+	}
+	return &clone, nil
+}
 
 // NewWithAssist wraps a store with a local inferencer for hybrid semantic search.
 func NewWithAssist(s *store.Store, inf assist.Inferencer) *Querier {
@@ -118,6 +216,18 @@ func (q *Querier) findSymbolLocked(name string) ([]store.SymbolHit, error) {
 		}
 	}
 	add(exact)
+	separator := strings.LastIndex(name, "::")
+	width := 2
+	if dot := strings.LastIndex(name, "."); dot > separator {
+		separator, width = dot, 1
+	}
+	if separator > 0 && separator+width < len(name) {
+		qualified, err := q.s.SymbolsByOwnerAndName(name[:separator], name[separator+width:], name[separator:separator+width], DefaultLimit)
+		if err != nil {
+			return nil, err
+		}
+		add(qualified)
+	}
 	if fts, err := q.s.SearchSymbols(name, DefaultLimit); err == nil {
 		add(fts)
 	}
@@ -126,12 +236,18 @@ func (q *Querier) findSymbolLocked(name string) ([]store.SymbolHit, error) {
 			add(sub)
 		}
 	}
-	if len(out) == 0 {
-		return q.fuzzySymbols(name), nil // last resort: a typo or approximate name
+	fuzzy := len(out) == 0
+	if fuzzy {
+		out = q.fuzzySymbols(name) // last resort: a typo or approximate name
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		return findRank(out[i]) < findRank(out[j])
-	})
+	if err := q.s.PopulateSymbolParents(out); err != nil {
+		return nil, err
+	}
+	if !fuzzy {
+		sort.SliceStable(out, func(i, j int) bool {
+			return findRank(out[i]) < findRank(out[j])
+		})
+	}
 	return out, nil
 }
 
@@ -238,10 +354,29 @@ func osaDistance(a, b string) int {
 // references, or, for code symbols (which have no language-level call graph),
 // full-text call sites of the symbol's name.
 type Usages struct {
-	Symbol    string     `json:"symbol"`
-	Edges     []EdgeView `json:"edges,omitempty"`
-	CallSites []CallSite `json:"call_sites,omitempty"`
-	Note      string     `json:"note,omitempty"`
+	Symbol     string     `json:"symbol"`
+	Edges      []EdgeView `json:"edges,omitempty"`
+	CallSites  []CallSite `json:"call_sites,omitempty"`
+	Note       string     `json:"note,omitempty"`
+	Limited    bool       `json:"limited,omitempty"`
+	NextOffset *int       `json:"next_offset,omitempty"`
+	NextCursor string     `json:"next_cursor,omitempty"`
+	Generation string     `json:"generation,omitempty"`
+	Stale      bool       `json:"stale,omitempty"`
+}
+
+type referenceCursor struct {
+	Generation string `json:"g"`
+	SymbolID   int64  `json:"s"`
+	Offset     int    `json:"o"`
+	Limit      int    `json:"n"`
+	File       string `json:"f"`
+	ChunkLine  int    `json:"c"`
+	ChunkID    int64  `json:"d,omitempty"`
+	Line       int    `json:"l"`
+	Column     int    `json:"p"`
+	Phase      int    `json:"h,omitempty"`
+	Candidate  int    `json:"i,omitempty"`
 }
 
 // CallSite is a precise source location where a symbol name appears: the file,
@@ -249,24 +384,79 @@ type Usages struct {
 // the usage sits inside one, so the agent sees which functions call a symbol
 // instead of a 40-line chunk.
 type CallSite struct {
-	File string `json:"file"`
-	In   string `json:"in"`
-	Line int    `json:"line"`
-	Text string `json:"text"`
+	File     string `json:"file"`
+	In       string `json:"in"`
+	Line     int    `json:"line"`
+	Column   int    `json:"column,omitempty"`
+	Text     string `json:"text"`
+	Evidence string `json:"evidence,omitempty"`
 }
 
-// FindReferences returns where a symbol is used. It prefers symbol-reference
-// graph edges (config variables, shared resources); when there are none -- the
-// usual case for code, since prowl has no call graph -- it falls back to
-// full-text usages of the symbol name, excluding the definition's own chunk, so
-// `find <name>` -> `references <id>` answers "what calls this" instead of empty.
+// FindReferences combines graph edges with source-based usage candidates.
 func (q *Querier) FindReferences(symbolID int64) (Usages, error) {
+	return q.FindReferencesPage(symbolID, 0, 40)
+}
+
+func (q *Querier) FindReferencesPage(symbolID int64, offset, limit int) (Usages, error) {
+	return q.FindReferencesPageGeneration(symbolID, offset, limit, "")
+}
+
+func (q *Querier) FindReferencesPageGeneration(symbolID int64, offset, limit int, generation string) (Usages, error) {
+	if offset < 0 || int64(offset) > 9007199254740791 || limit < 1 || limit > 200 {
+		return Usages{}, fmt.Errorf("reference offset must be a nonnegative safe integer and limit must be 1..200")
+	}
+	if offset > 0 && strings.TrimSpace(generation) == "" {
+		return Usages{}, fmt.Errorf("reference continuation requires the generation returned by the previous page; restart at offset 0")
+	}
 	release, err := q.beginRead(context.Background())
 	if err != nil {
 		return Usages{}, err
 	}
 	defer release()
+	return q.findReferencesPageLocked(symbolID, offset, limit, generation, nil)
+}
+
+func (q *Querier) referenceGeneration() (string, error) {
+	current, err := q.s.GetMeta("reference_generation")
+	if err != nil {
+		return "", err
+	}
+	if current == "" {
+		current = "legacy"
+	}
+	if q.cargoFeaturesKnown || q.cargoPackageFeatures != nil || q.rustCfg != nil {
+		var context any = q.cargoFeatures
+		if q.cargoPackageFeatures != nil {
+			context = q.cargoPackageFeatures
+		}
+		encoded, err := json.Marshal(struct {
+			Cargo      any             `json:"cargo"`
+			CargoKnown bool            `json:"cargo_known"`
+			RustCfg    map[string]bool `json:"rust_cfg"`
+		}{context, q.cargoFeaturesKnown, q.rustCfg})
+		if err != nil {
+			return "", err
+		}
+		digest := sha256.Sum256(encoded)
+		current += ":" + hex.EncodeToString(digest[:16])
+	}
+	return current, nil
+}
+
+func (q *Querier) findReferencesPageLocked(symbolID int64, offset, limit int, generation string, cursor *referenceCursor) (Usages, error) {
 	var u Usages
+	current, err := q.referenceGeneration()
+	if err != nil {
+		return u, err
+	}
+	if generation != "" && generation != current {
+		u.Generation = current
+		u.Stale = true
+		u.Limited = true
+		u.Note = "Reference pagination expired because the index changed; restart from offset 0."
+		return u, nil
+	}
+	u.Generation = current
 	sym, ok, err := q.s.SymbolByID(symbolID)
 	if err != nil {
 		return u, err
@@ -280,7 +470,6 @@ func (q *Querier) FindReferences(symbolID int64) (Usages, error) {
 	}
 	if len(edges) > 0 {
 		u.Edges = edgeViews(edges)
-		return u, nil
 	}
 	if !ok || sym.Name == "" {
 		return u, nil
@@ -293,11 +482,516 @@ func (q *Querier) FindReferences(symbolID int64) (Usages, error) {
 	if callable {
 		matches = containsCall
 	}
-	chunks, err := q.s.SearchChunkText(sym.Name, DefaultLimit)
-	if err != nil {
-		return u, err
+	type candidate struct {
+		chunk    store.ChunkBody
+		file     string
+		name     string
+		alias    bool
+		allowed  map[int]map[int]bool
+		excluded map[int]map[int]bool
 	}
-	const maxSites = 40
+	var candidates []candidate
+	importEvidence := make(map[string]bool)
+	if callable {
+		mayHaveBindings, err := q.s.MayHaveReferenceBindings(strings.HasSuffix(sym.File, ".py"))
+		if err != nil {
+			return u, err
+		}
+		var bindingFiles []string
+		if mayHaveBindings {
+			bindingFiles, err = q.s.ReferenceBindingFiles(sym.Name)
+			if err != nil {
+				return u, err
+			}
+		}
+		isJS := func(file string) bool {
+			for _, ext := range []string{".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"} {
+				if strings.HasSuffix(file, ext) {
+					return true
+				}
+			}
+			return false
+		}
+		bindingSource := func(file string) (string, bool, error) {
+			source, complete, err := q.s.IndexedSource(file)
+			if !complete && err == nil {
+				u.Limited = true
+			}
+			return source, complete, err
+		}
+		if sym.Kind == "function" && strings.HasSuffix(sym.File, ".go") && !strings.HasSuffix(sym.File, "_test.go") {
+			modules, err := q.s.GoModules()
+			if err != nil {
+				return u, err
+			}
+			buildFiles, err := q.s.GoBuildFiles()
+			if err != nil {
+				return u, err
+			}
+			workMode, err := q.s.GetMeta("go_work_mode")
+			if err != nil {
+				return u, err
+			}
+			importPath, moduleKnown := modules.PackageImportPath(sym.File)
+			if buildFiles == nil {
+				if dir, ok := modules.ImportDir(importPath); !ok || dir != path.Dir(sym.File) {
+					moduleKnown = false
+				}
+			}
+			if modules == nil || buildFiles == nil {
+				u.Limited = true
+			}
+			targetSource, complete, err := q.s.IndexedSource(sym.File)
+			if err != nil {
+				return u, err
+			}
+			if !complete {
+				u.Limited = true
+			}
+			if complete && moduleKnown && goTopLevelFunction(targetSource, sym.Name, sym.Line) {
+				seenFiles := make(map[string]bool)
+				var files []string
+				if err := q.s.WalkReferenceChunks(sym.Name, func(chunk store.ChunkBody) (bool, error) {
+					if !seenFiles[chunk.File] && strings.HasSuffix(chunk.File, ".go") {
+						seenFiles[chunk.File] = true
+						files = append(files, chunk.File)
+					}
+					return true, nil
+				}); err != nil {
+					return u, err
+				}
+				for _, file := range files {
+					source, complete, err := q.s.IndexedSource(file)
+					if err != nil {
+						return u, err
+					}
+					if !complete {
+						u.Limited = true
+						continue
+					}
+					paths := []string{importPath}
+					if buildFiles != nil {
+						paths = goImportPaths(source)
+					}
+					for _, candidatePath := range paths {
+						if buildFiles != nil {
+							dir, ok := modules.IndexedImportDir(file, candidatePath, buildFiles, workMode)
+							if !ok || dir != path.Dir(sym.File) {
+								continue
+							}
+						}
+						positions, _ := goImportCallPositions(source, sym.Name, candidatePath, goPackageName(targetSource))
+						for position := range positions {
+							importEvidence[file+"\x00"+strconv.Itoa(position.Line)+"\x00"+strconv.Itoa(position.Column)] = true
+						}
+					}
+				}
+			}
+		}
+		aliases := make(map[string]map[string]bool)
+		type exportTarget struct{ file, name string }
+		queue := []exportTarget{{sym.File, sym.Name}}
+		visited := map[exportTarget]bool{queue[0]: true}
+		filesByName := map[string][]string{sym.Name: bindingFiles}
+		type wildcardExport struct{ file, module string }
+		var wildcardExports []wildcardExport
+		if isJS(sym.File) {
+			files, err := q.s.ReferenceWildcardExportFiles()
+			if err != nil {
+				return u, err
+			}
+			for _, file := range files {
+				if !isJS(file) {
+					continue
+				}
+				source, complete, err := bindingSource(file)
+				if err != nil {
+					return u, err
+				}
+				if complete {
+					for _, module := range jsWildcardReexportModules(file, source) {
+						wildcardExports = append(wildcardExports, wildcardExport{file, module})
+					}
+				}
+			}
+		}
+		for len(queue) > 0 {
+			target := queue[0]
+			queue = queue[1:]
+			matching, ok := filesByName[target.name]
+			if !ok {
+				matching, err = q.s.ReferenceBindingFiles(target.name)
+				if err != nil {
+					return u, err
+				}
+				filesByName[target.name] = matching
+			}
+			for _, file := range matching {
+				if !isJS(file) {
+					continue
+				}
+				source, complete, err := bindingSource(file)
+				if err != nil {
+					return u, err
+				}
+				if !complete {
+					continue
+				}
+				if strings.Contains(source, "import") {
+					for _, alias := range jsImportBindings(file, source, target.file, target.name) {
+						if aliases[alias] == nil {
+							aliases[alias] = make(map[string]bool)
+						}
+						aliases[alias][file] = true
+					}
+				}
+				if strings.Contains(source, "export") {
+					for _, name := range jsNamedReexports(file, source, target.file, target.name) {
+						next := exportTarget{file, name}
+						if !visited[next] {
+							visited[next] = true
+							queue = append(queue, next)
+						}
+					}
+				}
+			}
+			if target.name != "default" {
+				for _, export := range wildcardExports {
+					if jsModuleMatches(export.file, export.module, target.file) {
+						next := exportTarget{export.file, target.name}
+						if !visited[next] {
+							visited[next] = true
+							queue = append(queue, next)
+						}
+					}
+				}
+			}
+		}
+		aliasNames := make([]string, 0, len(aliases))
+		for alias := range aliases {
+			aliasNames = append(aliasNames, alias)
+		}
+		sort.Strings(aliasNames)
+		for _, alias := range aliasNames {
+			files := make([]string, 0, len(aliases[alias]))
+			for file := range aliases[alias] {
+				files = append(files, file)
+			}
+			sort.Strings(files)
+			for _, file := range files {
+				source, complete, err := q.s.IndexedSource(file)
+				if err != nil {
+					return u, err
+				}
+				if !complete {
+					u.Limited = true
+				}
+				var excluded map[int]map[int]bool
+				if complete {
+					excluded = jsShadowedParameterCallPositions(file, source, alias)
+				}
+				candidates = append(candidates, candidate{file: file, name: alias, alias: true, excluded: excluded})
+			}
+		}
+		if sym.Kind == "function" && strings.HasSuffix(sym.File, ".rs") {
+			targetSource, complete, err := bindingSource(sym.File)
+			if err != nil {
+				return u, err
+			}
+			inlineModule, targetColumn, targetFound := rustFunctionModule(targetSource, sym.Name, sym.Line)
+			if complete && targetFound {
+				var binaryGraphs map[string][]rustModuleGraph
+				binaryGraphsLoaded := false
+				allRustGraphsLoaded := false
+				seenFiles := map[string]bool{}
+				var files []string
+				if err := q.s.WalkReferenceChunks(sym.Name, func(chunk store.ChunkBody) (bool, error) {
+					if strings.HasSuffix(chunk.File, ".rs") && !seenFiles[chunk.File] {
+						seenFiles[chunk.File] = true
+						files = append(files, chunk.File)
+					}
+					return true, nil
+				}); err != nil {
+					return u, err
+				}
+				for _, file := range files {
+					source, complete, err := bindingSource(file)
+					if err != nil {
+						return u, err
+					}
+					if !complete {
+						continue
+					}
+					byName := rustImportAliasCallPositions(file, source, sym.File, sym.Name)
+					if len(inlineModule) > 0 {
+						byName = nil
+					}
+					{
+						if !binaryGraphsLoaded {
+							indexedFiles, err := q.s.AllFiles()
+							if err != nil {
+								return u, err
+							}
+							var rustFiles []string
+							for _, indexed := range indexedFiles {
+								if strings.HasSuffix(indexed.RelPath, ".rs") || path.Base(indexed.RelPath) == "Cargo.toml" {
+									rustFiles = append(rustFiles, indexed.RelPath)
+								}
+							}
+							binaryGraphs, err = rustBinaryModulesWithPackageFeatures(rustFiles, sym.File, bindingSource, q.cargoFeatures, q.cargoFeaturesKnown, q.cargoPackageFeatures, q.rustCfg)
+							if err != nil {
+								return u, err
+							}
+							if _, gated := binaryGraphs[rustConditionalGraph]; gated {
+								u.Limited = true
+							}
+							binaryGraphsLoaded = true
+						}
+						if len(binaryGraphs[file]) == 0 && !allRustGraphsLoaded {
+							indexedFiles, err := q.s.AllFiles()
+							if err != nil {
+								return u, err
+							}
+							var rustFiles []string
+							for _, indexed := range indexedFiles {
+								if strings.HasSuffix(indexed.RelPath, ".rs") || path.Base(indexed.RelPath) == "Cargo.toml" {
+									rustFiles = append(rustFiles, indexed.RelPath)
+								}
+							}
+							allGraphs, err := rustBinaryModulesWithPackageFeatures(rustFiles, "", bindingSource, q.cargoFeatures, q.cargoFeaturesKnown, q.cargoPackageFeatures, q.rustCfg)
+							if err != nil {
+								return u, err
+							}
+							for name, graphs := range allGraphs {
+								if _, exists := binaryGraphs[name]; !exists {
+									binaryGraphs[name] = graphs
+								}
+							}
+							allRustGraphsLoaded = true
+						}
+						if len(binaryGraphs[file]) == 0 {
+							for _, graph := range binaryGraphs[sym.File] {
+								if graph.library && graph.libraryName != "" && rustExternalImportMentions(source, graph.libraryName, sym.Name) {
+									u.Limited = true
+									break
+								}
+							}
+						}
+						var found map[string]map[int]map[int]bool
+						matches := 0
+						consistent := true
+						for _, graph := range binaryGraphs[file] {
+							var candidate map[string]map[int]map[int]bool
+							if targetModule, ok := graph.modules[sym.File]; ok {
+								active, _, parsed := rustFilterConditionalCalls(targetSource, map[int][]int{sym.Line - 1: {targetColumn}}, graph.features, graph.known, q.rustCfg)
+								if parsed && len(active[sym.Line-1]) > 0 {
+									targetModule = append(append([]string(nil), targetModule...), inlineModule...)
+									candidate = rustImportAliasCallPositionsForModulesWithFeatures(source, sym.Name, graph.modules[file], targetModule, graph.features, graph.known, q.rustCfg)
+								}
+							} else if graph.manifest != "" {
+								for _, library := range binaryGraphs[sym.File] {
+									if !library.library {
+										continue
+									}
+									var names []string
+									if library.manifest == graph.manifest {
+										names = []string{graph.libraryName}
+									} else {
+										var uncertain bool
+										var err error
+										names, uncertain, err = rustPathDependencyNames(graph.manifest, library.manifest, graph.root, bindingSource, graph.features, graph.known, q.rustCfg)
+										if err != nil {
+											return u, err
+										}
+										if uncertain {
+											u.Limited = true
+										}
+									}
+									for _, crate := range names {
+										if crate == "" || !rustExternalImportMentions(source, crate, sym.Name) {
+											continue
+										}
+										if rustExternalCrateShadowed(source, crate) {
+											u.Limited = true
+											continue
+										}
+										public, err := rustLibraryPublicPath(library, sym.File, sym.Name, bindingSource, q.rustCfg, inlineModule)
+										if err != nil {
+											return u, err
+										}
+										active, _, parsed := rustFilterConditionalCalls(targetSource, map[int][]int{sym.Line - 1: {targetColumn}}, library.features, library.known, q.rustCfg)
+										if public && parsed && len(active[sym.Line-1]) > 0 {
+											targetModule := append(append([]string(nil), library.modules[sym.File]...), inlineModule...)
+											candidate = rustImportAliasCallsFromCrate(source, sym.Name, graph.modules[file], targetModule, graph.features, graph.known, crate, q.rustCfg)
+											if len(candidate) == 0 {
+												u.Limited = true
+											}
+										} else {
+											u.Limited = true
+										}
+									}
+								}
+							}
+							if len(candidate) == 0 {
+								consistent = false
+								continue
+							}
+							if matches > 0 && !rustAliasPositionsEqual(found, candidate) {
+								consistent = false
+							}
+							matches++
+							found = candidate
+						}
+						if len(binaryGraphs) > 0 {
+							byName = nil
+							if matches > 0 && consistent {
+								byName = found
+							}
+						}
+					}
+					names := make([]string, 0, len(byName))
+					for name := range byName {
+						names = append(names, name)
+					}
+					sort.Strings(names)
+					for _, name := range names {
+						candidates = append(candidates, candidate{chunk: store.ChunkBody{File: file, StartLine: 1, Text: source}, name: name, alias: true, allowed: byName[name]})
+					}
+				}
+				reexports, limited, err := q.rustReexportCalls(binaryGraphs, sym.File, sym.Name, inlineModule, sym.Line, targetColumn, bindingSource)
+				if err != nil {
+					return u, err
+				}
+				if limited {
+					u.Limited = true
+				}
+				for _, reexport := range reexports {
+					candidates = append(candidates, candidate{chunk: store.ChunkBody{File: reexport.file, StartLine: 1, Text: reexport.source}, name: reexport.name, alias: true, allowed: reexport.positions})
+				}
+			}
+		}
+		if sym.Kind == "function" && strings.HasSuffix(sym.File, ".py") {
+			targetSource, complete, err := q.s.IndexedSource(sym.File)
+			if err != nil {
+				return u, err
+			}
+			if !complete {
+				u.Limited = true
+			}
+			if complete && pythonTopLevelFunction(targetSource, sym.Name, sym.Line) {
+				seenFiles := make(map[string]bool)
+				for _, file := range bindingFiles {
+					if seenFiles[file] || !(strings.HasSuffix(file, ".py") || strings.HasSuffix(file, ".pyw")) {
+						continue
+					}
+					seenFiles[file] = true
+					source, complete, err := bindingSource(file)
+					if err != nil {
+						return u, err
+					}
+					if !complete {
+						u.Limited = true
+						continue
+					}
+					byName := pythonImportAliasCallPositions(file, source, sym.File, sym.Name)
+					names := make([]string, 0, len(byName))
+					for name := range byName {
+						names = append(names, name)
+					}
+					sort.Strings(names)
+					for _, name := range names {
+						candidates = append(candidates, candidate{chunk: store.ChunkBody{File: file, StartLine: 1, Text: source}, name: name, alias: true, allowed: byName[name]})
+					}
+				}
+			}
+		}
+	}
+	cursorAllowed := false
+	disjoint := false
+	if current != "legacy" && !strings.HasPrefix(current, "legacy:") {
+		value, err := q.s.GetMeta("reference_cursor_valid")
+		if err != nil {
+			return u, err
+		}
+		cursorAllowed = value == "true"
+		value, err = q.s.GetMeta("reference_cursor_disjoint")
+		if err != nil {
+			return u, err
+		}
+		disjoint = value == "true"
+	}
+	if cursor != nil && (!cursorAllowed || cursor.SymbolID != symbolID || cursor.Generation != current || cursor.Limit != limit) {
+		return u, fmt.Errorf("reference cursor is not valid for this query; restart at offset 0")
+	}
+	if cursor != nil && (cursor.Phase < 0 || cursor.Phase > 1 || (cursor.Phase == 1 && (cursor.Candidate < 0 || cursor.Candidate >= len(candidates)))) {
+		return u, fmt.Errorf("invalid reference cursor phase")
+	}
+	// Binding candidates are discovered before the base stream, so annotate a
+	// same-name site on its first emission without changing pagination order.
+	bindingEvidence := make(map[string]bool)
+	for _, c := range candidates {
+		if !c.alias || c.name != sym.Name || c.allowed == nil || c.chunk.File == "" {
+			continue
+		}
+		for row, columns := range c.allowed {
+			for column := range columns {
+				bindingEvidence[c.chunk.File+"\x00"+strconv.Itoa(row+c.chunk.StartLine)+"\x00"+strconv.Itoa(column)] = true
+			}
+		}
+	}
+	seenSites := make(map[string]bool)
+	matchedSites := 0
+	if cursor != nil {
+		matchedSites = offset
+	}
+	var last referenceCursor
+	phase, candidateIndex := 0, 0
+	preloading := false
+	preloadAnchor := false
+	type indexedSource struct {
+		text     string
+		complete bool
+	}
+	type syntaxKey struct {
+		file, name string
+		direct     bool
+	}
+	type syntaxResult struct {
+		positions map[int][]int
+		checked   bool
+		limited   bool
+	}
+	sourceCache := make(map[string]indexedSource)
+	fullSyntaxCache := make(map[syntaxKey]syntaxResult)
+	var rustManifests []string
+	var rustFiles []string
+	rustManifestsLoaded := false
+	rustGraphs := map[string]map[string][]rustModuleGraph{}
+	rustManifest := func(file string) (string, error) {
+		if !rustManifestsLoaded {
+			files, err := q.s.AllFiles()
+			if err != nil {
+				return "", err
+			}
+			for _, entry := range files {
+				if path.Base(entry.RelPath) == "Cargo.toml" {
+					rustManifests = append(rustManifests, entry.RelPath)
+				}
+				if strings.HasSuffix(entry.RelPath, ".rs") || path.Base(entry.RelPath) == "Cargo.toml" {
+					rustFiles = append(rustFiles, entry.RelPath)
+				}
+			}
+			rustManifestsLoaded = true
+		}
+		manifest := ""
+		for _, entry := range rustManifests {
+			dir := path.Dir(entry)
+			if (dir == "." || strings.HasPrefix(file, dir+"/")) && len(entry) > len(manifest) {
+				manifest = entry
+			}
+		}
+		return manifest, nil
+	}
 	spansByFile := make(map[string][]store.SymbolSpan)
 	spansFor := func(file string) []store.SymbolSpan {
 		s, ok := spansByFile[file]
@@ -307,34 +1001,290 @@ func (q *Querier) FindReferences(symbolID int64) (Usages, error) {
 		}
 		return s
 	}
-collect:
-	for _, ch := range chunks {
+	collect := func(candidate candidate) (bool, error) {
+		ch := candidate.chunk
 		spans := spansFor(ch.File)
+		syntaxPositions, syntaxChecked := map[int][]int(nil), false
+		syntaxBase := 0
+		if callable {
+			key := syntaxKey{ch.File, candidate.name, candidate.alias}
+			result, cached := fullSyntaxCache[key]
+			if !cached {
+				source, found := sourceCache[ch.File]
+				if !found {
+					var err error
+					source.text, source.complete, err = q.s.IndexedSource(ch.File)
+					if err != nil {
+						return false, err
+					}
+					sourceCache[ch.File] = source
+				}
+				if source.complete {
+					result.positions, result.checked = syntaxCallPositions(ch.File, source.text, candidate.name, candidate.alias)
+					if result.checked && strings.HasSuffix(ch.File, ".rs") {
+						manifest, err := rustManifest(ch.File)
+						if err != nil {
+							return false, err
+						}
+						features, known := q.cargoFeatures, q.cargoFeaturesKnown
+						if q.cargoPackageFeatures != nil {
+							features, known = q.cargoPackageFeatures[manifest]
+						}
+						if manifest != "" {
+							graphs, loaded := rustGraphs[manifest]
+							if !loaded {
+								read := func(file string) (string, bool, error) { return q.s.IndexedSource(file) }
+								graphs, err = rustBinaryModulesWithPackageFeatures(rustFiles, ch.File, read, q.cargoFeatures, q.cargoFeaturesKnown, q.cargoPackageFeatures, q.rustCfg)
+								if err != nil {
+									return false, err
+								}
+								rustGraphs[manifest] = graphs
+							}
+							if _, uncertain := graphs[rustConditionalGraph]; uncertain {
+								result.limited = true
+							}
+							if _, authoritative := graphs[""]; authoritative && len(graphs[ch.File]) == 0 {
+								result.positions = nil
+							}
+						}
+						filtered, limited, ok := rustFilterConditionalCalls(source.text, result.positions, features, known, q.rustCfg)
+						if ok {
+							result.positions = filtered
+							result.limited = result.limited || limited
+						} else {
+							result.limited = true
+						}
+					}
+				}
+				fullSyntaxCache[key] = result
+			}
+			if result.limited {
+				u.Limited = true
+			}
+			if result.checked {
+				syntaxPositions, syntaxChecked = result.positions, true
+				syntaxBase = ch.StartLine - 1
+			} else {
+				u.Limited = true
+			}
+		}
 		for i, ln := range strings.Split(ch.Text, "\n") {
 			abs := ch.StartLine + i
-			if ch.File == sym.File && sym.Line <= abs && abs <= sym.EndLine {
+			if !syntaxChecked && ch.File == sym.File && sym.Line <= abs && abs <= sym.EndLine {
 				continue // the definition's own body, not a usage
 			}
-			if !matches(ln, sym.Name) {
+			if (syntaxChecked && len(syntaxPositions[i+syntaxBase]) == 0) || (!syntaxChecked && !matches(ln, candidate.name)) {
 				continue // not a usage (or, for a callable, not a call)
 			}
-			if definesName(spans, abs, sym.Name) {
+			if !syntaxChecked && definesName(spans, abs, sym.Name) {
 				continue // a same-named definition elsewhere (e.g. an override), not a call
 			}
 			in := enclosingName(spans, abs)
 			if in == sym.Name {
 				in = ""
 			}
-			u.CallSites = append(u.CallSites, CallSite{File: ch.File, In: in, Line: abs, Text: strings.TrimSpace(ln)})
-			if len(u.CallSites) >= maxSites {
-				break collect
+			evidence := "name_match"
+			if syntaxChecked {
+				evidence = "syntax"
+				if candidate.alias {
+					evidence = "syntax_alias"
+				}
+			}
+			lineKey := ch.File + "\x00" + strconv.Itoa(abs)
+			columns := syntaxPositions[i+syntaxBase]
+			if !syntaxChecked {
+				columns = []int{0}
+			}
+			for _, column := range columns {
+				anchorChunk := cursor != nil && phase == cursor.Phase && (phase == 0 || candidateIndex == cursor.Candidate) && ch.File == cursor.File && ch.StartLine == cursor.ChunkLine && (cursor.ChunkID == 0 || ch.ID == cursor.ChunkID)
+				if preloading && preloadAnchor && anchorChunk && (abs > cursor.Line || (abs == cursor.Line && column > cursor.Column)) {
+					continue
+				}
+				if !preloading && anchorChunk && (abs < cursor.Line || (abs == cursor.Line && column <= cursor.Column)) {
+					continue
+				}
+				if candidate.allowed != nil && !candidate.allowed[i][column] {
+					continue
+				}
+				if candidate.excluded[abs][column] {
+					continue
+				}
+				key := lineKey + "\x00" + strconv.Itoa(column)
+				if seenSites[key] {
+					continue
+				}
+				seenSites[key] = true
+				if preloading {
+					continue
+				}
+				if matchedSites < offset {
+					matchedSites++
+					continue
+				}
+				if len(u.CallSites) >= limit {
+					u.Limited = true
+					next := offset + limit
+					u.NextOffset = &next
+					if cursorAllowed && last.File != "" {
+						last.Offset = next
+						encoded, err := json.Marshal(last)
+						if err != nil {
+							return false, err
+						}
+						secret, err := q.s.GetMeta("reference_cursor_key")
+						if err != nil {
+							return false, err
+						}
+						key, err := hex.DecodeString(secret)
+						if err != nil || len(key) != 32 {
+							return false, fmt.Errorf("reference cursor key unavailable")
+						}
+						mac := hmac.New(sha256.New, key)
+						mac.Write(encoded)
+						u.NextCursor = base64.RawURLEncoding.EncodeToString(encoded) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+					}
+					return false, nil
+				}
+				matchedSites++
+				siteEvidence := evidence
+				if bindingEvidence[key] {
+					siteEvidence = "syntax_alias"
+				}
+				if importEvidence[key] {
+					siteEvidence = "import_candidate"
+				}
+				u.CallSites = append(u.CallSites, CallSite{File: ch.File, In: in, Line: abs, Column: column, Text: ln, Evidence: siteEvidence})
+				last = referenceCursor{Generation: current, SymbolID: symbolID, Limit: limit, File: ch.File, ChunkLine: ch.StartLine, ChunkID: ch.ID, Line: abs, Column: column, Phase: phase, Candidate: candidateIndex}
+			}
+		}
+		return true, nil
+	}
+	stopped := false
+	beforeAnchor := func(chunk store.ChunkBody) bool {
+		return chunk.StartLine < cursor.ChunkLine || (chunk.StartLine == cursor.ChunkLine && (cursor.ChunkID == 0 || chunk.ID <= cursor.ChunkID))
+	}
+	if cursor != nil && cursor.Phase == 0 && !disjoint {
+		preloading, preloadAnchor = true, true
+		if err := q.s.WalkReferenceChunksInFile(cursor.File, sym.Name, func(chunk store.ChunkBody) (bool, error) {
+			if !beforeAnchor(chunk) {
+				return false, nil
+			}
+			return collect(candidate{chunk: chunk, name: sym.Name})
+		}); err != nil {
+			return u, err
+		}
+		preloading, preloadAnchor = false, false
+	}
+	walk := func(visit func(store.ChunkBody) (bool, error)) error {
+		if cursor != nil {
+			return q.s.WalkReferenceChunksFromID(sym.Name, cursor.File, cursor.ChunkLine, cursor.ChunkID, visit)
+		}
+		return q.s.WalkReferenceChunksWithOffsetHint(sym.Name, offset, visit)
+	}
+	if cursor == nil || cursor.Phase == 0 {
+		if err := walk(func(chunk store.ChunkBody) (bool, error) {
+			more, err := collect(candidate{chunk: chunk, name: sym.Name})
+			if !more {
+				stopped = true
+			}
+			return more, err
+		}); err != nil {
+			return u, err
+		}
+	}
+	if !stopped {
+		phase = 1
+		candidateForBase := func(chunk store.ChunkBody, name string) candidate { return candidate{chunk: chunk, name: name} }
+		preloaded := make(map[string]bool)
+		previous := make(map[string][]candidate)
+		if cursor != nil && cursor.Phase == 1 {
+			for _, prior := range candidates[:cursor.Candidate] {
+				file := prior.file
+				if file == "" {
+					file = prior.chunk.File
+				}
+				previous[file] = append(previous[file], prior)
+			}
+		}
+		for index, candidate := range candidates {
+			candidateIndex = index
+			if cursor != nil && cursor.Phase == 1 && index < cursor.Candidate {
+				continue
+			}
+			file := candidate.file
+			if file == "" {
+				file = candidate.chunk.File
+			}
+			if cursor != nil && !preloaded[file] {
+				preloading = true
+				if err := q.s.WalkReferenceChunksInFile(file, sym.Name, func(chunk store.ChunkBody) (bool, error) {
+					return collect(candidateForBase(chunk, sym.Name))
+				}); err != nil {
+					return u, err
+				}
+				for _, prior := range previous[file] {
+					if prior.file != "" {
+						if err := q.s.WalkChunkTextInFile(prior.file, prior.name, func(chunk store.ChunkBody) (bool, error) { prior.chunk = chunk; return collect(prior) }); err != nil {
+							return u, err
+						}
+					} else if _, err := collect(prior); err != nil {
+						return u, err
+					}
+				}
+				preloading = false
+				preloaded[file] = true
+			}
+			if cursor != nil && cursor.Phase == 1 && index == cursor.Candidate {
+				preloading, preloadAnchor = true, true
+				if candidate.file != "" {
+					if err := q.s.WalkChunkTextInFile(candidate.file, candidate.name, func(chunk store.ChunkBody) (bool, error) {
+						if !beforeAnchor(chunk) {
+							return false, nil
+						}
+						candidate.chunk = chunk
+						return collect(candidate)
+					}); err != nil {
+						return u, err
+					}
+				} else if _, err := collect(candidate); err != nil {
+					return u, err
+				}
+				preloading, preloadAnchor = false, false
+			}
+			if candidate.file != "" {
+				start := 0
+				if cursor != nil && cursor.Phase == 1 && index == cursor.Candidate {
+					start = cursor.ChunkLine
+				}
+				err := q.s.WalkChunkTextInFileFrom(candidate.file, candidate.name, start, func(chunk store.ChunkBody) (bool, error) {
+					candidate.chunk = chunk
+					more, err := collect(candidate)
+					if !more {
+						stopped = true
+					}
+					return more, err
+				})
+				if err != nil {
+					return u, err
+				}
+				if stopped {
+					break
+				}
+				continue
+			}
+			more, err := collect(candidate)
+			if err != nil {
+				return u, err
+			}
+			if !more {
+				break
 			}
 		}
 	}
-	if len(u.CallSites) > 0 {
+	if len(u.CallSites) > 0 || callable {
 		u.Note = "call_sites are name usages found in source (no language call graph); some may be comments or docs"
 		if callable {
-			u.Note = "call_sites are where the name is invoked with `(` (no language call graph; a comment or a same-named call elsewhere may slip in)"
+			u.Note = "call_sites are candidates matched by syntax or name; symbol identity is not resolved, same-named calls may be unrelated, and aliases or dynamic calls may be missing"
 		}
 	}
 	return u, nil
@@ -344,21 +1294,109 @@ collect:
 // (best-ranked match) and returns where it is used, so a caller need not run
 // find first. Read-only.
 func (q *Querier) References(target string) (Usages, error) {
+	return q.ReferencesPage(target, 0, 40)
+}
+
+func (q *Querier) ReferencesPage(target string, offset, limit int) (Usages, error) {
+	return q.ReferencesPageGeneration(target, offset, limit, "")
+}
+
+func (q *Querier) ReferencesPageGeneration(target string, offset, limit int, generation string) (Usages, error) {
+	return q.referencesPage(target, offset, limit, generation, "")
+}
+
+func (q *Querier) ReferencesPageCursor(target, token string, limit int) (Usages, error) {
+	if strings.TrimSpace(token) == "" {
+		return Usages{}, fmt.Errorf("invalid reference cursor")
+	}
+	return q.referencesPage(target, 0, limit, "", token)
+}
+
+func (q *Querier) referencesPage(target string, offset, limit int, generation, token string) (Usages, error) {
+	var cursor *referenceCursor
+	var payload, signature []byte
+	if token != "" {
+		parts := strings.Split(token, ".")
+		if len(parts) != 2 || len(token) > 8192 {
+			return Usages{}, fmt.Errorf("invalid reference cursor")
+		}
+		var err error
+		payload, err = base64.RawURLEncoding.DecodeString(parts[0])
+		if err != nil {
+			return Usages{}, fmt.Errorf("invalid reference cursor")
+		}
+		signature, err = base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return Usages{}, fmt.Errorf("invalid reference cursor")
+		}
+		cursor = &referenceCursor{}
+		if err := json.Unmarshal(payload, cursor); err != nil || cursor.File == "" || cursor.ChunkLine < 1 || cursor.Line < cursor.ChunkLine || cursor.Column < 0 || cursor.Generation == "" {
+			return Usages{}, fmt.Errorf("invalid reference cursor")
+		}
+		offset, generation = cursor.Offset, cursor.Generation
+	}
+	if offset < 0 || int64(offset) > 9007199254740791 || limit < 1 || limit > 200 {
+		return Usages{}, fmt.Errorf("reference offset must be a nonnegative safe integer and limit must be 1..200")
+	}
+	if offset > 0 && strings.TrimSpace(generation) == "" {
+		return Usages{}, fmt.Errorf("reference continuation requires the generation returned by the previous page; restart at offset 0")
+	}
+	release, err := q.beginRead(context.Background())
+	if err != nil {
+		return Usages{}, err
+	}
+	defer release()
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return Usages{}, fmt.Errorf("a symbol name or id is required")
 	}
-	if id, err := strconv.ParseInt(target, 10, 64); err == nil {
-		return q.FindReferences(id)
+	if generation != "" {
+		current, err := q.referenceGeneration()
+		if err != nil {
+			return Usages{}, err
+		}
+		if generation != current {
+			return Usages{Generation: current, Stale: true, Limited: true, Note: "Reference pagination expired because the index changed; restart from offset 0."}, nil
+		}
 	}
-	hits, err := q.FindSymbol(target)
+	if cursor != nil {
+		secret, err := q.s.GetMeta("reference_cursor_key")
+		if err != nil {
+			return Usages{}, err
+		}
+		key, err := hex.DecodeString(secret)
+		if err != nil || len(key) != 32 {
+			return Usages{}, fmt.Errorf("invalid reference cursor")
+		}
+		mac := hmac.New(sha256.New, key)
+		mac.Write(payload)
+		if !hmac.Equal(signature, mac.Sum(nil)) {
+			return Usages{}, fmt.Errorf("invalid reference cursor")
+		}
+	}
+	if id, err := strconv.ParseInt(target, 10, 64); err == nil {
+		return q.findReferencesPageLocked(id, offset, limit, generation, cursor)
+	}
+	hits, err := q.findSymbolLocked(target)
 	if err != nil {
 		return Usages{}, err
 	}
 	if len(hits) == 0 {
 		return Usages{}, fmt.Errorf("no symbol named %q; run find to see candidates", target)
 	}
-	return q.FindReferences(hits[0].ID)
+	exact := make([]store.SymbolHit, 0, len(hits))
+	for _, hit := range hits {
+		if hit.Name == target {
+			exact = append(exact, hit)
+		}
+	}
+	if len(exact) > 0 {
+		hits = exact
+	}
+	if len(hits) > 1 {
+		return Usages{}, fmt.Errorf("symbol %q is ambiguous; run find and pass the desired symbol ID", target)
+	}
+	return q.findReferencesPageLocked(hits[0].ID, offset, limit, generation, cursor)
 }
 
 // enclosingName returns the innermost code definition whose line range contains
@@ -447,8 +1485,8 @@ func isIdentByte(b byte) bool {
 // (an importer to every file of an imported package). calleeKinds omits "pkg":
 // for "what does this file use" the direct edges are the answer, and the pkg
 // fan-out would repeat every file of every imported package.
-var depKinds = []string{"includes", "execs", "binds", "autostarts", "references", "instantiates", "uses", "pkg"}
-var calleeKinds = []string{"includes", "execs", "binds", "autostarts", "references", "instantiates", "uses"}
+var depKinds = []string{"includes", "includes_system", "includes_compiler_macro", "includes_compiler_macro_direct", "includes_relative", "execs", "binds", "autostarts", "references", "instantiates", "uses", "pkg"}
+var calleeKinds = []string{"includes", "includes_system", "includes_compiler_macro", "includes_compiler_macro_direct", "includes_relative", "execs", "binds", "autostarts", "references", "instantiates", "uses"}
 
 // EdgeView is the agent-facing shape of a dependency edge: the related file, the
 // kind, the line, the literal target, and whether it resolved. It drops the
@@ -463,9 +1501,16 @@ type EdgeView struct {
 }
 
 func edgeViews(rows []store.EdgeRow) []EdgeView {
-	out := make([]EdgeView, len(rows))
-	for i, e := range rows {
-		out[i] = EdgeView{File: e.File, Kind: e.Kind, Line: e.Line, Raw: e.Raw, Resolved: e.Resolved}
+	out := make([]EdgeView, 0, len(rows))
+	for _, e := range rows {
+		if e.Kind == "includes_system" && !e.Resolved {
+			continue
+		}
+		raw := e.Raw
+		if e.Kind == "includes_compiler_macro_direct" {
+			raw, _, _ = strings.Cut(raw, "|")
+		}
+		out = append(out, EdgeView{File: e.File, Kind: e.Kind, Line: e.Line, Raw: raw, Resolved: e.Resolved})
 	}
 	return out
 }
@@ -524,9 +1569,9 @@ func (q *Querier) FileRelations(path string) (Relations, error) {
 	}
 	r.Exists = true
 	r.Symbols, _ = q.s.SymbolsInFile(id)
-	inc, _ := q.s.EdgesFromFile(id, "includes")
+	inc, _ := q.s.EdgesFromFile(id, "includes", "includes_system", "includes_compiler_macro", "includes_compiler_macro_direct", "includes_relative")
 	r.Includes = edgeViews(inc)
-	by, _ := q.s.IncomingEdges("file", id, "includes")
+	by, _ := q.s.IncomingEdges("file", id, "includes", "includes_system", "includes_compiler_macro", "includes_compiler_macro_direct", "includes_relative")
 	r.IncludedBy = edgeViews(by)
 	return r, nil
 }
@@ -1082,10 +2127,18 @@ func (q *Querier) SmartSearch(ctx context.Context, text string) (SmartResult, er
 		}
 		if order, err := q.inf.Rerank(ctx, text, docs); err == nil && len(order) == len(cand) {
 			reordered := make([]store.ChunkHit, 0, len(cand))
+			seen := make([]bool, len(cand))
 			for _, idx := range order {
+				if idx < 0 || idx >= len(cand) || seen[idx] {
+					reordered = nil
+					break
+				}
+				seen[idx] = true
 				reordered = append(reordered, cand[idx])
 			}
-			cand = reordered
+			if len(reordered) == len(cand) {
+				cand = reordered
+			}
 		}
 	}
 	if len(cand) > DefaultLimit {

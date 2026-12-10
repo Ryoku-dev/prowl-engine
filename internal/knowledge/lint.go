@@ -1,8 +1,10 @@
 package knowledge
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"io/fs"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,45 +27,98 @@ type Finding struct {
 // Lint validates a bundle permissively. Malformed documents and stale evidence
 // become findings; one bad concept does not make the rest unreadable.
 func (r *Repository) Lint(sourceRoot string, resolve SymbolResolver) ([]Finding, error) {
+	root, err := os.OpenRoot(r.Root)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	source, err := os.OpenRoot(sourceRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	return NewPinnedRepository(root, r.Codec).LintPinned(context.Background(), source, resolve, ListLimits{Documents: MaxListDocuments, Entries: MaxListEntries})
+}
+
+// LintPinned reads the bundle and anchors only through the caller's pinned roots.
+func (r *Repository) LintPinned(ctx context.Context, source *os.Root, resolve SymbolResolver, limits ListLimits) ([]Finding, error) {
+	if r.pinnedRoot == nil {
+		return nil, errors.New("lint requires a pinned repository")
+	}
+	if source == nil || limits.Documents <= 0 || limits.Entries <= 0 {
+		return nil, errors.New("lint requires a source root and positive limits")
+	}
 	type parsed struct {
 		doc   *Document
 		links []string
 	}
 	var documents []parsed
 	var findings []Finding
-	err := filepath.WalkDir(r.Root, func(path string, entry fs.DirEntry, err error) error {
+	entries := 1
+	var walk func(string) error
+	walk = func(dir string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		h, err := r.pinnedRoot.Open(dir)
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".md") {
-			return nil
+		children, readErr := h.ReadDir(limits.Entries - entries + 1)
+		closeErr := h.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return readErr
 		}
-		base := strings.ToLower(entry.Name())
-		if base == "index.md" || base == "log.md" {
-			return nil
+		if closeErr != nil {
+			return closeErr
 		}
-		rel, err := filepath.Rel(r.Root, path)
-		if err != nil {
-			return err
+		if len(children) > limits.Entries-entries {
+			return &EntryLimitError{Limit: limits.Entries}
 		}
-		rel = filepath.ToSlash(rel)
-		data, err := readRootFile(r.Root, rel, MaxDocumentBytes)
-		if err != nil {
-			return err
+		entries += len(children)
+		sort.Slice(children, func(i, j int) bool { return children[i].Name() < children[j].Name() })
+		for _, entry := range children {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			rel := entry.Name()
+			if dir != "." {
+				rel = filepath.Join(dir, rel)
+			}
+			if entry.IsDir() {
+				if err := walk(rel); err != nil {
+					return err
+				}
+				continue
+			}
+			if !strings.EqualFold(filepath.Ext(entry.Name()), ".md") {
+				continue
+			}
+			base := strings.ToLower(entry.Name())
+			if base == "index.md" || base == "log.md" {
+				continue
+			}
+			if len(documents)+len(findings) >= limits.Documents {
+				return &DocumentLimitError{Limit: limits.Documents}
+			}
+			rel = filepath.ToSlash(rel)
+			data, err := r.readRootFile(rel, MaxDocumentBytes)
+			if err != nil {
+				return err
+			}
+			doc, err := r.Codec.Parse(rel, data)
+			if err != nil {
+				findings = append(findings, Finding{Code: "knowledge.invalid_document", Severity: "error", Path: rel, Message: err.Error()})
+				continue
+			}
+			documents = append(documents, parsed{doc: doc, links: localLinks(doc.Body)})
 		}
-		doc, err := r.Codec.Parse(rel, data)
-		if err != nil {
-			findings = append(findings, Finding{Code: "knowledge.invalid_document", Severity: "error", Path: rel, Message: err.Error()})
-			return nil
-		}
-		links := localLinks(doc.Body)
-		documents = append(documents, parsed{doc: doc, links: links})
 		return nil
-	})
-	if os.IsNotExist(err) {
-		return nil, nil
 	}
-	if err != nil {
+	if err := walk("."); err != nil {
 		return nil, err
 	}
 
@@ -108,7 +163,7 @@ func (r *Repository) Lint(sourceRoot string, resolve SymbolResolver) ([]Finding,
 			}
 		}
 		for _, anchor := range doc.Prowl.Anchors {
-			check := CheckAnchorResolved(sourceRoot, anchor, resolve)
+			check := checkAnchorWithReader(anchor, resolve, func(path string) ([]byte, error) { return readFileInRoot(source, path, MaxDocumentBytes) })
 			switch check.Status {
 			case AnchorStale:
 				where := fmt.Sprintf("%s:%d-%d", anchor.Path, anchor.LineStart, anchor.LineEnd)

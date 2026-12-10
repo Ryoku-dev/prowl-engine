@@ -30,7 +30,7 @@ func Detect(relPath string, head []byte) string {
 	switch ext {
 	case ".lua":
 		return "lua"
-	case ".py":
+	case ".py", ".pyi", ".pyw":
 		return "python"
 	case ".js", ".mjs", ".cjs", ".jsx":
 		return "javascript"
@@ -56,7 +56,7 @@ func Detect(relPath string, head []byte) string {
 		return "ini"
 	case ".qml":
 		return "qml"
-	case ".cpp", ".cc", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".c", ".h":
+	case ".cpp", ".cc", ".cxx", ".c++", ".hpp", ".hh", ".hxx", ".h++", ".ipp", ".tpp", ".inl", ".c", ".h":
 		return "cpp"
 	case ".fish":
 		return "fish"
@@ -109,16 +109,60 @@ func shebangLang(head []byte) string {
 	if i := bytes.IndexByte(head, '\n'); i >= 0 {
 		line = head[:i]
 	}
-	s := string(line)
-	switch {
-	case strings.Contains(s, "bash"), strings.Contains(s, "/sh"), strings.Contains(s, "zsh"):
+	args := strings.Fields(string(line[2:]))
+	if len(args) == 0 {
+		return ""
+	}
+	interpreter := filepath.Base(args[0])
+	if interpreter == "env" {
+		args = args[1:]
+		for len(args) > 0 {
+			switch {
+			case args[0] == "-S" || args[0] == "--split-string" || args[0] == "-i" || args[0] == "--ignore-environment":
+				args = args[1:]
+			case args[0] == "-u" || args[0] == "--unset":
+				if len(args) < 2 {
+					return ""
+				}
+				args = args[2:]
+			case args[0] == "--":
+				args = args[1:]
+				goto command
+			case strings.HasPrefix(args[0], "-"):
+				return ""
+			case strings.Contains(args[0], "="):
+				args = args[1:]
+			default:
+				goto command
+			}
+		}
+	command:
+		if len(args) == 0 {
+			return ""
+		}
+		interpreter = filepath.Base(args[0])
+	}
+	switch interpreter {
+	case "sh", "bash", "zsh":
 		return "bash"
-	case strings.Contains(s, "python"):
-		return "python"
-	case strings.Contains(s, "lua"):
+	case "lua", "luajit":
 		return "lua"
-	case strings.Contains(s, "fish"):
+	case "fish":
 		return "fish"
+	case "node", "nodejs":
+		return "javascript"
+	case "ruby":
+		return "ruby"
+	case "php":
+		return "php"
+	}
+	if suffix, ok := strings.CutPrefix(interpreter, "python"); ok {
+		for _, c := range suffix {
+			if (c < '0' || c > '9') && c != '.' {
+				return ""
+			}
+		}
+		return "python"
 	}
 	return ""
 }

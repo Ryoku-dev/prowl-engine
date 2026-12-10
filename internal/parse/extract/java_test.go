@@ -35,3 +35,23 @@ func TestJavaExtractor(t *testing.T) {
 		}
 	}
 }
+
+func TestJavaRecordComponentsIndexedAsOwnedFields(t *testing.T) {
+	result := mustExtract(t, "java", `record Point(int x, String label, int... samples) { Point { int local = 1; } }`)
+	for _, name := range []string{"x", "label", "samples"} {
+		var matches []Symbol
+		for _, symbol := range result.Symbols {
+			if symbol.Name == name && symbol.Kind == "variable" {
+				matches = append(matches, symbol)
+			}
+		}
+		if len(matches) != 1 || matches[0].Parent != "Point" || matches[0].ParentOffset == 0 {
+			t.Errorf("record component %s: got %+v", name, matches)
+		}
+	}
+	for _, symbol := range result.Symbols {
+		if symbol.Name == "local" && symbol.Kind == "variable" {
+			t.Errorf("constructor local indexed as field: %+v", symbol)
+		}
+	}
+}

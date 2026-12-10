@@ -110,6 +110,9 @@ func (s *Store) deleteFileByID(id int64) error {
 // deleteFileChildren removes derived rows for a file via direct deletes so the
 // AFTER DELETE FTS-sync triggers fire (cascade deletes are not relied upon).
 func deleteFileChildren(tx writeRunner, id int64) error {
+	if _, err := tx.Exec(`UPDATE symbols SET parent_id=NULL WHERE file_id<>? AND parent_id IN (SELECT id FROM symbols WHERE file_id=?)`, id, id); err != nil {
+		return err
+	}
 	if err := deleteChunkVectors(tx, id); err != nil {
 		return err
 	}

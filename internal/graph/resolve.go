@@ -5,15 +5,41 @@
 package graph
 
 import (
+	"context"
 	"encoding/json"
+	"os"
 	"path"
+	"path/filepath"
+
+	"github.com/neur0map/prowl/internal/boundedio"
+	"github.com/neur0map/prowl/internal/cppcommands"
 	"strings"
 
 	"github.com/neur0map/prowl/internal/store"
 )
 
 // Resolve clears prior resolution and re-links every edge it can.
-func Resolve(s *store.Store) error {
+func Resolve(s *store.Store) error { return ResolveAtRoot(s, "") }
+
+func ResolveAtRoot(s *store.Store, root string) error {
+	var pinned *os.Root
+	if root != "" {
+		var err error
+		pinned, err = os.OpenRoot(root)
+		if err != nil {
+			return err
+		}
+		defer pinned.Close()
+	}
+	return ResolveAtPinnedRoot(s, root, pinned)
+}
+
+// ResolveAtPinnedRoot resolves against the same root used to parse the index.
+// The caller retains ownership of pinned and must keep it open for the call.
+func ResolveAtPinnedRoot(s *store.Store, root string, pinned *os.Root) error {
+	if root != "" && pinned == nil {
+		return os.ErrInvalid
+	}
 	if err := s.ResetResolution(); err != nil {
 		return err
 	}
@@ -43,11 +69,110 @@ func Resolve(s *store.Store) error {
 	}
 
 	// Pass 1: include/import/require/source edges -> files.
-	inc, err := s.UnresolvedEdges("includes", "references")
+	var cppDB cppcommands.Database
+	cppRoot := pinned
+	if root != "" {
+		data, err := cppcommands.ReadRoot(cppRoot)
+		if err != nil {
+			return err
+		}
+		cppDB = cppcommands.ParseRoot(root, cppRoot, data)
+	}
+	directCppDB := cppDB
+	if root != "" && len(cppDB) != 0 {
+		absoluteRoot, err := filepath.Abs(root)
+		if err != nil {
+			return err
+		}
+		if err := s.AddCppForcedEdges(cppForcedEdges(absoluteRoot, cppRoot, cppDB, fileMap)); err != nil {
+			return err
+		}
+	}
+	inc, err := s.UnresolvedEdges("includes", "includes_system", "includes_compiler_macro", "includes_compiler_macro_direct", "includes_relative", "references")
 	if err != nil {
 		return err
 	}
+	cppSources := make(map[string][]byte)
+	for _, edge := range inc {
+		if byID[edge.FileID].Lang != "cpp" {
+			continue
+		}
+		if _, exists := cppSources[edge.File]; exists {
+			continue
+		}
+		cppSources[edge.File] = nil
+		if cppRoot == nil {
+			data, ok, err := s.IndexedSource(edge.File)
+			if err != nil {
+				return err
+			}
+			if ok {
+				cppSources[edge.File] = cppcommands.CompactConditionSource([]byte(data))
+			}
+			continue
+		}
+		file, err := boundedio.OpenRegular(cppRoot, filepath.FromSlash(edge.File))
+		if err != nil {
+			continue
+		}
+		data, err := boundedio.ReadAllContext(context.Background(), file, 4<<20)
+		_ = file.Close()
+		if err == nil {
+			cppSources[edge.File] = cppcommands.CompactConditionSource(data)
+		}
+	}
+	conditionCache := cppcommands.NewConditionCache(4 << 20)
+	var inheritedCpp map[string]bool
+	if root != "" && len(cppDB) != 0 {
+		cppDB, inheritedCpp = cppHeaderContexts(root, cppRoot, cppDB, inc, fileMap, byID, cppSources, conditionCache)
+	}
 	for _, e := range inc {
+		if e.Kind == "includes_relative" && (byID[e.FileID].Lang == "ruby" || byID[e.FileID].Lang == "php") {
+			if path.IsAbs(e.Raw) {
+				continue
+			}
+			target := path.Clean(path.Join(path.Dir(e.File), e.Raw))
+			if byID[e.FileID].Lang == "ruby" && !strings.HasSuffix(target, ".rb") {
+				target += ".rb"
+			}
+			if id, ok := fileMap[target]; ok && id != e.FileID {
+				if err := s.SetEdgeResolved(e.ID, "file", id); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if byID[e.FileID].Lang == "cpp" {
+			if e.Kind == "includes_compiler_macro" || e.Kind == "includes_compiler_macro_direct" {
+				if inheritedCpp[e.File] {
+					continue
+				}
+				if commands, ok := directCppDB[e.File]; ok {
+					if id, ok := resolveCppInclude(root, cppRoot, e, commands, fileMap, cppSources[e.File], conditionCache); ok && id != e.FileID {
+						if err := s.SetEdgeResolved(e.ID, "file", id); err != nil {
+							return err
+						}
+					}
+				}
+				continue
+			}
+			if commands, exists := cppDB[e.File]; exists {
+				id, ok := resolveCppInclude(root, cppRoot, e, commands, fileMap, cppSources[e.File], conditionCache)
+				if ok && id != e.FileID {
+					if err := s.SetEdgeResolved(e.ID, "file", id); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if e.Kind == "includes_system" {
+				continue
+			}
+			condition, _ := conditionCache.At(context.Background(), e.File, cppSources[e.File], e.Line, cppcommands.Search{})
+			if condition != 1 {
+				continue
+			}
+		}
 		if id, ok := resolvePath(fileMap, rels, e.File, e.Raw, byID[e.FileID].Lang); ok && id != e.FileID {
 			if err := s.SetEdgeResolved(e.ID, "file", id); err != nil {
 				return err
@@ -242,7 +367,7 @@ func resolveTSAliases(s *store.Store, files []store.File, byID map[int64]store.F
 		}
 		rest := imp[len(prefix):]
 		for _, target := range aliases[prefix] {
-			if id, ok := tsModuleFile(fileMap, path.Join(target, rest)); ok && id != e.FileID {
+			if id, ok := tsModuleFile(fileMap, path.Join(target, rest), byID[e.FileID].Lang); ok && id != e.FileID {
 				if err := s.SetEdgeResolved(e.ID, "file", id); err != nil {
 					return err
 				}
@@ -256,10 +381,21 @@ func resolveTSAliases(s *store.Store, files []store.File, byID map[int64]store.F
 // tsModuleFile resolves a TS/JS module path (no leading ./) to an indexed source
 // file, trying source extensions and a directory index, mapping an ESM .js
 // extension to its .ts source, and finally the literal path for a real asset.
-func tsModuleFile(fileMap map[string]int64, base string) (int64, bool) {
-	exts := []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+func tsModuleFile(fileMap map[string]int64, base, lang string) (int64, bool) {
+	if candidates, explicit := tsExplicitModuleCandidates(base); explicit {
+		if lang == "javascript" {
+			candidates = []string{base}
+		}
+		for _, candidate := range candidates {
+			if id, ok := fileMap[candidate]; ok {
+				return id, true
+			}
+		}
+		return 0, false
+	}
+	exts := []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
 	stem := base
-	for _, e := range []string{".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"} {
+	for _, e := range []string{".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"} {
 		if strings.HasSuffix(base, e) {
 			stem = strings.TrimSuffix(base, e)
 			break
@@ -279,6 +415,27 @@ func tsModuleFile(fileMap map[string]int64, base string) (int64, bool) {
 		}
 	}
 	return 0, false
+}
+
+func tsExplicitModuleCandidates(base string) ([]string, bool) {
+	switch path.Ext(base) {
+	case ".js":
+		stem := strings.TrimSuffix(base, ".js")
+		return []string{stem + ".ts", stem + ".tsx", stem + ".d.ts", base, stem + ".jsx"}, true
+	case ".jsx":
+		stem := strings.TrimSuffix(base, ".jsx")
+		return []string{stem + ".tsx", stem + ".d.ts", base}, true
+	case ".mjs":
+		stem := strings.TrimSuffix(base, ".mjs")
+		return []string{stem + ".mts", stem + ".d.mts", base}, true
+	case ".cjs":
+		stem := strings.TrimSuffix(base, ".cjs")
+		return []string{stem + ".cts", stem + ".d.cts", base}, true
+	case ".ts", ".tsx", ".mts", ".cts":
+		return []string{base}, true
+	default:
+		return nil, false
+	}
 }
 
 // resolveDartPackages links a Dart `package:<name>/<path>` import to the file
@@ -483,7 +640,7 @@ func resolveTSPackages(s *store.Store, files []store.File, byID map[int64]store.
 		if !ok {
 			continue // external package or relative import
 		}
-		if id, ok := tsPackageFile(fileMap, dir, sub); ok && id != e.FileID {
+		if id, ok := tsPackageFile(fileMap, dir, sub, byID[e.FileID].Lang); ok && id != e.FileID {
 			if err := s.SetEdgeResolved(e.ID, "file", id); err != nil {
 				return err
 			}
@@ -519,8 +676,22 @@ func tsImportPackage(raw string) (name, sub string) {
 // extension (ESM/NodeNext) is matched against its .ts/.tsx source. Source
 // extensions are tried .ts/.tsx first; src/ is preferred over the package root
 // so built output is never hit.
-func tsPackageFile(fileMap map[string]int64, dir, sub string) (int64, bool) {
-	exts := []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+func tsPackageFile(fileMap map[string]int64, dir, sub, lang string) (int64, bool) {
+	if _, explicit := tsExplicitModuleCandidates(sub); explicit {
+		for _, base := range []string{path.Join(dir, "src", sub), path.Join(dir, sub)} {
+			candidates, _ := tsExplicitModuleCandidates(base)
+			if lang == "javascript" {
+				candidates = []string{base}
+			}
+			for _, candidate := range candidates {
+				if id, ok := fileMap[candidate]; ok {
+					return id, true
+				}
+			}
+		}
+		return 0, false
+	}
+	exts := []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
 	var c []string
 	if sub == "" {
 		for _, base := range []string{path.Join(dir, "src", "index"), path.Join(dir, "index")} {
@@ -533,7 +704,7 @@ func tsPackageFile(fileMap map[string]int64, dir, sub string) (int64, bool) {
 		// the .ts/.tsx source; strip it to a base and try every source
 		// extension. The literal subpath is tried last for a real asset.
 		stem := sub
-		for _, e := range []string{".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"} {
+		for _, e := range []string{".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"} {
 			if strings.HasSuffix(sub, e) {
 				stem = strings.TrimSuffix(sub, e)
 				break
@@ -710,9 +881,20 @@ func resolveNamespaceImports(s *store.Store, byID map[int64]store.File, lang str
 // packages. Standard-library and external imports do not match the module
 // prefix and are left as informational unresolved imports.
 func resolveGoPackages(s *store.Store, files []store.File, byID map[int64]store.File) error {
-	module, _ := s.GetMeta("go_module")
-	if module == "" {
+	modules, err := s.GoModules()
+	if err != nil {
+		return err
+	}
+	if len(modules) == 0 {
 		return nil
+	}
+	buildFiles, err := s.GoBuildFiles()
+	if err != nil {
+		return err
+	}
+	workMode, err := s.GetMeta("go_work_mode")
+	if err != nil {
+		return err
 	}
 	// Index the importable .go files in each package directory. `_test.go` files
 	// are never part of a package's imported surface, so external importers must
@@ -734,7 +916,12 @@ func resolveGoPackages(s *store.Store, files []store.File, byID map[int64]store.
 		if byID[e.FileID].Lang != "go" {
 			continue
 		}
-		dir, ok := moduleImportDir(module, e.Raw)
+		dir, ok := modules.ImportDir(e.Raw)
+		if buildFiles != nil {
+			dir, ok = modules.IndexedImportDir(byID[e.FileID].RelPath, e.Raw, buildFiles, workMode)
+		} else if ok && !modules.SameModule(byID[e.FileID].RelPath, path.Join(dir, "__package__.go")) {
+			ok = false
+		}
 		if !ok {
 			continue // stdlib or external import
 		}
@@ -859,9 +1046,23 @@ func resolvePath(fileMap map[string]int64, rels []string, fromRel, raw, lang str
 	if raw == "" {
 		return 0, false
 	}
+	if lang == "cpp" {
+		// Without the compilation command, only the including file's directory
+		// has a known position in quoted-header search order.
+		if path.IsAbs(raw) {
+			return 0, false
+		}
+		id, ok := fileMap[path.Clean(path.Join(path.Dir(fromRel), raw))]
+		return id, ok
+	}
 	for _, c := range pathCandidates(fromRel, raw, lang) {
 		if id, ok := fileMap[c]; ok {
 			return id, true
+		}
+	}
+	if (lang == "typescript" || lang == "tsx" || lang == "javascript") && (strings.HasPrefix(raw, "./") || strings.HasPrefix(raw, "../")) {
+		if _, explicit := tsExplicitModuleCandidates(raw); explicit {
+			return 0, false
 		}
 	}
 	// Unique-suffix fallback (handles dotfiles repos mapped into ~/.config).
@@ -907,6 +1108,12 @@ func pathCandidates(fromRel, raw, lang string) []string {
 	if (lang == "typescript" || lang == "tsx" || lang == "javascript") &&
 		(strings.HasPrefix(raw, "./") || strings.HasPrefix(raw, "../")) {
 		joined := path.Clean(path.Join(path.Dir(fromRel), raw))
+		if candidates, explicit := tsExplicitModuleCandidates(joined); explicit {
+			if lang == "javascript" {
+				return []string{joined}
+			}
+			return candidates
+		}
 		c = append(c, joined)
 		base := joined
 		for _, e := range []string{".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"} {
@@ -915,7 +1122,7 @@ func pathCandidates(fromRel, raw, lang string) []string {
 				break
 			}
 		}
-		for _, ext := range []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"} {
+		for _, ext := range []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"} {
 			c = append(c, base+ext, path.Join(base, "index"+ext))
 		}
 	}
@@ -959,23 +1166,32 @@ func pathCandidates(fromRel, raw, lang string) []string {
 	if lang == "python" && raw != "" && !strings.HasPrefix(raw, ".") {
 		mod := strings.ReplaceAll(raw, ".", "/")
 		c = append(c, mod+".py", mod+"/__init__.py", "src/"+mod+".py", "src/"+mod+"/__init__.py")
+		for _, ext := range []string{".pyw", ".pyi"} {
+			c = append(c, mod+ext, mod+"/__init__"+ext, "src/"+mod+ext, "src/"+mod+"/__init__"+ext)
+		}
 	}
 	// Python relative imports (`from .foo import x`, `from ..pkg.mod import y`):
 	// the leading dots count levels up from the importing file's package, and the
-	// remaining dotted path maps to a file there. A bare `from . import x` has no
-	// module path and stays informational.
+	// remaining dotted path maps to a file there. A bare `from . import x` also
+	// depends on the package initializer, which may itself define x.
 	if lang == "python" && strings.HasPrefix(raw, ".") {
 		dots := 0
 		for dots < len(raw) && raw[dots] == '.' {
 			dots++
 		}
+		base := path.Dir(fromRel)
+		for i := 1; i < dots; i++ {
+			base = path.Dir(base)
+		}
 		if modpath := strings.ReplaceAll(raw[dots:], ".", "/"); modpath != "" {
-			base := path.Dir(fromRel)
-			for i := 1; i < dots; i++ {
-				base = path.Dir(base)
-			}
 			target := path.Join(base, modpath)
 			c = append(c, target+".py", target+"/__init__.py")
+			for _, ext := range []string{".pyw", ".pyi"} {
+				c = append(c, target+ext, target+"/__init__"+ext)
+			}
+		} else {
+			c = append(c, path.Join(base, "__init__.py"))
+			c = append(c, path.Join(base, "__init__.pyw"), path.Join(base, "__init__.pyi"))
 		}
 	}
 	// Java imports (`import com.foo.Bar;`) map the dotted class path to a file,
@@ -1027,4 +1243,74 @@ func resolveCommandTarget(fileMap map[string]int64, rels []string, byBase map[st
 		}
 	}
 	return 0, false
+}
+
+// resolveCppInclude accepts only a target agreed on by every known command.
+// An existing but unindexed file shadows later candidates just as it does for
+// the compiler; it must not be silently skipped.
+func resolveCppInclude(root string, pinned *os.Root, e store.EdgeRow, commands []cppcommands.Search, files map[string]int64, source []byte, conditionCache *cppcommands.ConditionCache) (int64, bool) {
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return 0, false
+	}
+	raw := strings.Trim(strings.TrimSpace(e.Raw), `"'`)
+	if raw == "" || filepath.IsAbs(raw) {
+		return 0, false
+	}
+	var agreed int64
+	for _, cmd := range commands {
+		condition, _ := conditionCache.At(context.Background(), e.File, source, e.Line, cmd)
+		if condition == -1 {
+			continue
+		}
+		if condition != 1 {
+			return 0, false
+		}
+		if !cmd.Valid {
+			return 0, false
+		}
+		path, system := raw, e.Kind == "includes_system"
+		if e.Kind == "includes_compiler_macro" || e.Kind == "includes_compiler_macro_direct" {
+			cmd = cppcommands.WithNeutralForcedMacrosRoot(root, pinned, cmd, func(rel string) bool { return files[rel] != 0 })
+			var ok bool
+			if e.Kind == "includes_compiler_macro_direct" {
+				path, system, ok = cmd.DirectHeaderMacro(raw)
+				if ok {
+					ok = cppcommands.PriorIncludesSafeRoot(root, pinned, e.File, raw, cmd, func(rel string) bool { return files[rel] != 0 })
+				}
+			} else {
+				path, system, ok = cmd.HeaderMacro(raw)
+			}
+			if !ok {
+				return 0, false
+			}
+		}
+		candidates := cppcommands.CandidatePaths(root, e.File, path, system, cmd)
+		// Environment paths and compiler defaults can precede -isystem.
+
+		var found int64
+		for _, candidate := range candidates {
+			st, err := cppcommands.StatCandidate(root, pinned, candidate)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil || !st.Mode().IsRegular() {
+				return 0, false
+			}
+			rel, err := filepath.Rel(root, candidate)
+			if err != nil {
+				return 0, false
+			}
+			found = files[filepath.ToSlash(rel)]
+			if found == 0 {
+				return 0, false
+			}
+			break
+		}
+		if found == 0 || agreed != 0 && agreed != found {
+			return 0, false
+		}
+		agreed = found
+	}
+	return agreed, agreed != 0
 }

@@ -105,7 +105,7 @@ type Dep struct {
 // blastKinds are the edge kinds traversed for dependency/impact analysis. "pkg"
 // is the synthetic Go package-dependency edge (an importer to each file in the
 // imported package), so impact and entrypoints work across Go packages.
-var blastKinds = []string{"includes", "references", "execs", "binds", "autostarts", "instantiates", "uses", "pkg"}
+var blastKinds = []string{"includes", "includes_system", "cpp_forced", "includes_compiler_macro", "includes_compiler_macro_direct", "includes_relative", "references", "execs", "binds", "autostarts", "instantiates", "uses", "pkg"}
 
 // TransitiveDependents returns files that (transitively) depend on fileID, the
 // blast radius. A dependent is a file that includes/execs/references it.
@@ -418,7 +418,7 @@ func (s *Store) edgeResolutionSplit() (external, unresolved int, err error) {
 // also drops the synthetic "pkg" edges (Go package dependencies), which the
 // resolve pass rebuilds, so they never accumulate across re-resolves.
 func (s *Store) ResetResolution() error {
-	if _, err := s.sql().Exec(`DELETE FROM edges WHERE kind='pkg'`); err != nil {
+	if _, err := s.sql().Exec(`DELETE FROM edges WHERE kind IN ('pkg','cpp_forced')`); err != nil {
 		return err
 	}
 	_, err := s.sql().Exec(`UPDATE edges SET resolved=0, dst_type=NULL, dst_id=NULL`)
@@ -445,6 +445,18 @@ func (s *Store) AddPackageEdges(es []PkgEdge) error {
 				`INSERT INTO edges(src_type,src_id,dst_type,dst_id,kind,file_id,line,resolved,raw)
 				 VALUES('file',?,'file',?,'pkg',?,?,1,?)`,
 				e.FileID, e.DstFileID, e.FileID, e.Line, e.Raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// AddCppForcedEdges records compiler-forced dependencies rebuilt at resolution.
+func (s *Store) AddCppForcedEdges(es []PkgEdge) error {
+	return s.writeTransaction(func(tx writeRunner) error {
+		for _, e := range es {
+			if _, err := tx.Exec(`INSERT INTO edges(src_type,src_id,dst_type,dst_id,kind,file_id,line,resolved,raw) VALUES('file',?,'file',?,'cpp_forced',?,0,1,?)`, e.FileID, e.DstFileID, e.FileID, e.Raw); err != nil {
 				return err
 			}
 		}

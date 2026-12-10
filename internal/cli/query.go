@@ -27,8 +27,8 @@ import (
 // This is the CLI-first delivery path: an agent shells out to `prowl find
 // battery` and gets a cited, token-lean answer. No MCP server, no `serve`, no
 // per-client process spawn, and none of MCP's upfront tool-schema token cost.
-func runQuery(ctx context.Context, needsAI bool, format outputFormat, limit int, kind string, w, errW io.Writer, fn func(*query.Querier) (any, error)) error {
-	q, _, s, closer, err := openQuerier(ctx, needsAI)
+func runQuery(ctx context.Context, question string, needsAI bool, format outputFormat, limit int, kind string, w, errW io.Writer, fn func(*query.Querier) (any, error)) error {
+	q, ws, s, closer, err := openQuerier(ctx, needsAI)
 	if err != nil {
 		return err
 	}
@@ -52,6 +52,7 @@ func runQuery(ctx context.Context, needsAI bool, format outputFormat, limit int,
 		return err
 	}
 	emitHint(errW, kind, out)
+	observeNavigation(ctx, ws, question, out)
 	return nil
 }
 
@@ -187,7 +188,7 @@ func newQueryCmd(use, short string, needsAI bool, args cobra.PositionalArgs, run
 			if err != nil {
 				return err
 			}
-			return runQuery(cmd.Context(), needsAI, format, limit, firstWord(use), cmd.OutOrStdout(), cmd.ErrOrStderr(), func(q *query.Querier) (any, error) {
+			return runQuery(cmd.Context(), joinArgs(a), needsAI, format, limit, firstWord(use), cmd.OutOrStdout(), cmd.ErrOrStderr(), func(q *query.Querier) (any, error) {
 				return run(cmd.Context(), q, a)
 			})
 		},
@@ -261,7 +262,7 @@ func newClustersCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runQuery(cmd.Context(), false, format, 0, "", cmd.OutOrStdout(), cmd.ErrOrStderr(), func(q *query.Querier) (any, error) {
+			return runQuery(cmd.Context(), "", false, format, 0, "", cmd.OutOrStdout(), cmd.ErrOrStderr(), func(q *query.Querier) (any, error) {
 				clusters, err := q.Clusters()
 				if err != nil {
 					return nil, err
@@ -317,7 +318,7 @@ func newImpactCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runQuery(cmd.Context(), false, format, limit, "", cmd.OutOrStdout(), cmd.ErrOrStderr(), func(q *query.Querier) (any, error) {
+			return runQuery(cmd.Context(), a[0], false, format, limit, "", cmd.OutOrStdout(), cmd.ErrOrStderr(), func(q *query.Querier) (any, error) {
 				if all {
 					return q.BlastRadius(a[0])
 				}
@@ -373,7 +374,7 @@ func newSearchCmd() *cobra.Command {
 			errW := cmd.ErrOrStderr()
 			var matches []store.ChunkHit
 			ran := false
-			err = runQuery(cmd.Context(), true, format, limit, "", cmd.OutOrStdout(), errW, func(q *query.Querier) (any, error) {
+			err = runQuery(cmd.Context(), text, true, format, limit, "", cmd.OutOrStdout(), errW, func(q *query.Querier) (any, error) {
 				if smart {
 					r, err := q.SmartSearch(cmd.Context(), text)
 					if err != nil {

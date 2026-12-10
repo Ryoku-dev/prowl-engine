@@ -25,6 +25,22 @@ CREATE TABLE IF NOT EXISTS symbols (
   doc        TEXT
 );
 
+CREATE TABLE IF NOT EXISTS go_file_packages (
+  file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+  package TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS go_conditional_files (
+  file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS go_file_constraints (
+  file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+  expr TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS go_method_receivers (
+  symbol_id INTEGER PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
+  receiver TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS resources (
   id      INTEGER PRIMARY KEY,
   kind    TEXT NOT NULL,
@@ -226,6 +242,7 @@ CREATE INDEX IF NOT EXISTS idx_symbols_parent ON symbols(parent_id);
 CREATE INDEX IF NOT EXISTS idx_edges_file     ON edges(file_id);
 CREATE INDEX IF NOT EXISTS idx_resources_file ON resources(file_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_file    ON chunks(file_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_file_line ON chunks(file_id, start_line);
 CREATE INDEX IF NOT EXISTS idx_resources_name ON resources(name);
 CREATE INDEX IF NOT EXISTS idx_files_role     ON files(role);
 CREATE INDEX IF NOT EXISTS idx_artifacts_kind ON artifacts(kind);

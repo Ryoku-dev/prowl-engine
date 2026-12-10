@@ -24,3 +24,32 @@ func TestGoExtractor(t *testing.T) {
 		t.Fatalf("imports=%v want fmt and github.com/x/y/store", inc)
 	}
 }
+
+func TestGoExtractorPackageValues(t *testing.T) {
+	src := `package sample
+const NightjarCacheLimit = 73
+const (
+ Alpha, Beta = 1, 2
+ Gamma = 3
+)
+var Enabled = true
+var (
+ First, Second = 1, 2
+)
+func local() { const Hidden = 1; var localVar = Hidden; _ = localVar }
+`
+	r := mustExtract(t, "go", src)
+	for _, name := range []string{"NightjarCacheLimit", "Alpha", "Beta", "Gamma"} {
+		if !has(symNames(r, "constant"), name) {
+			t.Errorf("missing constant %s: %+v", name, r.Symbols)
+		}
+	}
+	for _, name := range []string{"Enabled", "First", "Second"} {
+		if !has(symNames(r, "variable"), name) {
+			t.Errorf("missing variable %s: %+v", name, r.Symbols)
+		}
+	}
+	if has(symNames(r, "constant"), "Hidden") || has(symNames(r, "variable"), "localVar") {
+		t.Fatal("local values must not be indexed as package symbols")
+	}
+}

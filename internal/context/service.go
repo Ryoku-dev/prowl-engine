@@ -5,24 +5,38 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/neur0map/prowl/internal/assist"
 	"github.com/neur0map/prowl/internal/knowledge"
 	"github.com/neur0map/prowl/internal/store"
 )
 
 // Service compiles the same packet for every transport without a model.
 type Service struct {
-	Store     *store.Store
-	Knowledge *knowledge.Repository
-	Root      string
-	Estimator CostEstimator
-	Tracer    Tracer
-	Reranker  SemanticReranker
+	Store                 *store.Store
+	Knowledge             *knowledge.Repository
+	AdditionalKnowledge   []*knowledge.Repository
+	ProjectLocalKnowledge []*knowledge.Document
+	ProjectLocalRoot      *os.Root
+	Root                  string
+	Estimator             CostEstimator
+	Tracer                Tracer
+	Reranker              SemanticReranker
+	Embedder              assist.Embedder
+	KnowledgeEmbedder     assist.Embedder
+	Now                   func() time.Time
+	knowledgeSnapshot     []*knowledge.Document
+	knowledgeSnapshotSet  bool
+	knowledgeIndexPinned  bool
+	IgnoreAutomatic       bool
+	OnSearch              func(Request, Packet)
 	// RequirePublished rejects structural reads while a failed refresh is
 	// awaiting repair. Low-level callers remain compatible by leaving it false.
 	RequirePublished bool
@@ -34,6 +48,43 @@ func (service *Service) beginRead() (func(), error) {
 		return func() {}, nil
 	}
 	return service.ReadGuard(context.Background())
+}
+
+func (service *Service) knowledgeCandidates(question string) ([]Candidate, error) {
+	docs, err := service.knowledgeDocuments()
+	if err != nil {
+		return nil, err
+	}
+	primary := knowledgeCandidatesFromDocuments(docs, service.Root, question, nil)
+	for index, repository := range service.AdditionalKnowledge {
+		extra, err := knowledgeCandidates(repository, service.Root, question)
+		if err != nil {
+			return nil, err
+		}
+		for i := range extra {
+			id := fmt.Sprintf("external:%d:%s", index, strings.TrimPrefix(extra[i].ID, "concept:"))
+			extra[i].ID = "concept:" + id
+			extra[i].DetailResource = conceptResourceURI(id)
+			if len(extra[i].Citations) > 0 {
+				extra[i].Citations[0].URI = extra[i].DetailResource
+			}
+			extra[i].WhySelected = append(extra[i].WhySelected, "existing project knowledge")
+		}
+		primary = append(primary, extra...)
+	}
+	local := knowledgeCandidatesFromDocuments(service.ProjectLocalKnowledge, service.Root, question, service.ProjectLocalRoot)
+	for i := range local {
+		local[i].WhySelected = append(local[i].WhySelected, "project-local knowledge only")
+		if len(local[i].Citations) > 0 {
+			path := filepath.ToSlash(filepath.Join(".prowl", "knowledge", local[i].Citations[0].Path))
+			local[i].ID = "project-local:" + base64.RawURLEncoding.EncodeToString([]byte(path))
+			local[i].DetailResource = sourceResourceURI(path)
+			local[i].Citations[0].Path = path
+			local[i].Citations[0].URI = local[i].DetailResource
+		}
+	}
+	primary = append(primary, local...)
+	return primary, nil
 }
 
 // Search retrieves, ranks, and packs curated knowledge plus raw source evidence.
@@ -56,7 +107,11 @@ func (service *Service) Search(request Request) (packet Packet, err error) {
 	if err := request.Validate(); err != nil {
 		return Packet{}, err
 	}
-	curated, err := knowledgeCandidates(service.Knowledge, service.Root, request.Question)
+	named, err := symbolCandidates(service.Store, service.Root, request.Question)
+	if err != nil {
+		return Packet{}, err
+	}
+	curated, err := service.indexedKnowledgeCandidates(request.Question)
 	if err != nil {
 		return Packet{}, err
 	}
@@ -64,11 +119,16 @@ func (service *Service) Search(request Request) (packet Packet, err error) {
 	if err != nil {
 		return Packet{}, err
 	}
+	semantic, err := service.semanticSourceCandidates(request.Question, 24)
+	if err != nil {
+		return Packet{}, err
+	}
+	sources = fuseSourceCandidates(sources, semantic)
 	graph, err := graphCandidates(service.Store, sources, 8)
 	if err != nil {
 		return Packet{}, err
 	}
-	candidates := append(append(curated, sources...), graph...)
+	candidates := append(append(append(named, curated...), sources...), graph...)
 	covered := map[string]bool{}
 	for _, candidate := range candidates {
 		if len(candidate.Citations) > 0 {
@@ -92,6 +152,10 @@ func (service *Service) Search(request Request) (packet Packet, err error) {
 		return Packet{}, err
 	}
 	packet.TraceID = newTraceID()
+	service.finishPacket(request, &packet)
+	if service.OnSearch != nil {
+		service.OnSearch(request, packet)
+	}
 	return packet, nil
 }
 
@@ -115,7 +179,7 @@ func (service *Service) Get(request Request) (packet Packet, err error) {
 	if err := request.Validate(); err != nil {
 		return Packet{}, err
 	}
-	allKnowledge, err := knowledgeCandidates(service.Knowledge, service.Root, "")
+	allKnowledge, err := service.knowledgeCandidates("")
 	if err != nil {
 		return Packet{}, err
 	}
@@ -125,6 +189,7 @@ func (service *Service) Get(request Request) (packet Packet, err error) {
 	}
 	var candidates []Candidate
 	missing := 0
+	stale := 0
 	for _, id := range request.IDs {
 		if candidate, ok := knowledgeByID[id]; ok {
 			candidate.DirectMatch = true
@@ -132,6 +197,13 @@ func (service *Service) Get(request Request) (packet Packet, err error) {
 			continue
 		}
 		candidate, ok, err := service.sourceByID(id)
+		if strings.HasPrefix(id, "symbol:") {
+			candidate, ok, err = service.symbolByID(id)
+		}
+		if errors.Is(err, errStaleSourceID) {
+			stale++
+			continue
+		}
 		if err != nil {
 			return Packet{}, err
 		}
@@ -146,10 +218,15 @@ func (service *Service) Get(request Request) (packet Packet, err error) {
 	if err != nil {
 		return Packet{}, err
 	}
+	if stale > 0 {
+		packet.Omitted["stale"] = stale
+		packet.Next = append(packet.Next, "Source changed: rerun context search to obtain current IDs.")
+	}
 	if missing > 0 {
 		packet.Omitted["not_found"] = missing
 	}
 	packet.TraceID = newTraceID()
+	service.finishPacket(request, &packet)
 	return packet, nil
 }
 
@@ -171,7 +248,12 @@ func (service *Service) sourceByID(id string) (Candidate, bool, error) {
 	if service.Store == nil || !strings.HasPrefix(id, "source:") {
 		return Candidate{}, false, nil
 	}
-	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(id, "source:"))
+	valueID := strings.TrimPrefix(id, "source:")
+	parts := strings.Split(valueID, ".")
+	if len(parts) != 2 || len(parts[1]) != 64 {
+		return Candidate{}, false, nil
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
 		return Candidate{}, false, nil
 	}
@@ -185,8 +267,14 @@ func (service *Service) sourceByID(id string) (Candidate, bool, error) {
 		return Candidate{}, false, nil
 	}
 	chunk, ok, err := service.Store.ChunkAt(filepath.ToSlash(value[:separator]), line)
-	if err != nil || !ok {
-		return Candidate{}, ok, err
+	if err != nil {
+		return Candidate{}, false, err
+	}
+	if !ok {
+		return Candidate{}, false, errStaleSourceID
+	}
+	if sourceID(chunk.File, chunk.StartLine, chunk.Text) != id {
+		return Candidate{}, false, errStaleSourceID
 	}
 	end := citationEndLine(chunk.StartLine, chunk.Text)
 	return Candidate{
@@ -200,6 +288,8 @@ func (service *Service) sourceByID(id string) (Candidate, bool, error) {
 		CompactContent: firstParagraph([]byte(chunk.Text)), StandardContent: chunk.Text, FullContent: chunk.Text,
 	}, true, nil
 }
+
+var errStaleSourceID = errors.New("source continuation no longer matches the indexed content")
 
 func newTraceID() string {
 	var data [12]byte

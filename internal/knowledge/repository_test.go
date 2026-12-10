@@ -262,7 +262,7 @@ func TestRepositoryInitWriteListIndexLogAndExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	log, _ := os.ReadFile(filepath.Join(root, "log.md"))
-	if !bytes.Contains(log, []byte("2026-07-23T14:00:00Z \u2014 accepted `architecture/storage.md`")) {
+	if !bytes.Contains(log, []byte("2026-07-23T14:00:00Z: accepted `architecture/storage.md`")) {
 		t.Fatalf("UTC log entry missing: %s", log)
 	}
 	export := filepath.Join(t.TempDir(), "export")
@@ -335,5 +335,62 @@ func TestRepositoryImportPreservesSourceAndRejectsCollision(t *testing.T) {
 	}
 	if _, err := repo.Import(source, "../outside.md"); err == nil {
 		t.Fatal("import should reject path traversal")
+	}
+}
+
+func TestListContextBoundedRootRemainsPinnedAfterDirectorySwap(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "knowledge")
+	outside := t.TempDir()
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFiles(t, dir, map[string]string{"local.md": "local"})
+	writeTestFiles(t, outside, map[string]string{"secret.md": "secret"})
+	pinned, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+	if err := os.Rename(dir, dir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, dir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	repo := knowledge.NewRepository(dir, &countingCodec{})
+	docs, err := repo.ListContextBoundedRoot(context.Background(), pinned, knowledge.ListLimits{Documents: 10, Entries: 10})
+	if err != nil || len(docs) != 1 || docs[0].Path != "local.md" {
+		t.Fatalf("pinned docs=%v err=%v", docs, err)
+	}
+}
+
+func TestCheckAnchorRootStaysPinnedAfterRootSwap(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "project")
+	other := t.TempDir()
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFiles(t, dir, map[string]string{"file.go": "original\n"})
+	writeTestFiles(t, other, map[string]string{"file.go": "changed\n"})
+	hash, err := knowledge.HashRegion([]byte("original\n"), 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := os.Rename(dir, dir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, dir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	check := knowledge.CheckAnchorRoot(root, knowledge.Anchor{Path: "file.go", LineStart: 1, LineEnd: 1, ContentHash: hash})
+	if check.Status != knowledge.AnchorCurrent {
+		t.Fatalf("anchor did not use pinned root: %+v", check)
 	}
 }

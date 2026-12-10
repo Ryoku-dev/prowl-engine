@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"sort"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -35,7 +33,10 @@ func newContextSearchCmd() *cobra.Command {
 				return err
 			}
 			defer closeStore()
-			packet, err := service.Search(contextpacket.Request{Question: args[0], Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes})
+			request := contextpacket.Request{Question: args[0], Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes}
+			request.ResponseBytes, _ = command.Flags().GetInt("response-bytes")
+			request.ResponseTokens, _ = command.Flags().GetInt("response-tokens")
+			packet, err := service.Search(request)
 			if err != nil {
 				return err
 			}
@@ -60,7 +61,10 @@ func newContextGetCmd() *cobra.Command {
 				return err
 			}
 			defer closeStore()
-			packet, err := service.Get(contextpacket.Request{IDs: args, Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes})
+			request := contextpacket.Request{IDs: args, Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes}
+			request.ResponseBytes, _ = command.Flags().GetInt("response-bytes")
+			request.ResponseTokens, _ = command.Flags().GetInt("response-tokens")
+			packet, err := service.Get(request)
 			if err != nil {
 				return err
 			}
@@ -133,6 +137,8 @@ func addContextFlags(command *cobra.Command, mode *string, budgetTokens, budgetB
 	command.Flags().IntVar(budgetTokens, "budget-tokens", 1800, "estimated token budget")
 	command.Flags().IntVar(budgetBytes, "budget-bytes", 0, "byte budget (enforced with token budget when both are set)")
 	command.Flags().BoolVar(asJSON, "json", false, "emit the stable context packet as JSON")
+	command.Flags().Int("response-bytes", 8192, "complete encoded response byte budget, including metadata (0 disables)")
+	command.Flags().Int("response-tokens", 0, "complete encoded response estimated-token budget")
 }
 
 func openContextService(ctx context.Context) (*contextpacket.Service, func(), error) {
@@ -144,45 +150,33 @@ func openContextService(ctx context.Context) (*contextpacket.Service, func(), er
 }
 
 func writeContextPacket(command *cobra.Command, packet contextpacket.Packet, asJSON bool) error {
-	if asJSON {
-		encoded, err := contextpacket.MarshalCanonicalProjection(packet)
-		if err != nil {
-			return err
-		}
-		_, err = fmt.Fprintln(command.OutOrStdout(), string(encoded))
+	encode, err := contextValueEncoder(command, asJSON)
+	if err != nil {
 		return err
 	}
-	writer := command.OutOrStdout()
-	fmt.Fprintf(writer, "Context packet %s\n%s\n", packet.TraceID, packet.Summary)
-	for _, item := range packet.Items {
-		fmt.Fprintf(writer, "\n- %s [%s; %s; confidence %.2f]\n", item.Title, item.Kind, item.Freshness, item.Confidence)
-		if item.Summary != "" {
-			fmt.Fprintf(writer, "  %s\n", item.Summary)
-		}
-		if len(item.WhySelected) > 0 {
-			fmt.Fprintf(writer, "  Why: %s\n", strings.Join(item.WhySelected, "; "))
-		}
-		for _, citation := range item.Citations {
-			fmt.Fprintf(writer, "  Source: %s", citation.URI)
-			if citation.LineStart > 0 {
-				fmt.Fprintf(writer, "#L%d-L%d", citation.LineStart, citation.LineEnd)
-			}
-			fmt.Fprintln(writer)
-		}
-		fmt.Fprintf(writer, "  Detail: %s\n", item.DetailResource)
+	raw, err := contextpacket.EncodeBounded(&packet, contextpacket.ResponseBudget{Bytes: packet.Budget.ResponseRequestedBytes, Tokens: packet.Budget.ResponseRequestedTokens}, func(value contextpacket.Packet) ([]byte, error) {
+		return encode(contextpacket.CanonicalProjection(value))
+	})
+	if err != nil {
+		return err
 	}
-	if len(packet.Omitted) > 0 {
-		keys := make([]string, 0, len(packet.Omitted))
-		for key := range packet.Omitted {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		fmt.Fprint(writer, "\nOmitted:")
-		for _, key := range keys {
-			fmt.Fprintf(writer, " %s=%d", key, packet.Omitted[key])
-		}
-		fmt.Fprintln(writer)
+	_, err = command.OutOrStdout().Write(raw)
+	return err
+}
+
+func contextValueEncoder(command *cobra.Command, asJSON bool) (contextpacket.ValueEncoder, error) {
+	if asJSON {
+		return contextpacket.JSONValueEncoder, nil
 	}
-	fmt.Fprintf(writer, "\nEstimated cost: %d tokens / %d bytes\n", packet.Budget.EstimatedTokens, packet.Budget.EstimatedBytes)
-	return nil
+	format, err := resolveFormat(command, command.OutOrStdout())
+	if err != nil {
+		return nil, err
+	}
+	return func(value any) ([]byte, error) {
+		text, err := formatValue(value, format)
+		if err != nil {
+			return nil, err
+		}
+		return []byte(text + "\n"), nil
+	}, nil
 }

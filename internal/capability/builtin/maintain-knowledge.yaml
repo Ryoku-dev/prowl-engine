@@ -1,15 +1,18 @@
 name: maintain-knowledge
-title: Propose and validate durable knowledge
-description: Validate OKF documents and create a reviewable proposal without accepting it.
-triggers: [document decision, update knowledge, validate claims, stale evidence]
-requires: [knowledge bundle]
-outputs: [proposal diff, lint findings]
+title: Automatic scoped observations and reviewed project policy
+description: Recall source-backed observations and feedback, or propose and validate accepted project knowledge without conflating the two.
+triggers: [document decision, update knowledge, validate claims, stale evidence, remember lesson, task handoff, recall memory]
+requires: [workspace]
+outputs: [scoped observations, handoff, proposal diff, lint findings]
 privacy: local canonical files
 read_only: false
 version: "1"
 prompts: [update-knowledge]
 resources: [prowl://workspace/current/knowledge/index]
-tools: [propose_knowledge_change, validate_knowledge]
+tools: [recall_knowledge, record_observation, propose_knowledge_change, validate_knowledge]
 commands:
   - prowl knowledge validate
   - prowl knowledge propose <file>
+  - prowl learn recall "<question>"
+  - prowl learn handoff
+  - prowl learn ingest

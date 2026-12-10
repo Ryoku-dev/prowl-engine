@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -57,15 +58,18 @@ func (w *PruneWarning) Unwrap() error { return w.Err }
 // ServiceOptions assembles the transport-independent review service from the
 // current project and the sanitized Git runner.
 type ServiceOptions struct {
-	Root          string
-	WorkspacePath string
-	Config        config.Config
-	Store         *store.Store
-	Query         *query.Querier
-	Context       *contextpacket.Service
-	Knowledge     *knowledge.Repository
-	Git           CaptureRunner
-	Refresh       RefreshIndex
+	Root                  string
+	ExpectedRoot          os.FileInfo
+	WorkspacePath         string
+	ReviewStateRoot       string
+	ReviewStateRootHandle *os.Root
+	Config                config.Config
+	Store                 *store.Store
+	Query                 *query.Querier
+	Context               *contextpacket.Service
+	Knowledge             *knowledge.Repository
+	Git                   CaptureRunner
+	Refresh               RefreshIndex
 }
 
 type reviewPlanStore interface {
@@ -79,15 +83,17 @@ type reviewPlanStore interface {
 // unit retrieval. The function fields are narrow deterministic test seams; the
 // production constructor always installs the concrete Task 1-6 implementations.
 type Service struct {
-	root          string
-	workspacePath string
-	config        config.Config
-	indexStore    *store.Store
-	query         *query.Querier
-	context       *contextpacket.Service
-	knowledge     *knowledge.Repository
-	git           CaptureRunner
-	refresh       RefreshIndex
+	root                  string
+	workspacePath         string
+	reviewStateRoot       string
+	reviewStateRootHandle *os.Root
+	config                config.Config
+	indexStore            *store.Store
+	query                 *query.Querier
+	context               *contextpacket.Service
+	knowledge             *knowledge.Repository
+	git                   CaptureRunner
+	refresh               RefreshIndex
 
 	store       reviewPlanStore
 	resolve     func(context.Context, PlanRequest) (Scope, error)
@@ -106,7 +112,7 @@ func NewService(options ServiceOptions) *Service {
 		git = ExecGit{}
 	}
 	s := &Service{
-		root: options.Root, workspacePath: options.WorkspacePath, config: options.Config,
+		root: options.Root, workspacePath: options.WorkspacePath, reviewStateRoot: options.ReviewStateRoot, reviewStateRootHandle: options.ReviewStateRootHandle, config: options.Config,
 		indexStore: options.Store, query: options.Query, context: options.Context,
 		knowledge: options.Knowledge, git: git, refresh: options.Refresh,
 	}
@@ -114,7 +120,7 @@ func NewService(options ServiceOptions) *Service {
 		return ResolveScope(ctx, s.git, s.root, request)
 	}
 	s.captureOnce = func(ctx context.Context, scope Scope) (Capture, error) {
-		return (&Capturer{Root: s.root, Runner: s.git}).CaptureOnce(ctx, scope)
+		return (&Capturer{Root: s.root, Runner: s.git, ExpectedRoot: options.ExpectedRoot}).CaptureOnce(ctx, scope)
 	}
 	s.openView = s.openHeadView
 	s.assemble = s.buildArtifacts
@@ -155,7 +161,15 @@ func (s *Service) acquireStore(ctx context.Context) (reviewPlanStore, func() err
 	if s.store != nil {
 		return s.store, func() error { return nil }, nil
 	}
-	store, err := OpenPlanStore(ctx, s.git, s.root)
+	var store *PlanStore
+	var err error
+	if s.reviewStateRootHandle != nil {
+		store, err = openPlanStoreAtRoot(s.reviewStateRootHandle, s.reviewStateRoot)
+	} else if s.reviewStateRoot != "" {
+		store, err = openPlanStoreAt(s.reviewStateRoot)
+	} else {
+		store, err = OpenPlanStore(ctx, s.git, s.root)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -312,6 +326,17 @@ func (s *Service) openHeadView(ctx context.Context, scope Scope, lease *Snapshot
 		}
 		opts.HeadTreeish = hex.EncodeToString(scope.Head.Value)
 		opts.SnapshotParent = lease.Dir()
+		if lease.store != nil {
+			if err := lease.store.validateLease(lease); err != nil {
+				return nil, err
+			}
+			parentRoot, err := lease.openRoot()
+			if err != nil {
+				return nil, err
+			}
+			defer parentRoot.Close()
+			opts.SnapshotParentRoot = parentRoot
+		}
 	}
 	return OpenHeadView(ctx, opts)
 }

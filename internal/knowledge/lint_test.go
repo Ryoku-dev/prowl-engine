@@ -1,6 +1,7 @@
 package knowledge_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -167,4 +168,63 @@ func hasFinding(findings []knowledge.Finding, code string) bool {
 		}
 	}
 	return false
+}
+
+func TestLintPinnedKeepsWorkspaceAndBundleAfterPathSwap(t *testing.T) {
+	root := t.TempDir()
+	bundlePath := filepath.Join(root, "bundle")
+	sourcePath := filepath.Join(root, "source")
+	for _, path := range []string{bundlePath, sourcePath} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source := []byte("original\n")
+	if err := os.WriteFile(filepath.Join(sourcePath, "file.go"), source, 0600); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := knowledge.HashRegion(source, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := "---\ntype: Decision\ntitle: Original\nprowl:\n  anchors:\n    - path: file.go\n      line_start: 1\n      line_end: 1\n      content_hash: " + hash + "\n---\n"
+	if err := os.WriteFile(filepath.Join(bundlePath, "original.md"), []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := os.OpenRoot(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bundle.Close()
+	workspace, err := os.OpenRoot(sourcePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer workspace.Close()
+	for _, path := range []string{bundlePath, sourcePath} {
+		if err := os.Rename(path, path+"-old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sourcePath, "file.go"), []byte("changed\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundlePath, "malformed.md"), []byte("---\ntitle: [broken\n---\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	findings, err := knowledge.NewPinnedRepository(bundle, okfv01.Codec{}).LintPinned(context.Background(), workspace, nil, knowledge.ListLimits{Documents: 10, Entries: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range findings {
+		if f.Code == "knowledge.stale_anchor" || f.Code == "knowledge.invalid_document" {
+			t.Fatalf("used replacement roots: %+v", findings)
+		}
+	}
+	if _, err := knowledge.NewPinnedRepository(bundle, okfv01.Codec{}).LintPinned(context.Background(), workspace, nil, knowledge.ListLimits{Documents: 10, Entries: 1}); err == nil {
+		t.Fatal("expected bounded traversal failure")
+	}
 }

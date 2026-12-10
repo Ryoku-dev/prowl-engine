@@ -1,6 +1,10 @@
 package extract
 
-import sitter "github.com/alexaandru/go-tree-sitter-bare"
+import (
+	"strings"
+
+	sitter "github.com/alexaandru/go-tree-sitter-bare"
+)
 
 func init() { register(phpExtractor{}) }
 
@@ -21,6 +25,8 @@ const phpSCM = `
 (enum_declaration name: (name) @enum.name) @enum.def
 (function_definition name: (name) @func.name) @func.def
 (method_declaration name: (name) @method.name) @method.def
+(const_declaration (const_element (name) @variable.name)) @variable.def
+(property_declaration (property_element (variable_name (name) @variable.name))) @variable.def
 (namespace_use_clause (qualified_name) @use.path)
 (namespace_use_declaration (namespace_name) @group.prefix body: (namespace_use_group (namespace_use_clause (name) @group.name)))
 (require_expression) @req.expr
@@ -32,12 +38,32 @@ const phpSCM = `
 func (phpExtractor) Extract(src []byte) (Result, error) {
 	var r Result
 	err := queryEach("php", src, []byte(phpSCM), func(caps []capture) {
+		addOwnedVariable(&r, caps, src, "php")
 		addNamed(&r, caps, src, "class.name", "class.def", "class", "php")
 		addNamed(&r, caps, src, "iface.name", "iface.def", "interface", "php")
 		addNamed(&r, caps, src, "trait.name", "trait.def", "trait", "php")
 		addNamed(&r, caps, src, "enum.name", "enum.def", "enum", "php")
 		addNamed(&r, caps, src, "func.name", "func.def", "function", "php")
+		before := len(r.Symbols)
 		addNamed(&r, caps, src, "method.name", "method.def", "method", "php")
+		if len(r.Symbols) > before {
+			if n, ok := capNode(caps, "method.name"); ok {
+				for parent := n.Parent().Parent(); !parent.IsNull(); parent = parent.Parent() {
+					switch parent.Type() {
+					case "anonymous_class":
+						goto methodOwnerDone
+					case "class_declaration", "interface_declaration", "trait_declaration", "enum_declaration":
+						owner := parent.ChildByFieldName("name")
+						if !owner.IsNull() {
+							r.Symbols[len(r.Symbols)-1].Parent = owner.Content(src)
+							r.Symbols[len(r.Symbols)-1].ParentOffset = int(owner.StartByte()) + 1
+						}
+						goto methodOwnerDone
+					}
+				}
+			}
+		methodOwnerDone:
+		}
 		if n, ok := capNode(caps, "ns.name"); ok {
 			r.Resources = append(r.Resources, Resource{Kind: "namespace", Name: n.Content(src), Line: line(n)})
 		}
@@ -50,10 +76,15 @@ func (phpExtractor) Extract(src []byte) (Result, error) {
 				r.Edges = append(r.Edges, RawEdge{Kind: "includes", Raw: p.Content(src) + "\\" + nm.Content(src), Line: line(nm)})
 			}
 		}
-		// require/include: take the path string even when concatenated with __DIR__.
 		if e, ok := capNode(caps, "req.expr"); ok {
-			if s := firstStringContent(e, src); s != "" {
-				r.Edges = append(r.Edges, RawEdge{Kind: "includes", Raw: s, Line: line(e)})
+			if e.NamedChildCount() == 1 {
+				if path, relative := phpStaticInclude(e.NamedChild(0), src); path != "" {
+					kind := "includes"
+					if relative {
+						kind = "includes_relative"
+					}
+					r.Edges = append(r.Edges, RawEdge{Kind: kind, Raw: path, Line: line(e)})
+				}
 			}
 		}
 	})
@@ -61,24 +92,34 @@ func (phpExtractor) Extract(src []byte) (Result, error) {
 	return r, err
 }
 
-// firstStringContent returns the first string_content descendant's text, used to
-// pull the path out of a require/include whose argument is a plain or
-// concatenated string literal.
-func firstStringContent(n sitter.Node, src []byte) string {
-	var found string
-	var walk func(sitter.Node)
-	walk = func(node sitter.Node) {
-		if found != "" {
-			return
-		}
-		if node.Type() == "string_content" {
-			found = node.Content(src)
-			return
-		}
-		for i := uint32(0); i < node.NamedChildCount(); i++ {
-			walk(node.NamedChild(i))
-		}
+func phpStaticInclude(n sitter.Node, src []byte) (string, bool) {
+	for n.Type() == "parenthesized_expression" && n.NamedChildCount() == 1 {
+		n = n.NamedChild(0)
 	}
-	walk(n)
-	return found
+	if n.Type() == "string" {
+		return phpLiteralString(n, src), false
+	}
+	if n.Type() != "binary_expression" {
+		return "", false
+	}
+	left, right := n.ChildByFieldName("left"), n.ChildByFieldName("right")
+	if left.IsNull() || right.IsNull() || left.Type() != "name" || left.Content(src) != "__DIR__" || strings.TrimSpace(string(src[left.EndByte():right.StartByte()])) != "." {
+		return "", false
+	}
+	value := phpLiteralString(right, src)
+	if !strings.HasPrefix(value, "/") {
+		return "", false
+	}
+	return strings.TrimPrefix(value, "/"), true
+}
+
+func phpLiteralString(n sitter.Node, src []byte) string {
+	if n.Type() != "string" || n.NamedChildCount() != 1 || n.NamedChild(0).Type() != "string_content" {
+		return ""
+	}
+	value := n.NamedChild(0).Content(src)
+	if strings.Contains(value, `\`) {
+		return ""
+	}
+	return value
 }

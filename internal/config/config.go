@@ -13,21 +13,17 @@ import (
 	"github.com/neur0map/prowl/internal/boundedio"
 )
 
-// AI holds the optional semantic-assist settings. There is deliberately no embed
-// model setting: embeddings always come from the code embedder bundled into the
-// binary, so semantic search is identical on every machine and a vector index is
-// never keyed to whichever daemon happened to be running when it was built.
+// AI keeps the source embedding space stable: bundled Potion code embeddings.
+// KnowledgeModel optionally selects a separately installed static prose model.
+// External generation/rerank helpers require an explicit Provider.
 type AI struct {
-	Enabled     bool   `toml:"enabled"`
-	RerankModel string `toml:"rerank_model"`
-	AssistModel string `toml:"assist_model"`
-	OllamaURL   string `toml:"ollama_url"`
-	// Provider selects the backend for the generate/rerank half only: "" /
-	// "ollama" uses a local Ollama daemon; "agent" borrows a coding-agent CLI
-	// named by AgentCommand. Neither supplies embeddings.
-	// Reranking is a lightweight ordering task, so AgentCommand should name a
-	// cheap/fast model (e.g. "claude -p --model haiku"); prowl is a support tool
-	// and the spawn must stay cheap.
+	Enabled        bool   `toml:"enabled"`
+	RerankModel    string `toml:"rerank_model"`
+	AssistModel    string `toml:"assist_model"`
+	OllamaURL      string `toml:"ollama_url"`
+	KnowledgeModel string `toml:"knowledge_model,omitempty"`
+	// Provider is empty for local static retrieval only, "ollama" for an
+	// explicitly configured local helper, or "agent" for AgentCommand.
 	Provider     string `toml:"provider,omitempty"`
 	AgentCommand string `toml:"agent_command,omitempty"`
 }
@@ -74,9 +70,7 @@ func Default() Config {
 		Languages: []string{"auto"},
 		Ignore:    []string{".mcp.json", "opencode.json", "*.log", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.ttf", "*.otf", "*.woff", "*.woff2"},
 		AI: AI{
-			// Semantic assist is always on: init no longer offers to skip it, and
-			// the runtime resolver degrades gracefully (local vectors -> borrowed
-			// coding-agent rerank -> structural) so "enabled" never blocks a query.
+			// Static code embeddings are available without an external helper.
 			Enabled:     true,
 			AssistModel: p.AssistModel,
 			OllamaURL:   "http://localhost:11434",

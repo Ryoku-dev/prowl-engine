@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/neur0map/prowl/internal/assist"
@@ -47,11 +48,6 @@ type VectorPass struct {
 // long first build is visible instead of looking like a hang.
 func BuildVectors(ctx context.Context, s *store.Store, inf assist.Embedder, model string, budget VectorBudget, progress func(VectorPass)) (VectorPass, error) {
 	var pass VectorPass
-	outstanding, err := s.CountChunksWithoutVectors()
-	if err != nil {
-		return pass, err
-	}
-	pass.Remaining = outstanding
 	if err := s.SetMeta("vectors_complete", "0"); err != nil {
 		return pass, err
 	}
@@ -70,6 +66,11 @@ func BuildVectors(ctx context.Context, s *store.Store, inf assist.Embedder, mode
 	if _, err := s.PruneContentFreeVectors(); err != nil {
 		return pass, err
 	}
+	outstanding, err := s.CountChunksWithoutVectors()
+	if err != nil {
+		return pass, err
+	}
+	pass.Remaining = outstanding
 	deadline := time.Time{}
 	if budget.MaxDuration > 0 {
 		deadline = time.Now().Add(budget.MaxDuration)
@@ -80,6 +81,7 @@ func BuildVectors(ctx context.Context, s *store.Store, inf assist.Embedder, mode
 		}
 		return !deadline.IsZero() && !time.Now().Before(deadline)
 	}
+	enabled := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return pass, err
@@ -106,33 +108,108 @@ func BuildVectors(ctx context.Context, s *store.Store, inf assist.Embedder, mode
 				end = min(end, start+budget.MaxChunks-pass.Embedded)
 			}
 			batch := pending[start:end]
-			texts := make([]string, len(batch))
+			allWindows := make([][]assist.TextWindow, len(batch))
+			allSingle := true
 			for i, c := range batch {
-				texts[i] = c.Text
+				windows := []assist.TextWindow{{Start: 0, End: len(c.Text)}}
+				if splitter, ok := inf.(interface {
+					EmbeddingWindows(context.Context, string) ([]assist.TextWindow, error)
+				}); ok {
+					windows, err = splitter.EmbeddingWindows(ctx, c.Text)
+					if err != nil {
+						return pass, err
+					}
+				}
+				if len(windows) == 0 {
+					return pass, fmt.Errorf("embedding model returned no windows")
+				}
+				allWindows[i] = windows
+				allSingle = allSingle && len(windows) == 1 && windows[0].Start == 0 && windows[0].End == len(c.Text)
 			}
-			vecs, err := inf.Embed(ctx, texts)
-			if err != nil {
-				return pass, err
-			}
-			if len(vecs) != len(batch) {
-				return pass, fmt.Errorf("embed returned %d vectors for %d texts", len(vecs), len(batch))
-			}
-			if !s.VectorsInitialized() {
+			if allSingle {
+				texts := make([]string, len(batch))
+				for i, c := range batch {
+					texts[i] = c.Text
+				}
+				vecs, err := inf.Embed(ctx, texts)
+				if err != nil {
+					return pass, err
+				}
+				if len(vecs) != len(texts) {
+					return pass, fmt.Errorf("embed returned %d vectors for %d texts", len(vecs), len(texts))
+				}
 				if len(vecs[0]) == 0 {
 					return pass, fmt.Errorf("embedding model returned empty vector")
 				}
-				if err := s.EnableVectors(len(vecs[0]), model); err != nil {
-					return pass, err
+				if !enabled {
+					if err := s.EnableVectors(len(vecs[0]), model); err != nil {
+						return pass, err
+					}
+					enabled = true
 				}
+				for i, c := range batch {
+					if err := s.UpsertChunkVectorWindows(c.ID, []store.VectorWindow{{Start: 0, End: len(c.Text), Vector: vecs[i]}}); err != nil {
+						return pass, err
+					}
+					pass.Embedded++
+					pass.Remaining = max(outstanding-pass.Embedded, 0)
+				}
+				if progress != nil {
+					progress(pass)
+				}
+				continue
 			}
 			for i, c := range batch {
-				if err := s.UpsertChunkVector(c.ID, vecs[i]); err != nil {
+				windows := allWindows[i]
+				stored := make([]store.VectorWindow, 0, len(windows))
+				cursor := 0
+				for start := 0; start < len(windows); start += embedBatch {
+					end := min(start+embedBatch, len(windows))
+					texts := make([]string, 0, end-start)
+					selected := make([]assist.TextWindow, 0, end-start)
+					for _, w := range windows[start:end] {
+						if w.Start != cursor || w.End <= w.Start || w.End > len(c.Text) {
+							return pass, fmt.Errorf("invalid embedding windows")
+						}
+						if strings.TrimSpace(c.Text[w.Start:w.End]) != "" {
+							texts = append(texts, c.Text[w.Start:w.End])
+							selected = append(selected, w)
+						}
+						cursor = w.End
+					}
+					if len(texts) == 0 {
+						continue
+					}
+					vecs, err := inf.Embed(ctx, texts)
+					if err != nil {
+						return pass, err
+					}
+					if len(vecs) != len(texts) {
+						return pass, fmt.Errorf("embed returned %d vectors for %d texts", len(vecs), len(texts))
+					}
+					if len(vecs[0]) == 0 {
+						return pass, fmt.Errorf("embedding model returned empty vector")
+					}
+					if !enabled {
+						if err := s.EnableVectors(len(vecs[0]), model); err != nil {
+							return pass, err
+						}
+						enabled = true
+					}
+					for i, w := range selected {
+						stored = append(stored, store.VectorWindow{Start: w.Start, End: w.End, Vector: vecs[i]})
+					}
+				}
+				if cursor != len(c.Text) {
+					return pass, fmt.Errorf("embedding windows omit source suffix")
+				}
+				if err := s.UpsertChunkVectorWindows(c.ID, stored); err != nil {
 					return pass, err
 				}
 				pass.Embedded++
+				pass.Remaining = max(outstanding-pass.Embedded, 0)
 			}
 			if progress != nil {
-				pass.Remaining = max(outstanding-pass.Embedded, 0)
 				progress(pass)
 			}
 		}

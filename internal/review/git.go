@@ -89,6 +89,8 @@ type GitRunner interface {
 // termination so a hung or overflowing child (and any descendant it spawned) is
 // killed and reaped.
 type ExecGit struct {
+	WorkspaceRoot   string
+	WorkspaceHandle *os.File
 	// Binary is the git executable; empty means "git" on PATH.
 	Binary string
 	// Timeout bounds each invocation; zero disables the deadline.
@@ -185,7 +187,7 @@ func (g ExecGit) RawStatus(ctx context.Context, root string, limit int64, args .
 	if err := rejectUnsafeDiffArgs(args); err != nil {
 		return nil, err
 	}
-	fixed := []string{"diff", "--raw", "-z", "--no-textconv", "--no-ext-diff", "--find-renames=50%", "--no-color", "--full-index", "--no-abbrev"}
+	fixed := []string{"diff", "--raw", "-z", "--relative", "--no-textconv", "--no-ext-diff", "--find-renames=50%", "--no-color", "--full-index", "--no-abbrev"}
 	return g.diffCapture(ctx, root, limit, false, append(fixed, args...)...)
 }
 
@@ -247,6 +249,13 @@ func (g ExecGit) run(ctx context.Context, root string, config []string, stdin io
 	}
 
 	cmd := g.sanitizedCommand(root, config, args)
+	if g.WorkspaceHandle != nil && root == g.WorkspaceRoot {
+		stableRoot, err := pinnedGitDirectory(g.WorkspaceHandle)
+		if err != nil {
+			return 0, nil, err
+		}
+		cmd.Dir = stableRoot
+	}
 
 	stderr := &boundedBuffer{limit: g.maxStderr()}
 	cmd.Stderr = stderr

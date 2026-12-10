@@ -2,6 +2,8 @@ package index
 
 import (
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -12,6 +14,57 @@ import (
 // to a fixed-dim vector by byte folding. It exercises the real storage and
 // retrieval paths without needing a live Ollama.
 type fakeEmbedder struct{ dim int }
+
+type failingEmbedder struct{}
+
+type failSecondBatch struct{ calls int }
+
+func (f *failSecondBatch) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	f.calls++
+	if f.calls == 2 {
+		return nil, errors.New("embedding interrupted")
+	}
+	return (fakeEmbedder{dim: 32}).Embed(ctx, texts)
+}
+
+func (failingEmbedder) Embed(context.Context, []string) ([][]float32, error) {
+	return nil, errors.New("embedding unavailable")
+}
+
+func TestStructuralIndexInvalidatesVectorCompleteness(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "main.go")
+	if err := os.WriteFile(file, []byte("package main\nfunc First() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(filepath.Join(t.TempDir(), "i.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := Index(s, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildVectors(context.Background(), s, fakeEmbedder{dim: 32}, "fake", VectorBudget{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !s.VectorsComplete() {
+		t.Fatal("expected complete vectors after embedding")
+	}
+	if err := os.WriteFile(filepath.Join(root, "new.go"), []byte("package main\nfunc Second() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Index(s, root, nil); err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := s.CountChunksWithoutVectors()
+	if err != nil || remaining == 0 {
+		t.Fatalf("remaining=%d err=%v", remaining, err)
+	}
+	if s.VectorsComplete() {
+		t.Fatal("new chunks incorrectly reported as fully embedded")
+	}
+}
 
 func (f fakeEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
 	out := make([][]float32, len(texts))
@@ -139,5 +192,62 @@ func TestBuildVectorsResumesAcrossBudgetedPasses(t *testing.T) {
 	}
 	if !s.VectorsComplete() {
 		t.Fatal("drained backlog did not mark the vector index complete")
+	}
+}
+
+func TestBuildVectorsResumesAfterBatchError(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "i.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id, err := s.UpsertFile(store.File{RelPath: "large.go", Lang: "go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := make([]store.Chunk, embedBatch+3)
+	for i := range chunks {
+		chunks[i] = store.Chunk{StartLine: i + 1, EndLine: i + 1, Text: "func Example() {}"}
+	}
+	if err := s.ReplaceFileGraph(id, nil, nil, nil, chunks); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := BuildVectors(context.Background(), s, &failSecondBatch{}, "fake", VectorBudget{}, nil)
+	if err == nil || partial.Embedded != embedBatch || partial.Remaining != 3 || s.VectorsComplete() {
+		t.Fatalf("partial=%+v err=%v complete=%v", partial, err, s.VectorsComplete())
+	}
+	resumed, err := BuildVectors(context.Background(), s, fakeEmbedder{dim: 32}, "fake", VectorBudget{}, nil)
+	if err != nil || resumed.Embedded != 3 || resumed.Remaining != 0 || !s.VectorsComplete() {
+		t.Fatalf("resumed=%+v err=%v complete=%v", resumed, err, s.VectorsComplete())
+	}
+}
+
+func TestBuildVectorsModelChangeReportsRebuildProgress(t *testing.T) {
+	s, err := store.Open(filepath.Join(t.TempDir(), "i.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := Index(s, filepath.Join("..", "..", "testdata", "sample-config"), nil); err != nil {
+		t.Fatal(err)
+	}
+	total, err := s.CountChunksWithoutVectors()
+	if err != nil || total < 2 {
+		t.Fatalf("fixture backlog=%d err=%v", total, err)
+	}
+	if _, err := BuildVectors(context.Background(), s, fakeEmbedder{dim: 32}, "old", VectorBudget{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var updates []VectorPass
+	pass, err := BuildVectors(context.Background(), s, fakeEmbedder{dim: 32}, "new", VectorBudget{MaxChunks: 1}, func(update VectorPass) { updates = append(updates, update) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updates) != 1 || updates[0].Remaining != total-1 || pass.Remaining != total-1 {
+		t.Fatalf("after model change: updates=%+v pass=%+v total=%d", updates, pass, total)
+	}
+	failed, err := BuildVectors(context.Background(), s, failingEmbedder{}, "another", VectorBudget{}, nil)
+	if err == nil || failed.Remaining != total || s.VectorsComplete() {
+		t.Fatalf("failed model change: pass=%+v err=%v complete=%v", failed, err, s.VectorsComplete())
 	}
 }

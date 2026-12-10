@@ -183,3 +183,22 @@ func TestFirstChunksContextFiltersBeforeLimitAndHonorsCancellation(t *testing.T)
 		t.Fatalf("cancelled query error=%v want context.Canceled", err)
 	}
 }
+
+func TestAmbiguousSymbolSourceFallsBackToFile(t *testing.T) {
+	s := openTmp(t)
+	file, err := s.UpsertFile(File{RelPath: "x.go", Lang: "go", Hash: "h", Size: 1, MTime: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	symbols := []Symbol{{Name: "Reader", Kind: "type", StartLine: 1, EndLine: 2}, {Name: "Reader", Kind: "type", StartLine: 4, EndLine: 5}}
+	if err := s.ReplaceFileGraph(file, symbols, nil, []RawEdge{{SrcName: "Reader", Kind: "embeds", Raw: "Base", Line: 4}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	edges, err := s.EdgesFromFile(file, "embeds")
+	if err != nil || len(edges) != 1 {
+		t.Fatalf("edges %+v %v", edges, err)
+	}
+	if edges[0].SrcType != "file" || edges[0].SrcID != file {
+		t.Fatalf("ambiguous source bound to a specific symbol: %+v", edges[0])
+	}
+}

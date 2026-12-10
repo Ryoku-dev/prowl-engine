@@ -38,3 +38,64 @@ func TestTypeScriptExtractor(t *testing.T) {
 		t.Fatalf("tsx JSX component not found: %v", symNames(r, "function"))
 	}
 }
+
+func TestTypeScriptDeclarationMembers(t *testing.T) {
+	src := `export declare class Client {
+  readonly limit: number;
+  run(input: string): void;
+}
+
+export interface Options {
+  retries?: number;
+  start(): void;
+}
+declare namespace API {
+  const VERSION: string;
+}
+function local() { const ignored = 1; }
+`
+	for _, lang := range []string{"typescript", "tsx"} {
+		r := mustExtract(t, lang, src)
+		for kind, names := range map[string][]string{"method": {"run", "start"}, "property": {"limit", "retries"}, "variable": {"VERSION"}} {
+			for _, name := range names {
+				if !has(symNames(r, kind), name) {
+					t.Errorf("%s %s missing %s: %v", lang, kind, name, symNames(r, kind))
+				}
+			}
+		}
+		if has(symNames(r, "variable"), "ignored") {
+			t.Errorf("%s indexed a function local", lang)
+		}
+	}
+}
+
+func TestTypeScriptMemberOwners(t *testing.T) {
+	src := `class Outer { value = 1; run() {} }
+class Inner { value = 2; run() {} }
+interface Options { value: number; run(): void; }
+namespace API { export const VERSION = 1; }
+namespace Other { export const VERSION = 2; }
+namespace Patterns { export const { first: renamed, nested: [second] } = input; }
+function local() { const { ignored } = input; }
+`
+	for _, lang := range []string{"typescript", "tsx"} {
+		r := mustExtract(t, lang, src)
+		got := map[string]int{}
+		for _, s := range r.Symbols {
+			if s.Parent != "" {
+				got[s.Parent+"."+s.Name]++
+				if s.ParentOffset == 0 || s.NameOffset == 0 {
+					t.Errorf("%s missing offsets for %+v", lang, s)
+				}
+			}
+		}
+		for _, want := range []string{"Outer.value", "Outer.run", "Inner.value", "Inner.run", "Options.value", "Options.run", "API.VERSION", "Other.VERSION", "Patterns.renamed", "Patterns.second"} {
+			if got[want] != 1 {
+				t.Errorf("%s %s: got %d", lang, want, got[want])
+			}
+		}
+		if has(symNames(r, "variable"), "ignored") || has(symNames(r, "variable"), "first") {
+			t.Errorf("%s indexed a local or destructuring source name", lang)
+		}
+	}
+}

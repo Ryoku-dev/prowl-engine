@@ -112,6 +112,7 @@ func TestContentFreeChunksAreNotEmbeddable(t *testing.T) {
 		{StartLine: 1, EndLine: 1, Text: "func real() {}"},
 		{StartLine: 2, EndLine: 2, Text: "\n"},
 		{StartLine: 3, EndLine: 3, Text: "   \t  "},
+		{StartLine: 4, EndLine: 4, Text: "\u00a0\u2003\u3000\u0085\v\f"},
 	}); err != nil {
 		t.Fatal(err)
 	}

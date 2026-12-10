@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -268,15 +267,15 @@ func newInitCmd(version string) *cobra.Command {
 			g, _ := config.LoadGlobal()
 			remembered := projInit || config.GlobalExists()
 
-			// AI-assisted semantic search is always on and cannot be skipped at
-			// init. The backend and tier below are still user-choosable; the
-			// runtime resolver degrades gracefully when no local model exists.
-
-			// Resolve the semantic-assist backend. An explicit --ai-provider (or a
-			// saved one) wins; otherwise prefer a local model (Ollama: embeddings +
-			// reranking) when installed, else borrow a coding-agent CLI (reranking
-			// only) so semantic assist is meaningful even without a local model.
+			// Retrieval is in-process by default. External helpers and their cost
+			// require an explicit provider selection, never PATH autodetection.
 			provider, agentCommand := aiProvider, aiCommand
+			if provider == "" && aiCommand != "" {
+				provider = "agent"
+			}
+			if provider == "static" && aiCommand != "" {
+				return fmt.Errorf("--ai-command requires --ai-provider agent")
+			}
 			var assistModel string
 			if provider == "" {
 				if pc, e := config.Load(projDir); e == nil {
@@ -287,26 +286,12 @@ func newInitCmd(version string) *cobra.Command {
 				}
 			}
 			if provider == "" {
-				detected := application.DetectAgentCLI()
-				_, ollamaErr := exec.LookPath("ollama")
-				ollamaInstalled := ollamaErr == nil
-				interactive := !nonInteractive && !yes && (reconfigure || !remembered)
-				switch {
-				case interactive && detected != "":
-					// Both viable: let the user pick the optional upgrade. Semantic
-					// search is already on via the built-in embedder.
-					provider = selectBackend(detected, ollamaInstalled)
-					if provider == "agent" {
-						agentCommand = detected
-					}
-				case ollamaInstalled:
-					provider = "ollama"
-				case detected != "":
-					provider, agentCommand = "agent", detected
-					uiLog.Infof("semantic search is on (built-in embedder); %q adds rewrite+rerank (cheap tier). Override with --ai-command", agentCommand)
-				default:
-					uiLog.Infof("semantic search is on (built-in embedder); install Ollama or a coding agent to add query rewrite and rerank")
-				}
+				provider = "static"
+			}
+			switch provider {
+			case "static", "ollama", "agent":
+			default:
+				return fmt.Errorf("AI provider must be static, ollama, or agent")
 			}
 			if provider == "agent" && agentCommand == "" {
 				if agentCommand = application.DetectAgentCLI(); agentCommand == "" {
@@ -427,7 +412,7 @@ func newInitCmd(version string) *cobra.Command {
 	c.Flags().StringVar(&integrationValue, "integrations", "auto", "comma-separated integrations, or auto, none, all")
 	c.Flags().StringVar(&tier, "tier", "", "AI model tier: fast, smart, or max")
 	c.Flags().StringVar(&languagesValue, "languages", "", "comma-separated languages to index, or auto (default: keep existing config)")
-	c.Flags().StringVar(&aiProvider, "ai-provider", "", "semantic-assist backend: ollama (local model) or agent (borrow a coding-agent CLI for reranking)")
+	c.Flags().StringVar(&aiProvider, "ai-provider", "", "static (default, no external calls), ollama, or agent (explicit helper)")
 	c.Flags().StringVar(&aiCommand, "ai-command", "", "completion command when --ai-provider=agent, e.g. \"claude -p --model haiku\"; default: autodetect a cheap tier")
 	return c
 }

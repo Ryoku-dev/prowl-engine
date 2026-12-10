@@ -17,6 +17,10 @@ const dartSCM = `
 (enum_declaration name: (identifier) @enum.name) @enum.def
 (extension_declaration name: (identifier) @ext.name) @ext.def
 (function_signature name: (identifier) @func.name) @func.def
+(program (initialized_identifier_list (initialized_identifier (identifier) @global.name) @global.def))
+(program (static_final_declaration_list (static_final_declaration (identifier) @global.name) @global.def))
+(class_body (declaration (initialized_identifier_list (initialized_identifier (identifier) @field.name) @field.def)))
+(class_body (declaration (static_final_declaration_list (static_final_declaration (identifier) @field.name) @field.def)))
 (configurable_uri (uri (string_literal) @import.uri))
 (part_directive (uri (string_literal) @import.uri))
 `
@@ -28,6 +32,8 @@ func (dartExtractor) Extract(src []byte) (Result, error) {
 		addNamed(&r, caps, src, "mixin.name", "mixin.def", "mixin", "dart")
 		addNamed(&r, caps, src, "enum.name", "enum.def", "enum", "dart")
 		addNamed(&r, caps, src, "ext.name", "ext.def", "extension", "dart")
+		addNamed(&r, caps, src, "global.name", "global.def", "variable", "dart")
+		addNamed(&r, caps, src, "field.name", "field.def", "property", "dart")
 		if n, ok := capNode(caps, "func.name"); ok {
 			// A function/method body is a sibling of the signature node, not a
 			// child. For a method the signature is wrapped in method_signature, so
@@ -44,7 +50,25 @@ func (dartExtractor) Extract(src []byte) (Result, error) {
 					cx = complexity(body, "dart")
 				}
 			}
-			r.Symbols = append(r.Symbols, Symbol{Name: n.Content(src), Kind: "function", Signature: sig, StartLine: line(n), EndLine: end, Complexity: cx})
+			symbol := Symbol{Name: n.Content(src), Kind: "function", Signature: sig, StartLine: line(n), EndLine: end, Complexity: cx, NameOffset: int(n.StartByte()) + 1}
+			for parent := n.Parent().Parent(); !parent.IsNull(); parent = parent.Parent() {
+				switch parent.Type() {
+				case "function_body":
+					goto ownerDone
+				case "class_definition", "mixin_declaration", "enum_declaration", "extension_declaration":
+					owner := parent.ChildByFieldName("name")
+					if owner.IsNull() {
+						owner, _ = firstChildOfType(parent, "identifier")
+					}
+					if !owner.IsNull() {
+						symbol.Parent = owner.Content(src)
+						symbol.ParentOffset = int(owner.StartByte()) + 1
+					}
+					goto ownerDone
+				}
+			}
+		ownerDone:
+			r.Symbols = append(r.Symbols, symbol)
 		}
 		if n, ok := capNode(caps, "import.uri"); ok {
 			if u := unquote(n.Content(src)); u != "" {

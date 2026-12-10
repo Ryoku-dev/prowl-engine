@@ -211,6 +211,7 @@ type SnapshotLease struct {
 	dir      string
 	store    *PlanStore
 	consumed bool
+	identity fs.FileInfo
 }
 
 // Dir is the directory the caller materializes its snapshot into. It is
@@ -220,6 +221,20 @@ func (l *SnapshotLease) Dir() string {
 		return ""
 	}
 	return l.dir
+}
+
+// openRoot binds materialization to the directory identity minted by the store.
+func (l *SnapshotLease) openRoot() (*os.Root, error) {
+	root, err := l.store.snapshotsRoot.OpenRoot(filepath.Base(l.dir))
+	if err != nil {
+		return nil, err
+	}
+	info, err := root.Stat(".")
+	if err != nil || l.identity == nil || !os.SameFile(info, l.identity) {
+		_ = root.Close()
+		return nil, fmt.Errorf("%w: snapshot lease changed during open", ErrSnapshotLease)
+	}
+	return root, nil
 }
 
 // Release validates and deletes an unconsumed lease directory through the
@@ -236,16 +251,55 @@ func (l *SnapshotLease) Release() error {
 	if err := l.store.validateLease(l); err != nil {
 		return err
 	}
+	var quarantine string
+	created := false
+	for range 100 {
+		var random [12]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return err
+		}
+		quarantine = ".quarantine-" + hex.EncodeToString(random[:])
+		if err := l.store.snapshotsRoot.Mkdir(quarantine, 0700); err != nil {
+			if errors.Is(err, fs.ErrExist) {
+				continue
+			}
+			return err
+		}
+		created = true
+		break
+	}
+	if !created {
+		return errors.New("review: could not create snapshot quarantine")
+	}
+	root, err := l.store.snapshotsRoot.OpenRoot(quarantine)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := l.store.renameFn(l.store.snapshotsRoot, filepath.Base(l.dir), root, snapshotName); err != nil {
+		_ = l.store.snapshotsRoot.Remove(quarantine)
+		return err
+	}
 	l.consumed = true
-	return l.store.snapshotsRoot.RemoveAll(filepath.Base(l.dir))
+	info, err := root.Lstat(snapshotName)
+	if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() || !os.SameFile(info, l.identity) {
+		return fmt.Errorf("%w: moved snapshot identity changed; preserved at %s", ErrSnapshotLease, quarantine)
+	}
+	if err := root.RemoveAll(snapshotName); err != nil {
+		return err
+	}
+	return l.store.snapshotsRoot.Remove(quarantine)
 }
 
 // PlanStore persists plans beneath the Git common directory. It is safe to open
 // from any linked worktree; every instance shares one collision and retention
 // domain.
 type PlanStore struct {
+	sandboxLocks bool
 	root         string
 	rootDir      *os.Root
+	prowlRoot    *os.Root
+	locksRoot    *os.Root
 	locksDir     string
 	snapshotsDir string
 	// snapshotsRoot pins the snapshots directory so lease validation, release, and
@@ -262,16 +316,16 @@ type PlanStore struct {
 	digest func([]byte) Digest
 	// now supplies the creation clock; injectable so retention is deterministic.
 	now func() time.Time
-	// sameDevice reports whether two paths share a filesystem; injectable so a
+	// sameDevice reports whether two pinned entries share a filesystem; injectable so a
 	// cross-device lease rejection is testable without a second mount.
-	sameDevice func(a, b string) (bool, error)
+	sameDevice func(a, b os.FileInfo) (bool, error)
 	// pruneOverride, when set, replaces the post-publication retention pass so a
 	// test can observe a surfaced prune warning deterministically.
 	pruneOverride func(context.Context, time.Time) error
 	// renameFn performs the cross-root snapshot moves (lease->temp and the
 	// rollback restore); injectable so a test can force a restore failure and
 	// prove the sole snapshot is preserved rather than deleted.
-	renameFn func(oldpath, newpath string) error
+	renameFn func(oldRoot *os.Root, oldName string, newRoot *os.Root, newName string) error
 	// beforeMarshal, when set, is called immediately before the manifest is
 	// marshaled; a test uses it to prove an over-ceiling artifact is rejected by
 	// the preflight budget before any marshal/allocation is reached.
@@ -289,7 +343,10 @@ func OpenPlanStore(ctx context.Context, runner GitRunner, repoRoot string) (*Pla
 	if err != nil {
 		return nil, err
 	}
-	prowlDir := filepath.Join(common, "prowl")
+	return openPlanStoreAt(filepath.Join(common, "prowl"))
+}
+
+func openPlanStoreAt(prowlDir string) (*PlanStore, error) {
 	root := filepath.Join(prowlDir, reviewsSubdir)
 	// Lock files and snapshots live as siblings of the reviews root (not inside
 	// it), so a swap or symlink-replacement of the reviews directory cannot
@@ -305,18 +362,33 @@ func OpenPlanStore(ctx context.Context, runner GitRunner, repoRoot string) (*Pla
 	if err := os.MkdirAll(snapshots, 0o700); err != nil {
 		return nil, err
 	}
-	rootDir, err := os.OpenRoot(root)
+	prowlRoot, err := os.OpenRoot(prowlDir)
 	if err != nil {
 		return nil, err
 	}
-	snapshotsRoot, err := os.OpenRoot(snapshots)
+	rootDir, err := prowlRoot.OpenRoot(reviewsSubdir)
+	if err != nil {
+		_ = prowlRoot.Close()
+		return nil, err
+	}
+	locksRoot, err := prowlRoot.OpenRoot(locksSubdir)
 	if err != nil {
 		_ = rootDir.Close()
+		_ = prowlRoot.Close()
+		return nil, err
+	}
+	snapshotsRoot, err := prowlRoot.OpenRoot(snapshotsSubdir)
+	if err != nil {
+		_ = locksRoot.Close()
+		_ = rootDir.Close()
+		_ = prowlRoot.Close()
 		return nil, err
 	}
 	return &PlanStore{
 		root:          root,
 		rootDir:       rootDir,
+		prowlRoot:     prowlRoot,
+		locksRoot:     locksRoot,
 		locksDir:      locks,
 		snapshotsDir:  snapshots,
 		snapshotsRoot: snapshotsRoot,
@@ -326,7 +398,7 @@ func OpenPlanStore(ctx context.Context, runner GitRunner, repoRoot string) (*Pla
 		digest:        func(b []byte) Digest { return sha256.Sum256(b) },
 		now:           time.Now,
 		sameDevice:    sameDevice,
-		renameFn:      os.Rename,
+		renameFn:      renameBetweenRoots,
 	}, nil
 }
 
@@ -335,6 +407,16 @@ func (s *PlanStore) Root() string { return s.root }
 
 // Close releases the pinned reviews-root and snapshots-root descriptors.
 func (s *PlanStore) Close() error {
+	defer func() {
+		if s.locksRoot != nil {
+			_ = s.locksRoot.Close()
+			s.locksRoot = nil
+		}
+		if s.prowlRoot != nil {
+			_ = s.prowlRoot.Close()
+			s.prowlRoot = nil
+		}
+	}()
 	var err error
 	if s.rootDir != nil {
 		err = s.rootDir.Close()
@@ -367,7 +449,14 @@ func (s *PlanStore) NewSnapshotLease(ctx context.Context) (*SnapshotLease, error
 		name := leasePrefix + hex.EncodeToString(b[:])
 		err := s.snapshotsRoot.Mkdir(name, 0o700)
 		if err == nil {
-			return &SnapshotLease{dir: filepath.Join(s.snapshotsDir, name), store: s}, nil
+			identity, err := s.snapshotsRoot.Lstat(name)
+			if err != nil {
+				return nil, err
+			}
+			if !identity.IsDir() || identity.Mode()&fs.ModeSymlink != 0 {
+				return nil, fmt.Errorf("%w: snapshot lease changed during creation", ErrSnapshotLease)
+			}
+			return &SnapshotLease{dir: filepath.Join(s.snapshotsDir, name), store: s, identity: identity}, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
 			return nil, err
@@ -504,6 +593,12 @@ func (s *PlanStore) publish(reviewID string, payload []byte, lease *SnapshotLeas
 	}
 	committed := false
 	moved := false
+	tr, err := s.rootDir.OpenRoot(tmpName)
+	if err != nil {
+		_ = s.rootDir.RemoveAll(tmpName)
+		return err
+	}
+	defer tr.Close()
 	defer func() {
 		if committed {
 			return
@@ -513,7 +608,7 @@ func (s *PlanStore) publish(reviewID string, payload []byte, lease *SnapshotLeas
 			// restore fails, keep the temp tree (holding the only snapshot) and
 			// surface the rollback failure instead of destroying the sole copy.
 			src := filepath.Join(s.root, tmpName, snapshotName)
-			if rerr := s.renameFn(src, lease.dir); rerr != nil {
+			if rerr := s.renameFn(tr, snapshotName, s.snapshotsRoot, filepath.Base(lease.dir)); rerr != nil {
 				err = errors.Join(err, fmt.Errorf("%w: snapshot preserved at %s; rollback failed: %v", ErrSnapshotOwnership, src, rerr))
 				return
 			}
@@ -521,12 +616,7 @@ func (s *PlanStore) publish(reviewID string, payload []byte, lease *SnapshotLeas
 		}
 		_ = s.rootDir.RemoveAll(tmpName)
 	}()
-	tr, err := s.rootDir.OpenRoot(tmpName)
-	if err != nil {
-		return err
-	}
 	werr := tr.WriteFile(manifestName, payload, 0o600)
-	tr.Close()
 	if werr != nil {
 		return werr
 	}
@@ -534,7 +624,7 @@ func (s *PlanStore) publish(reviewID string, payload []byte, lease *SnapshotLeas
 		// consumeLease may move the source before a post-move check fails; capture
 		// moved even on error so the defer restores/preserves the sole snapshot.
 		var cerr error
-		moved, cerr = s.consumeLease(lease, tmpName)
+		moved, cerr = s.consumeLease(lease, tr)
 		if cerr != nil {
 			return cerr
 		}
@@ -590,7 +680,7 @@ func (s *PlanStore) validateLease(lease *SnapshotLease) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrSnapshotLease, err)
 	}
-	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() || lease.identity == nil || !os.SameFile(info, lease.identity) {
 		return fmt.Errorf("%w: %q is not a real directory", ErrSnapshotLease, lease.dir)
 	}
 	return nil
@@ -600,34 +690,36 @@ func (s *PlanStore) validateLease(lease *SnapshotLease) error {
 // as the review root, moves it into <tmpName>/snapshot, and then re-verifies the
 // published entry with a no-follow stat through the pinned root, so a source
 // swapped for a symlink between validation and the move cannot be published.
-func (s *PlanStore) consumeLease(lease *SnapshotLease, tmpName string) (moved bool, err error) {
+func (s *PlanStore) consumeLease(lease *SnapshotLease, tr *os.Root) (moved bool, err error) {
 	if err := s.validateLease(lease); err != nil {
 		return false, err
 	}
-	same, err := s.sameDevice(s.root, lease.dir)
+	reviewInfo, err := s.rootDir.Stat(".")
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", ErrSnapshotLease, err)
+	}
+	leaseInfo, err := s.snapshotsRoot.Lstat(filepath.Base(lease.dir))
+	if err != nil || !os.SameFile(leaseInfo, lease.identity) {
+		return false, fmt.Errorf("%w: snapshot lease changed before device check", ErrSnapshotLease)
+	}
+	same, err := s.sameDevice(reviewInfo, leaseInfo)
 	if err != nil {
 		return false, fmt.Errorf("%w: %v", ErrSnapshotLease, err)
 	}
 	if !same {
 		return false, fmt.Errorf("%w: %q is on a different device", ErrSnapshotLease, lease.dir)
 	}
-	dest := filepath.Join(s.root, tmpName, snapshotName)
-	if err := s.renameFn(lease.dir, dest); err != nil {
+	if err := s.renameFn(s.snapshotsRoot, filepath.Base(lease.dir), tr, snapshotName); err != nil {
 		return false, fmt.Errorf("%w: %v", ErrSnapshotOwnership, err)
 	}
 	// The source has been moved; report moved=true from here on so a caller can
 	// restore/preserve it and never delete the sole snapshot on a later failure.
 	lease.consumed = true
-	tr, err := s.rootDir.OpenRoot(tmpName)
-	if err != nil {
-		return true, err
-	}
-	defer tr.Close()
 	info, err := tr.Lstat(snapshotName)
 	if err != nil {
 		return true, fmt.Errorf("%w: %v", ErrSnapshotLease, err)
 	}
-	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() || !os.SameFile(info, lease.identity) {
 		return true, fmt.Errorf("%w: published snapshot is not a real directory", ErrSnapshotLease)
 	}
 	return true, nil
@@ -683,6 +775,39 @@ func (s *PlanStore) LockReview(ctx context.Context, reviewID string) (func(), er
 	}
 	// Acquire the stable lock before checking existence so a reader and pruner
 	// can never both believe they own the plan.
+	if rootedLocksSupported {
+		lockCtx, cancel := context.WithTimeout(ctx, s.lockTimeout)
+		defer cancel()
+		unlockState := func() {}
+		if s.sandboxLocks {
+			var err error
+			unlockState, err = s.lockSandboxStateShared(lockCtx)
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, ErrPlanLocked
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		unlock, err := s.lockRooted(lockCtx, s.locksRoot, filepath.Base(s.reviewLockPath(reviewID)), true)
+		if errors.Is(err, context.DeadlineExceeded) {
+			unlockState()
+			return nil, ErrPlanLocked
+		}
+		if err != nil {
+			unlockState()
+			return nil, err
+		}
+		if _, err := s.rootDir.Stat(reviewID); err != nil {
+			unlock()
+			unlockState()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("%w: %s", ErrReviewNotFound, reviewID)
+			}
+			return nil, err
+		}
+		return func() { unlock(); unlockState() }, nil
+	}
 	fl := flock.New(s.reviewLockPath(reviewID))
 	lockCtx, cancel := context.WithTimeout(ctx, s.lockTimeout)
 	defer cancel()
@@ -1728,6 +1853,15 @@ func writeRootedFile(dir, name string, data []byte) error {
 // lock acquires the store-wide mutation lock, failing with ErrPlanLocked when it
 // is held elsewhere past the store's lock timeout.
 func (s *PlanStore) lock(ctx context.Context) (func(), error) {
+	if rootedLocksSupported {
+		lockCtx, cancel := context.WithTimeout(ctx, s.lockTimeout)
+		defer cancel()
+		unlock, err := s.lockRooted(lockCtx, s.prowlRoot, filepath.Base(s.lockPath), true)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, ErrPlanLocked
+		}
+		return unlock, err
+	}
 	fl := flock.New(s.lockPath)
 	lockCtx, cancel := context.WithTimeout(ctx, s.lockTimeout)
 	defer cancel()
@@ -1807,6 +1941,20 @@ func (s *PlanStore) pruneLocked(ctx context.Context, now time.Time) error {
 // under. A lock held elsewhere (including by a reader of another review in the
 // same stripe) leaves the plan in place until a later prune.
 func (s *PlanStore) deleteReview(reviewID string) error {
+	if rootedLocksSupported {
+		unlock, err := s.lockRooted(context.Background(), s.locksRoot, filepath.Base(s.reviewLockPath(reviewID)), false)
+		if errors.Is(err, ErrPlanLocked) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if !validReviewID(reviewID) {
+			return fmt.Errorf("review: refusing to delete malformed review id %q", reviewID)
+		}
+		return s.rootDir.RemoveAll(reviewID)
+	}
 	fl := flock.New(s.reviewLockPath(reviewID))
 	locked, err := fl.TryLock()
 	if err != nil {

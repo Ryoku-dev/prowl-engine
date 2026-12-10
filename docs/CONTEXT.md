@@ -13,35 +13,41 @@ prowl context get concept:authentication --mode standard --budget-tokens 1800 --
 
 A packet includes:
 
-- schema version `prowl.context/v1`, a deterministic summary, and stable item IDs;
+- schema version `prowl.context/v1`, a deterministic summary, and content-pinned source IDs;
 - compact, standard, or explicitly bounded full detail;
-- estimated token cost through a replaceable estimator and exact packed byte cost;
+- evidence costs plus exact complete-response byte accounting;
 - selection reasons, freshness, confidence, and audience;
-- citations and a `detail_resource` for progressive retrieval;
-- omission counts such as `budget`, `duplicate`, and `not_found`;
-- a trace ID whose persisted record contains metadata only.
+- citations, a `detail_resource`, and recoverable omitted IDs;
+- omission counts such as `budget`, `response_budget`, `duplicate`, and `stale`;
+- deterministic packet identity and private execution trace identity.
 
-Token counts are estimates, not tokenizer parity. Packed byte counts and byte-budget enforcement are exact for the returned title/summary/content payload. `full` requests must still specify a token or byte budget.
+`--budget-bytes` and `--budget-tokens` cover evidence.
+`--response-bytes` (8192 by default) and `--response-tokens` cover the complete
+encoded successful reply. MCP budgets include the result body and resource links,
+not JSON-RPC framing. Tokens are estimates. Metadata-only budgets that cannot fit
+return an error. `full` requests still require an explicit evidence budget.
 
 Retrieval combines:
 
-1. lexical matches from canonical OKF knowledge;
-2. lexical matches from indexed source chunks;
-3. a capped one-hop dependency expansion in both directions;
-4. freshness, confidence, and curated-knowledge factors;
-5. diversity-aware packing under the requested budget.
+1. derived FTS and model-keyed semantic recall over canonical knowledge;
+2. lexical and bundled Potion source recall, with exact named definitions;
+3. capped one-hop typed relationship evidence in both directions;
+4. freshness, confidence, observed feedback, and diversity factors;
+5. evidence packing followed by complete encoded-response budgeting.
 
 When workspace AI is enabled and the configured local inferencer is reachable, CLI and MCP context services wire the existing provider-neutral rerank operation into candidate scoring. A missing, disabled, timed-out, malformed, or failing reranker leaves deterministic lexical/graph ordering unchanged.
 
-Changed source anchors lower stale knowledge while preserving it with an explicit warning and current-source fallback.
+Changed anchors lower stale accepted knowledge with an explicit warning.
+Stale automatic recipes are excluded by default. Private scoped observations and
+reviewed policy are separate; see [agent intelligence](AGENT_INTELLIGENCE.md).
 
 ## MCP surfaces
 
 `prowl serve` retains the historical surface by default:
 
 ```bash
-prowl serve --mcp-surface legacy  # default: 17 compatible tools
-prowl serve --mcp-surface core    # six intent-oriented tools
+prowl serve --mcp-surface legacy  # compatible legacy tools
+prowl serve --mcp-surface core    # focused code-intelligence and memory tools
 prowl serve --mcp-surface all     # legacy plus core
 ```
 
@@ -53,6 +59,12 @@ The core tools are:
 - `propose_knowledge_change`
 - `validate_knowledge`
 - `search_capabilities`
+- `batch_context`
+- `recall_knowledge`
+- `record_observation` (writes only scoped observations, never accepts policy)
+- `output_context`
+- `traverse_graph`
+- `orient_project`
 
 Read-only tools carry read-only/closed-world annotations. Core results combine typed structured output with first-class MCP resource links. Proposal creation is additive, creates only a review inbox entry, and never accepts canonical knowledge.
 
@@ -111,7 +123,11 @@ Context runs store only:
 - aggregate timing, strategy version, status, and error class;
 - creation time and trace ID.
 
-Question text, snippets, source bodies, sampled replies, provider payloads, and secrets are not stored. Aggregate trace rows are retained for 30 days and pruned best-effort during later trace writes. Tracing or cleanup failure never fails retrieval. `exact_bytes` is the exact UTF-8 byte count of packed evidence fields (title, summary, and selected content); it intentionally excludes JSON/TOON transport framing and packet metadata.
+Trace records never contain question text, source bodies, sampled replies, provider
+payloads, or secrets. Automatic learning is a separate, opt-out store of bounded
+private navigation recipes and observations; it is not a trace store. Aggregate
+traces are retained for 30 days. `exact_bytes` remains the exact evidence-field
+cost; `response_bytes` reports the complete encoded reply-body cost.
 
 Inspect the safe projection with:
 

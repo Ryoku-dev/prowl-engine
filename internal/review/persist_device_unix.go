@@ -2,19 +2,18 @@
 
 package review
 
-import "golang.org/x/sys/unix"
+import (
+	"errors"
+	"os"
+	"syscall"
+)
 
-// sameDevice reports whether paths a and b reside on the same filesystem device,
-// so an os.Rename between them is atomic. It is the seam a PlanStore uses to
-// refuse a snapshot lease on a different device before attempting a
-// non-atomic move.
-func sameDevice(a, b string) (bool, error) {
-	var sa, sb unix.Stat_t
-	if err := unix.Stat(a, &sa); err != nil {
-		return false, err
-	}
-	if err := unix.Stat(b, &sb); err != nil {
-		return false, err
+// sameDevice uses metadata obtained relative to the store's pinned roots.
+func sameDevice(a, b os.FileInfo) (bool, error) {
+	sa, okA := a.Sys().(*syscall.Stat_t)
+	sb, okB := b.Sys().(*syscall.Stat_t)
+	if !okA || !okB {
+		return false, errors.New("review: device identity unavailable")
 	}
 	return sa.Dev == sb.Dev, nil
 }

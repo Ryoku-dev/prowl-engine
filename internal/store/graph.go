@@ -1,17 +1,20 @@
 package store
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 )
 
 // Symbol is a definition to insert (parent linked by name within the file).
 type Symbol struct {
-	Name, Kind, Signature string
-	StartLine, EndLine    int
-	ParentName            string
-	Complexity            int
-	Doc                   string
+	Name, Kind, Signature    string
+	StartLine, EndLine       int
+	ParentName               string
+	NameOffset, ParentOffset int
+	Complexity               int
+	Doc                      string
+	GoReceiver               string
 }
 
 // Resource is a shared value (color/font/path/var) to insert.
@@ -37,10 +40,31 @@ type Chunk struct {
 }
 
 // ReplaceFileGraph atomically replaces all derived rows for fileID.
-func (s *Store) ReplaceFileGraph(fileID int64, syms []Symbol, res []Resource, edges []RawEdge, chunks []Chunk) error {
+func (s *Store) ReplaceFileGraph(fileID int64, syms []Symbol, res []Resource, edges []RawEdge, chunks []Chunk, goPackage ...string) error {
 	return s.writeTransaction(func(tx writeRunner) error {
 		if err := deleteFileChildren(tx, fileID); err != nil {
 			return err
+		}
+		lastEnd := 0
+		overlap, invalid := false, false
+		for _, chunk := range chunks {
+			if chunk.StartLine <= lastEnd {
+				overlap = true
+			}
+			if chunk.StartLine < 1 || chunk.EndLine < chunk.StartLine {
+				invalid = true
+			}
+			lastEnd = chunk.EndLine
+		}
+		if overlap || invalid {
+			if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('reference_cursor_disjoint','false') ON CONFLICT(key) DO UPDATE SET value='false'`); err != nil {
+				return err
+			}
+		}
+		if invalid {
+			if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('reference_cursor_valid','false') ON CONFLICT(key) DO UPDATE SET value='false'`); err != nil {
+				return err
+			}
 		}
 		// Batch the row inserts: multi-row statements collapse the per-row CGO and
 		// prepare round-trips (the dominant cold-index cost on a large tree) into
@@ -57,6 +81,7 @@ func (s *Store) ReplaceFileGraph(fileID int64, syms []Symbol, res []Resource, ed
 		}
 
 		nameToID := make(map[string]int64, len(syms))
+		insertedIDs := make([]int64, 0, len(syms))
 		if len(syms) > 0 {
 			rows, err := tx.Query(`SELECT id, name FROM symbols WHERE file_id=? ORDER BY id`, fileID)
 			if err != nil {
@@ -69,8 +94,11 @@ func (s *Store) ReplaceFileGraph(fileID int64, syms []Symbol, res []Resource, ed
 					rows.Close()
 					return err
 				}
+				insertedIDs = append(insertedIDs, id)
 				if _, dup := nameToID[name]; !dup {
 					nameToID[name] = id
+				} else {
+					nameToID[name] = 0
 				}
 			}
 			if err := rows.Err(); err != nil {
@@ -79,14 +107,56 @@ func (s *Store) ReplaceFileGraph(fileID int64, syms []Symbol, res []Resource, ed
 			}
 			rows.Close() // must fully close before further writes on the same tx
 		}
+		if _, err := tx.Exec(`DELETE FROM go_conditional_files WHERE file_id=?`, fileID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM go_file_packages WHERE file_id=?`, fileID); err != nil {
+			return err
+		}
+		if len(goPackage) > 0 && goPackage[0] != "" {
+			if _, err := tx.Exec(`INSERT INTO go_file_packages(file_id,package) VALUES (?,?)`, fileID, goPackage[0]); err != nil {
+				return err
+			}
+			if len(goPackage) > 1 {
+				if _, err := tx.Exec(`INSERT OR REPLACE INTO go_file_constraints(file_id,expr) VALUES (?,?)`, fileID, goPackage[1]); err != nil {
+					return err
+				}
+			}
+			for i, sym := range syms {
+				if sym.GoReceiver != "" {
+					if _, err := tx.Exec(`INSERT INTO go_method_receivers(symbol_id,receiver) VALUES (?,?)`, insertedIDs[i], sym.GoReceiver); err != nil {
+						return err
+					}
+				}
+			}
+		}
 
-		for _, sym := range syms {
+		owners := make(map[string][]int, len(nameToID))
+		for i, sym := range syms {
+			owners[sym.Name] = append(owners[sym.Name], i)
+		}
+		for i, sym := range syms {
 			if sym.ParentName == "" {
 				continue
 			}
-			if pid, ok := nameToID[sym.ParentName]; ok {
-				if _, err := tx.Exec(`UPDATE symbols SET parent_id=? WHERE file_id=? AND name=? AND parent_id IS NULL`,
-					pid, fileID, sym.Name); err != nil {
+			parent, bestWidth, ambiguous := -1, int(^uint(0)>>1), false
+			for _, j := range owners[sym.ParentName] {
+				candidate := syms[j]
+				if i == j || candidate.StartLine > sym.StartLine || candidate.EndLine < sym.EndLine {
+					continue
+				}
+				if sym.ParentOffset != 0 && candidate.NameOffset != sym.ParentOffset {
+					continue
+				}
+				width := candidate.EndLine - candidate.StartLine
+				if width < bestWidth {
+					parent, bestWidth, ambiguous = j, width, false
+				} else if width == bestWidth {
+					ambiguous = true
+				}
+			}
+			if parent >= 0 && !ambiguous {
+				if _, err := tx.Exec(`UPDATE symbols SET parent_id=? WHERE id=?`, insertedIDs[parent], insertedIDs[i]); err != nil {
 					return err
 				}
 			}
@@ -107,7 +177,7 @@ func (s *Store) ReplaceFileGraph(fileID int64, syms []Symbol, res []Resource, ed
 				e := edges[i]
 				srcType, srcID := "file", fileID
 				if e.SrcName != "" {
-					if id, ok := nameToID[e.SrcName]; ok {
+					if id, ok := nameToID[e.SrcName]; ok && id != 0 {
 						srcType, srcID = "symbol", id
 					}
 				}
@@ -116,12 +186,22 @@ func (s *Store) ReplaceFileGraph(fileID int64, syms []Symbol, res []Resource, ed
 			return err
 		}
 
-		return batchInsert(tx,
+		if err := batchInsert(tx,
 			`INSERT INTO chunks(file_id,start_line,end_line,text) VALUES `,
 			`(?,?,?,?)`, 4, len(chunks), func(i int) []any {
 				c := chunks[i]
 				return []any{fileID, c.StartLine, c.EndLine, c.Text}
-			})
+			}); err != nil {
+			return err
+		}
+		if len(chunks) > 0 {
+			_, err := tx.Exec(`INSERT INTO meta(key,value)
+				SELECT 'vectors_complete','0' WHERE EXISTS
+				(SELECT 1 FROM chunks c WHERE c.file_id=? AND `+chunkHasContent+`)
+				ON CONFLICT(key) DO UPDATE SET value='0'`, fileID)
+			return err
+		}
+		return nil
 	})
 }
 
@@ -167,10 +247,45 @@ type SymbolHit struct {
 	ID        int64  `json:"id"`
 	Name      string `json:"name"`
 	Kind      string `json:"kind"`
+	Parent    string `json:"parent"`
 	Signature string `json:"signature"`
 	File      string `json:"file"`
 	Line      int    `json:"line"`
 	EndLine   int    `json:"end_line"`
+}
+
+// PopulateSymbolParents attaches the indexed lexical owner to search results.
+func (s *Store) PopulateSymbolParents(hits []SymbolHit) error {
+	for start := 0; start < len(hits); start += 500 {
+		end := min(start+500, len(hits))
+		args := make([]any, 0, end-start)
+		positions := make(map[int64]int, end-start)
+		for i := start; i < end; i++ {
+			args = append(args, hits[i].ID)
+			positions[hits[i].ID] = i
+		}
+		rows, err := s.sql().Query(`SELECT child.id, parent.name FROM symbols child JOIN symbols parent ON parent.id=child.parent_id WHERE child.id IN (`+strings.TrimRight(strings.Repeat("?,", len(args)), ",")+`)`, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			var parent string
+			if err := rows.Scan(&id, &parent); err != nil {
+				rows.Close()
+				return err
+			}
+			if i, ok := positions[id]; ok {
+				hits[i].Parent = parent
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SymbolsByName returns exact-name matches.
@@ -179,6 +294,63 @@ func (s *Store) SymbolsByName(name string, limit int) ([]SymbolHit, error) {
 		SELECT sy.id, sy.name, sy.kind, IFNULL(sy.signature,''), f.rel_path, sy.start_line, sy.end_line
 		FROM symbols sy JOIN files f ON f.id=sy.file_id
 		WHERE sy.name=? ORDER BY f.rel_path, sy.start_line LIMIT ?`, name, limit)
+}
+
+// VisitSymbolsByName visits exact matches in deterministic source order.
+// Returning false stops the scan without materializing all duplicates.
+func (s *Store) VisitSymbolsByName(name string, visit func(SymbolHit) bool) error {
+	return s.visitSymbolHits(visit, `
+		SELECT sy.id, sy.name, sy.kind, IFNULL(sy.signature,''), f.rel_path, sy.start_line, sy.end_line
+		FROM symbols sy JOIN files f ON f.id=sy.file_id
+		WHERE sy.name=? ORDER BY f.rel_path, sy.start_line`, name)
+}
+
+func (s *Store) visitSymbolHits(visit func(SymbolHit) bool, statement string, args ...any) error {
+	rows, err := s.sql().Query(statement, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var h SymbolHit
+		if err := rows.Scan(&h.ID, &h.Name, &h.Kind, &h.Signature, &h.File, &h.Line, &h.EndLine); err != nil {
+			return err
+		}
+		if !visit(h) {
+			break
+		}
+	}
+	return rows.Err()
+}
+
+// VisitSymbolsByOwnerAndName visits all matching lexical members in source order.
+func (s *Store) VisitSymbolsByOwnerAndName(owner, name, separator string, visit func(SymbolHit) bool) error {
+	return s.visitSymbolHits(visit, `
+		WITH RECURSIVE ancestors(child_id, parent_id, path, depth) AS (
+			SELECT child.id, parent.parent_id, parent.name, 1
+			FROM symbols child JOIN symbols parent ON parent.id=child.parent_id WHERE child.name=?
+			UNION ALL
+			SELECT a.child_id, parent.parent_id, parent.name || ? || a.path, a.depth+1
+			FROM ancestors a JOIN symbols parent ON parent.id=a.parent_id WHERE a.depth < 32
+		)
+		SELECT sy.id, sy.name, sy.kind, IFNULL(sy.signature,''), f.rel_path, sy.start_line, sy.end_line
+		FROM ancestors a JOIN symbols sy ON sy.id=a.child_id JOIN files f ON f.id=sy.file_id
+		WHERE a.path=? ORDER BY f.rel_path, sy.start_line`, name, separator, owner)
+}
+
+// SymbolsByOwnerAndName resolves a member against its indexed lexical owner.
+func (s *Store) SymbolsByOwnerAndName(owner, name, separator string, limit int) ([]SymbolHit, error) {
+	return s.scanSymbolHits(`
+		WITH RECURSIVE ancestors(child_id, parent_id, path, depth) AS (
+			SELECT child.id, parent.parent_id, parent.name, 1
+			FROM symbols child JOIN symbols parent ON parent.id=child.parent_id WHERE child.name=?
+			UNION ALL
+			SELECT a.child_id, parent.parent_id, parent.name || ? || a.path, a.depth+1
+			FROM ancestors a JOIN symbols parent ON parent.id=a.parent_id WHERE a.depth < 32
+		)
+		SELECT sy.id, sy.name, sy.kind, IFNULL(sy.signature,''), f.rel_path, sy.start_line, sy.end_line
+		FROM ancestors a JOIN symbols sy ON sy.id=a.child_id JOIN files f ON f.id=sy.file_id
+		WHERE a.path=? ORDER BY f.rel_path, sy.start_line LIMIT ?`, name, separator, owner, limit)
 }
 
 // SearchSymbols runs an FTS5 phrase query over symbol names/signatures.
@@ -423,6 +595,281 @@ type ChunkBody struct {
 	File      string
 	StartLine int
 	Text      string
+	ID        int64 `json:"-"`
+}
+
+// ReferenceChunks returns literal matches in stable source order. Unlike general
+// search, identifier references cannot be ranked or limited before collection.
+func (s *Store) ReferenceChunks(name string) ([]ChunkBody, error) {
+	var out []ChunkBody
+	err := s.WalkReferenceChunks(name, func(chunk ChunkBody) (bool, error) {
+		out = append(out, chunk)
+		return true, nil
+	})
+	return out, err
+}
+
+// WalkReferenceChunksInFile visits the same matches as WalkReferenceChunks,
+// restricted to one file, so callers can reconstruct that file's dedup state.
+func (s *Store) WalkReferenceChunksInFile(file, name string, visit func(ChunkBody) (bool, error)) error {
+	query := `SELECT f.rel_path,c.start_line,c.text,c.id FROM chunks c JOIN files f ON f.id=c.file_id WHERE f.rel_path=? AND instr(c.text,?)>0 ORDER BY c.start_line,c.id`
+	args := []any{normalizeRel(file), name}
+	if referenceTermIndexed(name) {
+		query = `SELECT f.rel_path,c.start_line,c.text,c.id FROM fts_chunks ft JOIN chunks c ON c.id=ft.rowid JOIN files f ON f.id=c.file_id WHERE f.rel_path=? AND fts_chunks MATCH ? AND instr(c.text,?)>0 ORDER BY c.start_line,c.id`
+		args = []any{normalizeRel(file), ftsQuote(name), name}
+	}
+	rows, err := s.sql().Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var chunk ChunkBody
+		if err := rows.Scan(&chunk.File, &chunk.StartLine, &chunk.Text, &chunk.ID); err != nil {
+			return err
+		}
+		more, err := visit(chunk)
+		if err != nil || !more {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// WalkReferenceChunks visits literal matches in stable order and stops when
+// visit returns false, without retaining the entire result set in memory.
+func (s *Store) WalkReferenceChunks(name string, visit func(ChunkBody) (bool, error)) error {
+	return s.WalkReferenceChunksWithOffsetHint(name, 0, visit)
+}
+
+// WalkReferenceChunksWithOffsetHint treats offset as an estimate only; it does
+// not skip matches. The caller still verifies and counts every returned site.
+func (s *Store) WalkReferenceChunksWithOffsetHint(name string, offset int, visit func(ChunkBody) (bool, error)) error {
+	return s.walkReferenceChunks(name, "", 0, 0, offset, visit)
+}
+
+// WalkReferenceChunksFrom resumes at the chunk containing the given source
+// position, inclusive. The caller must filter positions inside that chunk.
+func (s *Store) WalkReferenceChunksFrom(name, file string, startLine int, visit func(ChunkBody) (bool, error)) error {
+	if file == "" || startLine < 1 {
+		return fmt.Errorf("invalid reference chunk position")
+	}
+	return s.walkReferenceChunks(name, file, startLine, 0, 0, visit)
+}
+
+func (s *Store) WalkReferenceChunksFromID(name, file string, startLine int, id int64, visit func(ChunkBody) (bool, error)) error {
+	if file == "" || startLine < 1 || id < 0 {
+		return fmt.Errorf("invalid reference chunk position")
+	}
+	return s.walkReferenceChunks(name, file, startLine, id, 0, visit)
+}
+
+func (s *Store) walkReferenceChunks(name, file string, startLine int, startID int64, offset int, visit func(ChunkBody) (bool, error)) error {
+	indexed := referenceTermIndexed(name)
+	// Stream a bounded ordered prefix for dense matches; switch to FTS when the
+	// prefix is sparse so rare terms do not require a full ordered index scan.
+	match := `instr(c.text,?)>0`
+	prefixArgs := []any{name}
+	if indexed {
+		match += ` AND EXISTS (SELECT 1 FROM fts_chunks WHERE rowid=c.id AND fts_chunks MATCH ?)`
+		prefixArgs = append(prefixArgs, ftsQuote(name))
+	}
+	where := ""
+	if file != "" {
+		where = `WHERE (f.rel_path,c.start_line,c.id)>=(?,?,?)`
+		prefixArgs = append(prefixArgs, file, startLine, startID)
+	}
+	rows, err := s.sql().Query(`SELECT f.rel_path,c.start_line,c.id,c.text,`+match+`
+		FROM files f CROSS JOIN chunks c INDEXED BY idx_chunks_file_line ON c.file_id=f.id
+		`+where+` ORDER BY f.rel_path,c.start_line,c.id LIMIT 2048`, prefixArgs...)
+	if err != nil {
+		return err
+	}
+	var lastFile string
+	var lastLine int
+	var lastID int64
+	count := 0
+	matches := 0
+	occurrences := 0
+	for rows.Next() {
+		var chunk ChunkBody
+		var id int64
+		var matched bool
+		if err := rows.Scan(&chunk.File, &chunk.StartLine, &id, &chunk.Text, &matched); err != nil {
+			rows.Close()
+			return err
+		}
+		count++
+		chunk.ID = id
+		lastFile, lastLine, lastID = chunk.File, chunk.StartLine, id
+		if matched {
+			matches++
+			occurrences += strings.Count(chunk.Text, name)
+			more, err := visit(chunk)
+			if err != nil || !more {
+				rows.Close()
+				return err
+			}
+		}
+		if count == 128 && offset > 0 && occurrences < offset/16 {
+			break
+		}
+		if count%128 == 0 && matches*4 < count {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if count < 128 {
+		return nil
+	}
+	query := `SELECT f.rel_path,c.start_line,c.text,c.id FROM chunks c
+		JOIN files f ON f.id=c.file_id WHERE instr(c.text,?)>0 AND (f.rel_path,c.start_line,c.id)>(?,?,?)
+		ORDER BY f.rel_path,c.start_line,c.id`
+	args := []any{name, lastFile, lastLine, lastID}
+	if indexed {
+		query = `SELECT f.rel_path,c.start_line,c.text,c.id FROM fts_chunks ft
+			JOIN chunks c ON c.id=ft.rowid JOIN files f ON f.id=c.file_id
+			WHERE fts_chunks MATCH ? AND instr(c.text,?)>0 AND (f.rel_path,c.start_line,c.id)>(?,?,?)
+			ORDER BY f.rel_path,c.start_line,c.id`
+		args = []any{ftsQuote(name), name, lastFile, lastLine, lastID}
+	}
+	rows, err = s.sql().Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var chunk ChunkBody
+		if err := rows.Scan(&chunk.File, &chunk.StartLine, &chunk.Text, &chunk.ID); err != nil {
+			return err
+		}
+		more, err := visit(chunk)
+		if err != nil {
+			return err
+		}
+		if !more {
+			return nil
+		}
+	}
+	return rows.Err()
+}
+
+func referenceTermIndexed(name string) bool {
+	indexed := false
+	for _, r := range name {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			indexed = true
+		} else if r != '_' {
+			indexed = false
+			break
+		}
+	}
+	return indexed
+}
+
+// MayHaveReferenceBindings reports whether any indexed file can contain an
+// import binding understood by the reference resolver.
+func (s *Store) MayHaveReferenceBindings(includePython bool) (bool, error) {
+	var exists bool
+	err := s.sql().QueryRow(`SELECT EXISTS (SELECT 1 FROM files WHERE
+		rel_path GLOB '*.js' OR rel_path GLOB '*.jsx' OR rel_path GLOB '*.mjs' OR
+		rel_path GLOB '*.cjs' OR rel_path GLOB '*.ts' OR rel_path GLOB '*.tsx' OR
+		rel_path GLOB '*.mts' OR rel_path GLOB '*.cts' OR (? AND (rel_path GLOB '*.py' OR rel_path GLOB '*.pyw')))`, includePython).Scan(&exists)
+	return exists, err
+}
+
+// ReferenceBindingFiles finds files containing both a name and an import or
+// export, even when the statement spans multiple indexed chunks.
+func (s *Store) ReferenceBindingFiles(name string) ([]string, error) {
+	from := `chunks c`
+	where := `instr(c.text,?)>0`
+	args := []any{name}
+	if referenceTermIndexed(name) {
+		from = `fts_chunks ft JOIN chunks c ON c.id=ft.rowid`
+		where = `fts_chunks MATCH ? AND instr(c.text,?)>0`
+		args = []any{ftsQuote(name), name}
+	}
+	rows, err := s.sql().Query(`WITH matching_files AS MATERIALIZED (
+		SELECT DISTINCT c.file_id FROM `+from+` WHERE `+where+`
+	) SELECT f.rel_path FROM matching_files m JOIN files f ON f.id=m.file_id
+		WHERE EXISTS (SELECT 1 FROM chunks c2 WHERE c2.file_id=m.file_id
+			AND (instr(c2.text,'import')>0 OR instr(c2.text,'export')>0)) ORDER BY f.rel_path`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var file string
+		if err := rows.Scan(&file); err != nil {
+			return nil, err
+		}
+		out = append(out, file)
+	}
+	return out, rows.Err()
+}
+
+// ReferenceWildcardExportFiles finds potential export-star statements even
+// when the export keyword and star are in separate chunks.
+func (s *Store) ReferenceWildcardExportFiles() ([]string, error) {
+	rows, err := s.sql().Query(`WITH export_files AS MATERIALIZED (
+		SELECT DISTINCT c.file_id FROM fts_chunks ft JOIN chunks c ON c.id=ft.rowid
+		WHERE fts_chunks MATCH ? AND instr(c.text,'export')>0
+	) SELECT f.rel_path FROM export_files e JOIN files f ON f.id=e.file_id
+		WHERE EXISTS (SELECT 1 FROM chunks c2 WHERE c2.file_id=e.file_id AND instr(c2.text,'*')>0)
+		ORDER BY f.rel_path`, ftsQuote("export"))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var files []string
+	for rows.Next() {
+		var file string
+		if err := rows.Scan(&file); err != nil {
+			return nil, err
+		}
+		files = append(files, file)
+	}
+	return files, rows.Err()
+}
+
+// WalkChunkTextInFile visits matching chunks without buffering the file.
+func (s *Store) WalkChunkTextInFile(file, text string, visit func(ChunkBody) (bool, error)) error {
+	return s.WalkChunkTextInFileFrom(file, text, 0, visit)
+}
+
+func (s *Store) WalkChunkTextInFileFrom(file, text string, startLine int, visit func(ChunkBody) (bool, error)) error {
+	query := `SELECT f.rel_path,c.start_line,c.text,c.id FROM chunks c JOIN files f ON f.id=c.file_id WHERE f.rel_path=? AND instr(lower(c.text),lower(?))>0 ORDER BY c.start_line,c.id`
+	args := []any{normalizeRel(file), text}
+	if startLine > 0 {
+		query = `SELECT f.rel_path,c.start_line,c.text,c.id FROM chunks c JOIN files f ON f.id=c.file_id WHERE f.rel_path=? AND c.start_line>=? AND instr(lower(c.text),lower(?))>0 ORDER BY c.start_line,c.id`
+		args = []any{normalizeRel(file), startLine, text}
+	}
+	rows, err := s.sql().Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var chunk ChunkBody
+		if err := rows.Scan(&chunk.File, &chunk.StartLine, &chunk.Text, &chunk.ID); err != nil {
+			return err
+		}
+		more, err := visit(chunk)
+		if err != nil {
+			return err
+		}
+		if !more {
+			return nil
+		}
+	}
+	return rows.Err()
 }
 
 // SearchChunkText runs the same tiered, merged FTS query as SearchChunks, with

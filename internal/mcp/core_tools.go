@@ -28,36 +28,41 @@ func readOnlyAnnotations(title string) *sdk.ToolAnnotations {
 }
 
 func registerCoreTools(server *sdk.Server, h *handlers) {
-	sdk.AddTool(server, &sdk.Tool{Name: "search_context", Description: "Answer a 'where is X / how does X work / which files implement feature Y' question about this repo with a small, cited context packet (file:line evidence) instead of grepping and reading whole files. It ranks the whole repo by relevance, so it locates a feature, module, or concept even when the term is scattered across many files -- prefer it over grep for finding code. Prowl reindexes changed files before answering, so results reflect the current working tree. Set rerank=true on a relevance-sensitive question to have your own model reorder candidates (one extra model call, no local model needed). Then call get_context for a chosen item.", Annotations: readOnlyAnnotations("Search context")}, tracked(h, h.searchContext))
-	sdk.AddTool(server, &sdk.Tool{Name: "find", Description: "Locate where a symbol is defined -- a function, type, class, component, setting, keybind, or id -- by name (exact or fuzzy), ranked and cited to file:line. Your first move for 'where is X defined' or 'which file defines X', instead of globbing filenames or grepping the tree. Returns matching definitions, not file contents; read one with read_symbol or a file's shape with outline. For a feature or concept rather than a named symbol, use search_context. Read-only.", Annotations: readOnlyAnnotations("Find symbol")}, tracked(h, h.findSymbol))
-	sdk.AddTool(server, &sdk.Tool{Name: "get_context", Description: "Fetch fuller detail for specific context IDs returned by search_context, within an explicit token budget (mode compact, standard, or full). Use after search_context when the packet summary is not enough for a chosen item. This does not search; call search_context to find items first.", Annotations: readOnlyAnnotations("Get context")}, tracked(h, h.getContext))
-	sdk.AddTool(server, &sdk.Tool{Name: "search_docs", Description: "Answer a question from external documentation ingested with `prowl docs add` (library/framework docs crawled to Markdown, or a local Markdown tree): a small, cited, budget-bounded context packet instead of fetching whole doc pages. Searches the shared documentation corpus, not this repo's code; use search_context for code. Read-only.", Annotations: readOnlyAnnotations("Search docs")}, tracked(h, h.searchDocs))
-	sdk.AddTool(server, &sdk.Tool{Name: "analyze_change", Description: "Report the structural blast radius of a project-relative file: which files and subsystems depend on it and would be affected if you change it. Use before editing to size the risk. Read-only; returns dependents, not file contents.", Annotations: readOnlyAnnotations("Analyze change")}, tracked(h, h.analyzeChange))
-	sdk.AddTool(server, &sdk.Tool{Name: "propose_knowledge_change", Description: "Propose durable project knowledge for human review (an OKF proposal); a person approves it later. This never writes accepted knowledge. Use to record a lasting architecture fact or decision, not transient notes.", Annotations: &sdk.ToolAnnotations{Title: "Propose knowledge change", ReadOnlyHint: false, DestructiveHint: &falseHint, OpenWorldHint: &falseHint}}, tracked(h, h.proposeKnowledge))
-	sdk.AddTool(server, &sdk.Tool{Name: "validate_knowledge", Description: "Check that stored project knowledge is well-formed: evidence anchors still resolve, links are valid, and entries are current. Use before relying on or proposing knowledge. Read-only.", Annotations: readOnlyAnnotations("Validate knowledge")}, tracked(h, h.validateKnowledge))
-	sdk.AddTool(server, &sdk.Tool{Name: "search_capabilities", Description: "List Prowl's built-in workflows and their metadata (token-lean) before fetching full details. Use to discover what Prowl offers; to search your code use search_context instead.", Annotations: readOnlyAnnotations("Search capabilities")}, tracked(h, h.searchCapabilities))
-	sdk.AddTool(server, &sdk.Tool{Name: "read_symbol", Description: "Read one symbol's source (its signature and body), cited and bounded, resolved by name or by a numeric id from a find result. Use it to read a single function, type, or component instead of the whole file. Read-only.", Annotations: readOnlyAnnotations("Read symbol")}, tracked(h, h.readSymbol))
-	sdk.AddTool(server, &sdk.Tool{Name: "span", Description: "Where a symbol currently is: its file, exact line range, and a content digest, resolved by name or by a numeric id from a find result. Use it to re-ground stale line numbers after your own edits and to detect drift before editing -- the digest hashes the symbol's current body bytes (not its position), so it stays the same when only surrounding lines move and changes when the body itself changes. When a name is ambiguous it returns every match so the choice is visible. Read-only.", Annotations: readOnlyAnnotations("Symbol span")}, tracked(h, h.span))
-	sdk.AddTool(server, &sdk.Tool{Name: "history", Description: "Commits that touched a symbol, newest first (short SHA, author, relative date, subject): the 'why is this code the way it is' lookup, resolved by name or by a numeric id from a find result, instead of running git log by hand. The range traced is the symbol's CURRENT location in the index, and because `git log -L` cannot follow renames, history stops at a rename of the file. When a name matches several symbols, every exact match is traced and each commit is tagged with its file. Read-only.", Annotations: readOnlyAnnotations("Symbol history")}, tracked(h, h.history))
-	sdk.AddTool(server, &sdk.Tool{Name: "outline", Description: "Show a file's structure: every symbol it defines with kind, signature, nesting depth, and line range, but no bodies. Use it to grasp a file from a handful of signature lines instead of reading the whole file (far cheaper on tokens), then read_symbol only the parts you need. Read-only.", Annotations: readOnlyAnnotations("Outline file")}, tracked(h, h.outline))
-	sdk.AddTool(server, &sdk.Tool{Name: "find_references", Description: "Find where a symbol is used across the repo: cited {file, line, text} call sites (and reference edges for config/resource symbols), resolved by name or by a numeric id. Use it for the callers of a function or the blast radius of changing a symbol, instead of grepping and reading files. Read-only; call sites are name-usage based, not a language call graph, so a comment or same-named symbol may slip in.", Annotations: readOnlyAnnotations("Find references")}, tracked(h, h.findReferencesByName))
-	sdk.AddTool(server, &sdk.Tool{Name: "sketch_ui", Description: "Sketch how a UI looks and behaves, from source, without a screenshot or running it. QML and React (jsx/tsx) give the element tree with each element's visual properties (layout, color, text) and behavior (handlers, animations, conditional rendering); a Go/lipgloss TUI gives the color palette and named styles; CSS/SCSS gives design tokens and rules. QML token references are resolved to their literal values. Argument is a component name (resolved through the index) or a file path. Use it to understand or replicate a UI instead of reading the whole file. Read-only.", Annotations: readOnlyAnnotations("Sketch UI")}, tracked(h, h.sketchUI))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "search_context", Description: "Answer a 'where is X / how does X work / which files implement feature Y' question about this repo with a small, cited context packet (file:line evidence) instead of grepping and reading whole files. It ranks the whole repo by relevance, so it locates a feature, module, or concept even when the term is scattered across many files -- prefer it over grep for finding code. Prowl reindexes changed files before answering, so results reflect the current working tree. Set rerank=true on a relevance-sensitive question to have your own model reorder candidates (one extra model call, no local model needed). Then call get_context for a chosen item.", Annotations: readOnlyAnnotations("Search context")}), tracked(h, h.searchContext))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "find", Description: "Locate where a symbol is defined -- a function, type, class, component, setting, keybind, or id -- by name (exact or fuzzy), ranked and cited to file:line. Your first move for 'where is X defined' or 'which file defines X', instead of globbing filenames or grepping the tree. Returns matching definitions, not file contents; read one with read_symbol or a file's shape with outline. For a feature or concept rather than a named symbol, use search_context. Read-only.", Annotations: readOnlyAnnotations("Find symbol")}), tracked(h, h.findSymbol))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "get_context", Description: "Fetch fuller detail for specific context IDs returned by search_context, within an explicit token budget (mode compact, standard, or full). Use after search_context when the packet summary is not enough for a chosen item. This does not search; call search_context to find items first.", Annotations: readOnlyAnnotations("Get context")}), tracked(h, h.getContext))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "search_docs", Description: "Answer a question from external documentation ingested with `prowl docs add` (library/framework docs crawled to Markdown, or a local Markdown tree): a small, cited, budget-bounded context packet instead of fetching whole doc pages. Searches the shared documentation corpus, not this repo's code; use search_context for code. Read-only.", Annotations: readOnlyAnnotations("Search docs")}), tracked(h, h.searchDocs))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "analyze_change", Description: "Report the structural blast radius of a project-relative file: which files and subsystems depend on it and would be affected if you change it. Use before editing to size the risk. Read-only; returns dependents, not file contents.", Annotations: readOnlyAnnotations("Analyze change")}), tracked(h, h.analyzeChange))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "propose_knowledge_change", Description: "Propose durable project knowledge for human review (an OKF proposal); a person approves it later. This never writes accepted knowledge. Use to record a lasting architecture fact or decision, not transient notes.", Annotations: &sdk.ToolAnnotations{Title: "Propose knowledge change", ReadOnlyHint: false, DestructiveHint: &falseHint, OpenWorldHint: &falseHint}}), tracked(h, h.proposeKnowledge))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "validate_knowledge", Description: "Check that stored project knowledge is well-formed: evidence anchors still resolve, links are valid, and entries are current. Use before relying on or proposing knowledge. Read-only.", Annotations: readOnlyAnnotations("Validate knowledge")}), tracked(h, h.validateKnowledge))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "search_capabilities", Description: "List Prowl's built-in workflows and their metadata (token-lean) before fetching full details. Use to discover what Prowl offers; to search your code use search_context instead.", Annotations: readOnlyAnnotations("Search capabilities")}), tracked(h, h.searchCapabilities))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "read_symbol", Description: "Read one symbol's source (its signature and body), cited and bounded, resolved by name or by a numeric id from a find result. Use it to read a single function, type, or component instead of the whole file. Read-only.", Annotations: readOnlyAnnotations("Read symbol")}), tracked(h, h.readSymbol))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "span", Description: "Where a symbol currently is: its file, exact line range, and a content digest, resolved by name or by a numeric id from a find result. Use it to re-ground stale line numbers after your own edits and to detect drift before editing -- the digest hashes the symbol's current body bytes (not its position), so it stays the same when only surrounding lines move and changes when the body itself changes. When a name is ambiguous it returns every match so the choice is visible. Read-only.", Annotations: readOnlyAnnotations("Symbol span")}), tracked(h, h.span))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "history", Description: "Commits that touched a symbol, newest first (short SHA, author, relative date, subject): the 'why is this code the way it is' lookup, resolved by name or by a numeric id from a find result, instead of running git log by hand. The range traced is the symbol's CURRENT location in the index, and because `git log -L` cannot follow renames, history stops at a rename of the file. When a name matches several symbols, every exact match is traced and each commit is tagged with its file. Read-only.", Annotations: readOnlyAnnotations("Symbol history")}), tracked(h, h.history))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "outline", Description: "Show a file's structure: every symbol it defines with kind, signature, nesting depth, and line range, but no bodies. Use it to grasp a file from a handful of signature lines instead of reading the whole file (far cheaper on tokens), then read_symbol only the parts you need. Read-only.", Annotations: readOnlyAnnotations("Outline file")}), tracked(h, h.outline))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "find_references", Description: "Find where a symbol is used across the repo: cited {file, line, text} call sites (and reference edges for config/resource symbols), resolved by name or by a numeric id. Use it for the callers of a function or the blast radius of changing a symbol, instead of grepping and reading files. Read-only; call sites are name-usage based, not a language call graph, so a comment or same-named symbol may slip in.", Annotations: readOnlyAnnotations("Find references")}), tracked(h, h.findReferencesByName))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "sketch_ui", Description: "Sketch how a UI looks and behaves, from source, without a screenshot or running it. QML and React (jsx/tsx) give the element tree with each element's visual properties (layout, color, text) and behavior (handlers, animations, conditional rendering); a Go/lipgloss TUI gives the color palette and named styles; CSS/SCSS gives design tokens and rules. QML token references are resolved to their literal values. Argument is a component name (resolved through the index) or a file path. Use it to understand or replicate a UI instead of reading the whole file. Read-only.", Annotations: readOnlyAnnotations("Sketch UI")}), tracked(h, h.sketchUI))
+	registerAgentTools(server, h)
 }
 
 type contextSearchIn struct {
-	Query        string `json:"query" jsonschema:"project question"`
-	Mode         string `json:"mode,omitempty" jsonschema:"compact, standard, or full"`
-	BudgetTokens int    `json:"budget_tokens,omitempty" jsonschema:"estimated token budget"`
-	BudgetBytes  int    `json:"budget_bytes,omitempty" jsonschema:"optional byte budget"`
-	Synthesize   bool   `json:"synthesize,omitempty" jsonschema:"request optional client-side semantic synthesis"`
-	Rerank       bool   `json:"rerank,omitempty" jsonschema:"reorder results for better relevance; uses the configured AI backend (local model or a coding-agent CLI) when AI is enabled, else your host model via sampling if supported"`
+	Query          string `json:"query" jsonschema:"project question"`
+	Mode           string `json:"mode,omitempty" jsonschema:"compact, standard, or full"`
+	BudgetTokens   int    `json:"budget_tokens,omitempty" jsonschema:"estimated token budget"`
+	BudgetBytes    int    `json:"budget_bytes,omitempty" jsonschema:"optional byte budget"`
+	ResponseBytes  int    `json:"response_bytes,omitempty" jsonschema:"whole MCP result-body byte limit, including metadata (default 8192)"`
+	ResponseTokens int    `json:"response_tokens,omitempty" jsonschema:"whole result-body estimated-token limit"`
+	Synthesize     bool   `json:"synthesize,omitempty" jsonschema:"request optional client-side semantic synthesis"`
+	Rerank         bool   `json:"rerank,omitempty" jsonschema:"reorder results for better relevance; uses the configured AI backend (local model or a coding-agent CLI) when AI is enabled, else your host model via sampling if supported"`
 }
 
 type contextGetIn struct {
-	IDs          []string `json:"ids" jsonschema:"context item IDs"`
-	Mode         string   `json:"mode,omitempty" jsonschema:"compact, standard, or full"`
-	BudgetTokens int      `json:"budget_tokens,omitempty"`
-	BudgetBytes  int      `json:"budget_bytes,omitempty"`
+	IDs            []string `json:"ids" jsonschema:"context item IDs"`
+	Mode           string   `json:"mode,omitempty" jsonschema:"compact, standard, or full"`
+	BudgetTokens   int      `json:"budget_tokens,omitempty"`
+	BudgetBytes    int      `json:"budget_bytes,omitempty"`
+	ResponseBytes  int      `json:"response_bytes,omitempty"`
+	ResponseTokens int      `json:"response_tokens,omitempty"`
 }
 
 type anchorIn struct {
@@ -158,8 +163,10 @@ func (h *handlers) searchContext(ctx context.Context, request *sdk.CallToolReque
 	if err == nil && in.Synthesize {
 		packet = synthesizePacket(ctx, request, packet)
 	}
-	packet = contextpacket.CanonicalProjection(packet)
-	return packetResourceLinks(packet), packet, err
+	if err != nil {
+		return nil, contextpacket.Packet{}, err
+	}
+	return boundedCorePacket(packet, in.ResponseBytes, in.ResponseTokens)
 }
 
 func (h *handlers) readSymbol(_ context.Context, _ *sdk.CallToolRequest, in readSymbolIn) (*sdk.CallToolResult, query.Definition, error) {
@@ -307,8 +314,10 @@ func (h *handlers) getContext(_ context.Context, _ *sdk.CallToolRequest, in cont
 		in.BudgetTokens = 1800
 	}
 	packet, err := h.context.Get(contextpacket.Request{IDs: in.IDs, Mode: mode, BudgetTokens: in.BudgetTokens, BudgetBytes: in.BudgetBytes})
-	packet = contextpacket.CanonicalProjection(packet)
-	return packetResourceLinks(packet), packet, err
+	if err != nil {
+		return nil, contextpacket.Packet{}, err
+	}
+	return boundedCorePacket(packet, in.ResponseBytes, in.ResponseTokens)
 }
 
 type docsSearchIn struct {

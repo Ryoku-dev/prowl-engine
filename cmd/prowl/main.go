@@ -10,7 +10,7 @@ import (
 	versionpkg "github.com/neur0map/prowl/internal/version"
 )
 
-var version = "v0.17.3" // stamped; also fed to internal/version
+var version = "v0.18.0" // stamped; also fed to internal/version
 
 // commit is the full 40-hex source commit, stamped in release builds
 // (-ldflags "-X main.commit=<sha>"). It is empty for a local or downloaded
@@ -44,6 +44,12 @@ questions about it from a cited index, over the CLI, MCP, and LSP.
 
 Agent quickstart (TOON output is token-lean; add --json for machine parsing):
   prowl init                                      index and configure the current project
+  prowl agent boot                                discover capabilities and scoped memory
+  prowl context search "<question>"                retrieve code and knowledge within a wire budget
+  prowl batch --requests '<json>'                  share one budget across related read-only queries
+  prowl learn recall "<question>"                  recover earlier observations and lessons
+  prowl traverse <path>                            follow typed, bounded static relationships
+  prowl orient                                    find structural communities and entry files
   prowl overview                                  map the repo (languages, subsystems, entrypoints)
   prowl find <name>                               locate a symbol, then 'def <id>' reads just it
   prowl search <text>                             semantic + full-text content search

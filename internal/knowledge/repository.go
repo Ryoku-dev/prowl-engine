@@ -35,12 +35,34 @@ type Codec interface {
 
 // Repository owns canonical Markdown documents in one knowledge bundle.
 type Repository struct {
-	Root  string
-	Codec Codec
+	Root       string
+	Codec      Codec
+	pinnedRoot *os.Root
 }
 
 func NewRepository(root string, codec Codec) *Repository {
 	return &Repository{Root: root, Codec: codec}
+}
+
+// NewPinnedRepository borrows root, which must remain open during repository operations.
+func NewPinnedRepository(root *os.Root, codec Codec) *Repository {
+	return &Repository{Codec: codec, pinnedRoot: root}
+}
+
+func (r *Repository) openRoot() (*os.Root, error) {
+	if r.pinnedRoot != nil {
+		return r.pinnedRoot.OpenRoot(".")
+	}
+	return os.OpenRoot(r.Root)
+}
+
+func (r *Repository) readRootFile(path string, limit int64) ([]byte, error) {
+	root, err := r.openRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return readFileInRoot(root, path, limit)
 }
 
 // Init creates a valid empty bundle without overwriting existing human files.
@@ -115,8 +137,7 @@ func (repository *Repository) ListContextBounded(ctx context.Context, limits Lis
 	if limits.Entries <= 0 || limits.Entries == maxInt {
 		return nil, &EntryLimitError{Limit: limits.Entries}
 	}
-
-	root, err := os.OpenRoot(repository.Root)
+	root, err := repository.openRoot()
 	if os.IsNotExist(err) {
 		return []*Document{}, nil
 	}
@@ -124,6 +145,21 @@ func (repository *Repository) ListContextBounded(ctx context.Context, limits Lis
 		return nil, err
 	}
 	defer root.Close()
+	return repository.ListContextBoundedRoot(ctx, root, limits)
+}
+
+// ListContextBoundedRoot reads only through the caller's pinned directory.
+func (repository *Repository) ListContextBoundedRoot(ctx context.Context, root *os.Root, limits ListLimits) ([]*Document, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	maxInt := int(^uint(0) >> 1)
+	if limits.Documents <= 0 || limits.Documents == maxInt {
+		return nil, &DocumentLimitError{Limit: limits.Documents}
+	}
+	if limits.Entries <= 0 || limits.Entries == maxInt {
+		return nil, &EntryLimitError{Limit: limits.Entries}
+	}
 
 	var docs []*Document
 	entries := 1 // the pinned root itself
@@ -188,7 +224,7 @@ func (repository *Repository) ListContextBounded(ctx context.Context, limits Lis
 		}
 		return nil
 	}
-	err = walkDirectory(".")
+	err := walkDirectory(".")
 	sort.Slice(docs, func(i, j int) bool { return docs[i].Path < docs[j].Path })
 	if err == nil {
 		err = ctx.Err()
@@ -232,7 +268,7 @@ func (r *Repository) Read(rel string) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	data, err := readRootFile(r.Root, clean, MaxDocumentBytes)
+	data, err := r.readRootFile(clean, MaxDocumentBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +281,7 @@ func (r *Repository) ReadBundleFile(rel string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readRootFile(r.Root, clean, MaxDocumentBytes)
+	return r.readRootFile(clean, MaxDocumentBytes)
 }
 
 // Write validates and atomically writes a canonical document.
@@ -262,7 +298,7 @@ func (r *Repository) Write(doc *Document) error {
 	if err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(r.Root)
+	root, err := r.openRoot()
 	if err != nil {
 		return err
 	}
@@ -289,11 +325,16 @@ func (r *Repository) Import(source, destination string) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	path, _, err := r.resolve(doc.Path)
+	_, clean, err := r.resolve(doc.Path)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(path); err == nil {
+	root, err := r.openRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	if _, err := root.Stat(filepath.FromSlash(clean)); err == nil {
 		return nil, fmt.Errorf("knowledge destination already exists: %s", doc.Path)
 	} else if !os.IsNotExist(err) {
 		return nil, err
@@ -310,7 +351,7 @@ func (r *Repository) GenerateIndex() error {
 	if err != nil {
 		return err
 	}
-	data, err := readRootFile(r.Root, "index.md", MaxDocumentBytes)
+	data, err := r.readRootFile("index.md", MaxDocumentBytes)
 	if os.IsNotExist(err) {
 		data = []byte("# Knowledge\n")
 	} else if err != nil {
@@ -326,7 +367,7 @@ func (r *Repository) GenerateIndex() error {
 			if title == "" {
 				title = strings.TrimSuffix(filepath.Base(doc.Path), filepath.Ext(doc.Path))
 			}
-			generated.WriteString(fmt.Sprintf("- [%s](%s) \u2014 %s\n", title, doc.Path, doc.Type))
+			generated.WriteString(fmt.Sprintf("- [%s](%s): %s\n", title, doc.Path, doc.Type))
 		}
 	}
 	generated.WriteString(indexEnd + "\n")
@@ -336,7 +377,7 @@ func (r *Repository) GenerateIndex() error {
 
 // AppendLog adds one UTC event using an atomic file replacement.
 func (r *Repository) AppendLog(action, path string, at time.Time) error {
-	data, err := readRootFile(r.Root, "log.md", MaxDocumentBytes)
+	data, err := r.readRootFile("log.md", MaxDocumentBytes)
 	if os.IsNotExist(err) {
 		data = []byte("# Knowledge log\n")
 	} else if err != nil {
@@ -345,7 +386,7 @@ func (r *Repository) AppendLog(action, path string, at time.Time) error {
 	if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
 		data = append(data, '\n')
 	}
-	line := fmt.Sprintf("- %s \u2014 %s `%s`\n", at.UTC().Format(time.RFC3339), action, filepath.ToSlash(path))
+	line := fmt.Sprintf("- %s: %s `%s`\n", at.UTC().Format(time.RFC3339), action, filepath.ToSlash(path))
 	return r.writeBundleFile("log.md", append(data, []byte(line)...), 0o644)
 }
 
@@ -456,7 +497,7 @@ func (r *Repository) writeBundleFile(rel string, data []byte, mode fs.FileMode) 
 	if err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(r.Root)
+	root, err := r.openRoot()
 	if err != nil {
 		return err
 	}

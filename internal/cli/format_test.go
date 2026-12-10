@@ -11,7 +11,7 @@ import (
 func TestFormatValueTOONTabular(t *testing.T) {
 	hits := []store.SymbolHit{
 		{ID: 1, Name: "battery", Kind: "widget", Signature: "", File: "bar/battery.lua", Line: 12, EndLine: 20},
-		{ID: 2, Name: "battery_low", Kind: "function", Signature: "sig", File: "bar/battery.lua", Line: 40, EndLine: 45},
+		{ID: 2, Name: "battery_low", Kind: "function", Parent: "battery", Signature: "sig", File: "bar/battery.lua", Line: 40, EndLine: 45},
 	}
 	got, err := formatValue(hits, formatTOON)
 	if err != nil {
@@ -20,10 +20,10 @@ func TestFormatValueTOONTabular(t *testing.T) {
 	// A uniform array of structs collapses to one header + CSV-style rows, fields
 	// alphabetized via the json round-trip and named once in the header. SymbolHit
 	// emits every column (no omitempty) so a mixed result set stays tabular.
-	if !strings.Contains(got, "{end_line,file,id,kind,line,name,signature}") {
+	if !strings.Contains(got, "{end_line,file,id,kind,line,name,parent,signature}") {
 		t.Errorf("expected tabular header naming all columns, got:\n%s", got)
 	}
-	if !strings.Contains(got, "45,bar/battery.lua,2,function,40,battery_low,sig") {
+	if !strings.Contains(got, "45,bar/battery.lua,2,function,40,battery_low,battery,sig") {
 		t.Errorf("expected a CSV-style data row in header order, got:\n%s", got)
 	}
 	if strings.Count(got, "name") != 1 {

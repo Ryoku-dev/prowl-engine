@@ -14,6 +14,9 @@ import (
 	"strings"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/neur0map/prowl/internal/cppcommands"
+	"github.com/neur0map/prowl/internal/parse"
+	"github.com/neur0map/prowl/internal/sourcefilter"
 
 	"github.com/neur0map/prowl/internal/boundedio"
 )
@@ -114,6 +117,7 @@ func classifyPinnedSourceCandidate(root *os.Root, rel string, entry fs.DirEntry)
 // extra ignore globs, and always skipping .prowl/, .git/, node_modules/.
 func walkFilesContext(ctx context.Context, root string, ignore []string, fn func(rel string, d fs.DirEntry) error) error {
 	gitignores := map[string][]string{"": loadGitignore(root)} // rel dir -> patterns
+	ancestors := loadAncestorGitignores(root)
 	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -130,7 +134,7 @@ func walkFilesContext(ctx context.Context, root string, ignore []string, fn func
 		}
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
-			if alwaysSkipDirs[d.Name()] || ignoredBy(gitignores, ignore, rel, true) {
+			if alwaysSkipDirs[d.Name()] || ignoredBy(gitignores, ancestors, ignore, rel, true) {
 				return filepath.SkipDir
 			}
 			if pats := loadGitignore(p); len(pats) > 0 {
@@ -138,7 +142,7 @@ func walkFilesContext(ctx context.Context, root string, ignore []string, fn func
 			}
 			return nil
 		}
-		if ignoredBy(gitignores, ignore, rel, false) {
+		if ignoredBy(gitignores, ancestors, ignore, rel, false) {
 			return nil
 		}
 		return fn(rel, d)
@@ -177,6 +181,7 @@ func walkSourceFilesCandidateLimitContext(ctx context.Context, root *os.Root, ig
 		return err
 	}
 	gitignores := map[string][]string{"": rootPatterns}
+	ancestors := loadAncestorGitignores(root.Name())
 	candidates := 0
 	var walkDirectory func(string) error
 	walkDirectory = func(relativeDirectory string) error {
@@ -203,7 +208,7 @@ func walkSourceFilesCandidateLimitContext(ctx context.Context, root *os.Root, ig
 					rel = relativeDirectory + "/" + rel
 				}
 				if entry.IsDir() {
-					if alwaysSkipDirs[entry.Name()] || ignoredBy(gitignores, ignore, rel, true) {
+					if alwaysSkipDirs[entry.Name()] || ignoredBy(gitignores, ancestors, ignore, rel, true) {
 						continue
 					}
 					patterns, err := loadPinnedGitignore(ctx, root, rel)
@@ -218,7 +223,7 @@ func walkSourceFilesCandidateLimitContext(ctx context.Context, root *os.Root, ig
 					}
 					continue
 				}
-				if ignoredBy(gitignores, ignore, rel, false) {
+				if ignoredBy(gitignores, ancestors, ignore, rel, false) {
 					continue
 				}
 				candidate, accepted, err := classifyPinnedSourceCandidate(root, rel, entry)
@@ -229,7 +234,7 @@ func walkSourceFilesCandidateLimitContext(ctx context.Context, root *os.Root, ig
 					continue
 				}
 				candidates++
-				if candidates > maxCandidates {
+				if maxCandidates > 0 && candidates > maxCandidates {
 					candidate.close()
 					return CandidateLimitError{Limit: maxCandidates}
 				}
@@ -254,8 +259,13 @@ func walkSourceFilesCandidateLimitContext(ctx context.Context, root *os.Root, ig
 // ancestor-directory .gitignore (each matched against the path relative to its
 // own directory, shallowest first so a deeper directory's rule wins) and finally
 // the extra ignore globs. A directory's own .gitignore never ignores itself.
-func ignoredBy(gitignores map[string][]string, ignore []string, rel string, isDir bool) bool {
+func ignoredBy(gitignores map[string][]string, ancestors []ancestorGitignore, ignore []string, rel string, isDir bool) bool {
 	ignored := false
+	for _, ancestor := range ancestors {
+		if v, m := matchAny(ancestor.patterns, ancestor.prefix+"/"+rel, isDir); m {
+			ignored = v
+		}
+	}
 	for _, a := range ancestorDirs(rel) {
 		pats, ok := gitignores[a]
 		if !ok {
@@ -273,6 +283,49 @@ func ignoredBy(gitignores map[string][]string, ignore []string, rel string, isDi
 		ignored = v
 	}
 	return ignored
+}
+
+// Ancestor rules keep their original scope, and stop at the nearest repository root.
+type ancestorGitignore struct {
+	prefix   string
+	patterns []string
+}
+
+func loadAncestorGitignores(root string) []ancestorGitignore {
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(root, ".git")); err == nil {
+		return nil
+	}
+	boundary := ""
+	for dir := filepath.Dir(root); ; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			boundary = dir
+			break
+		}
+		if filepath.Dir(dir) == dir {
+			return nil
+		}
+	}
+	var rules []ancestorGitignore
+	for dir := filepath.Dir(root); dir != root; dir = filepath.Dir(dir) {
+		rel, err := filepath.Rel(dir, root)
+		if err != nil {
+			return nil
+		}
+		if patterns := loadGitignore(dir); len(patterns) > 0 {
+			rules = append(rules, ancestorGitignore{prefix: filepath.ToSlash(rel), patterns: patterns})
+		}
+		if dir == boundary {
+			break
+		}
+	}
+	for i, j := 0, len(rules)-1; i < j; i, j = i+1, j-1 {
+		rules[i], rules[j] = rules[j], rules[i]
+	}
+	return rules
 }
 
 // ancestorDirs returns rel's ancestor directories from the root ("") down to its
@@ -294,8 +347,39 @@ func Walk(root string, ignore []string) ([]string, error) {
 
 // WalkContext is Walk with cancellation checks during directory traversal.
 func WalkContext(ctx context.Context, root string, ignore []string) ([]string, error) {
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("project root is not a directory")
+	}
+	pinned, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer pinned.Close()
+	pinnedInfo, err := pinned.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, pinnedInfo) {
+		return nil, ErrSourcesChanged
+	}
+	out, err := walkPinnedContext(ctx, pinned, ignore)
+	if err != nil {
+		return nil, err
+	}
+	current, err := os.Stat(root)
+	if err != nil || !os.SameFile(info, current) {
+		return nil, ErrSourcesChanged
+	}
+	return out, nil
+}
+
+func walkPinnedContext(ctx context.Context, root *os.Root, ignore []string) ([]string, error) {
 	var out []string
-	err := walkSourceFilesContext(ctx, root, ignore, func(rel string, _ fs.DirEntry, _ sourceCandidate) error {
+	err := walkSourceFilesCandidateLimitContext(ctx, root, ignore, 0, func(rel string, _ fs.DirEntry, _ sourceCandidate) error {
 		out = append(out, rel)
 		return nil
 	})
@@ -327,8 +411,9 @@ func SignatureWithOptionsContext(ctx context.Context, root string, opt Options) 
 // construct it. Publication validation uses Paths to reject an index walk that
 // transiently omitted a source present in the accepted pre-snapshot.
 type SourceSnapshot struct {
-	Signature uint64
-	Paths     []string
+	Signature    uint64
+	Paths        []string
+	RootIdentity os.FileInfo
 }
 
 // CandidateLimitError reports that a bounded source snapshot encountered more
@@ -379,50 +464,104 @@ func snapshotCandidateEntry(ctx context.Context, candidate sourceCandidate, rel 
 func sourceSnapshotWithOptionsInspectContext(ctx context.Context, root string, opt Options, maxCandidates int, inspect snapshotCandidateInspector) (SourceSnapshot, error) {
 	var entries []string
 	var paths []string
-	var pinned *os.Root
+	if err := ctx.Err(); err != nil {
+		return SourceSnapshot{}, err
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return SourceSnapshot{}, err
+	}
+	if !rootInfo.IsDir() {
+		return SourceSnapshot{}, fmt.Errorf("project root is not a directory")
+	}
+	pinned, err := os.OpenRoot(root)
+	if err != nil {
+		return SourceSnapshot{}, err
+	}
+	defer pinned.Close()
+	pinnedInfo, err := pinned.Stat(".")
+	if err != nil {
+		return SourceSnapshot{}, err
+	}
+	if !os.SameFile(rootInfo, pinnedInfo) || (opt.ExpectedRoot != nil && !os.SameFile(opt.ExpectedRoot, pinnedInfo)) {
+		return SourceSnapshot{}, ErrSourcesChanged
+	}
+	cppDatabase, err := cppcommands.ReadRoot(pinned)
+	if err != nil {
+		return SourceSnapshot{}, err
+	}
+	cppDB := cppcommands.ParseRoot(root, pinned, cppDatabase)
+	var probes []string
+	cppIncludes := make(map[string][]cppInclude)
 	inspectCandidate := func(rel string, d fs.DirEntry, candidate sourceCandidate) error {
 		entry, err := inspect(ctx, candidate, rel, d)
 		if err != nil {
 			return err
 		}
 		entries = append(entries, entry)
+		if len(cppDB) != 0 && parse.Detect(rel, nil) == "cpp" {
+			var data []byte
+			var readErr error
+			if candidate.file != nil {
+				_, readErr = candidate.file.Seek(0, io.SeekStart)
+				if readErr == nil {
+					data, readErr = io.ReadAll(candidate.file)
+				}
+			} else {
+				data, readErr = os.ReadFile(candidate.path)
+			}
+			if readErr != nil {
+				return readErr
+			}
+			includes, extractErr := snapshotCppIncludes.get(ctx, sourcefilter.Canonical(rel, data), extractCppIncludes)
+			if extractErr != nil {
+				return extractErr
+			}
+			if len(includes) > 0 {
+				includes = append([]cppInclude(nil), includes...)
+				conditions := cppcommands.CompactConditionSource(sourcefilter.Canonical(rel, data))
+				for i := range includes {
+					includes[i].conditionSource = conditions
+				}
+			}
+			cppIncludes[rel] = includes
+		}
 		paths = append(paths, rel)
 		return nil
 	}
-	var err error
-	if maxCandidates > 0 {
-		if err := ctx.Err(); err != nil {
-			return SourceSnapshot{}, err
-		}
-		var rootInfo fs.FileInfo
-		rootInfo, err = os.Lstat(root)
-		if err != nil {
-			return SourceSnapshot{}, err
-		}
-		if rootInfo.IsDir() {
-			pinned, err = os.OpenRoot(root)
-			if err != nil {
-				return SourceSnapshot{}, err
-			}
-			defer pinned.Close()
-			var pinnedInfo fs.FileInfo
-			pinnedInfo, err = pinned.Stat(".")
-			if err != nil {
-				return SourceSnapshot{}, err
-			}
-			if !os.SameFile(rootInfo, pinnedInfo) {
-				return SourceSnapshot{}, errors.New("source root changed while opening bounded snapshot")
-			}
-			err = walkSourceFilesCandidateLimitContext(ctx, pinned, opt.Ignore, maxCandidates, inspectCandidate)
-		}
-	} else {
-		err = walkSourceFilesContext(ctx, root, opt.Ignore, inspectCandidate)
+	if pinned != nil {
+		err = walkSourceFilesCandidateLimitContext(ctx, pinned, opt.Ignore, maxCandidates, inspectCandidate)
 	}
 	if err != nil {
 		return SourceSnapshot{}, err
 	}
+	probes, err = cppContextProbesRoot(ctx, root, pinned, cppDB, cppIncludes)
+	if err != nil {
+		return SourceSnapshot{}, err
+	}
+	currentRoot, err := os.Stat(root)
+	if err != nil || !os.SameFile(rootInfo, currentRoot) {
+		return SourceSnapshot{}, ErrSourcesChanged
+	}
 	sort.Strings(entries)
 	h := xxhash.New()
+	_, _ = h.WriteString("cpp-compile-commands\x00")
+	_, _ = h.Write(cppDatabase)
+	_, _ = h.WriteString("\n")
+	var responseFiles []string
+	for _, commands := range cppDB {
+		for _, command := range commands {
+			responseFiles = append(responseFiles, command.ResponseFiles...)
+		}
+	}
+	sort.Strings(responseFiles)
+	for _, responseFile := range responseFiles {
+		_, _ = h.WriteString("cpp-response-file\x00" + responseFile + "\n")
+	}
+	sort.Strings(probes)
+	for _, probe := range probes {
+		_, _ = h.WriteString("cpp-include-probe\x00" + probe + "\n")
+	}
 	languages := append([]string(nil), opt.Languages...)
 	for i := range languages {
 		languages[i] = strings.ToLower(strings.TrimSpace(languages[i]))
@@ -432,6 +571,20 @@ func sourceSnapshotWithOptionsInspectContext(ctx context.Context, root string, o
 	}
 	sort.Strings(languages)
 	_, _ = h.WriteString("languages\x00" + strings.Join(languages, ",") + "\n")
+	_, _ = h.WriteString("go-work-mode\x00" + goWorkspaceModeRoot(root, pinned) + "\n")
+	var flags string
+	var flagsKnown, flagsLoaded bool
+	sort.Strings(paths)
+	for _, rel := range paths {
+		if base := filepath.Base(rel); base == "go.mod" || base == "go.work" {
+			if !flagsLoaded {
+				flags, flagsKnown = effectiveGoFlagsRoot(ctx, root, pinned)
+				_, _ = fmt.Fprintf(h, "go-flags\x00%t\x00%s\n", flagsKnown, flags)
+				flagsLoaded = true
+			}
+			_, _ = fmt.Fprintf(h, "go-vendor\x00%s\x00%t\n", rel, goVendorPresent(pinned, filepath.Dir(rel), flags, flagsKnown))
+		}
+	}
 	for _, pattern := range opt.Ignore {
 		_, _ = h.WriteString("ignore\x00" + pattern + "\n")
 	}
@@ -442,8 +595,12 @@ func sourceSnapshotWithOptionsInspectContext(ctx context.Context, root string, o
 		_, _ = h.WriteString(e)
 		_, _ = h.WriteString("\n")
 	}
+	currentRoot, err = os.Stat(root)
+	if err != nil || !os.SameFile(rootInfo, currentRoot) {
+		return SourceSnapshot{}, ErrSourcesChanged
+	}
 	sort.Strings(paths)
-	return SourceSnapshot{Signature: h.Sum64(), Paths: paths}, nil
+	return SourceSnapshot{Signature: h.Sum64(), Paths: paths, RootIdentity: pinnedInfo}, nil
 }
 
 // SourceSnapshotWithOptionsLimitContext constructs a content-aware source
@@ -530,8 +687,8 @@ func parseGitignore(data []byte) []string {
 // whether any pattern matched at all (so callers can compose multiple gitignore
 // files, deeper-wins). Order matters: a later matching pattern overrides an
 // earlier one, and a leading "!" re-includes. A trailing "/" restricts a pattern
-// to directories. The supported subset is basename globs, anchored path globs
-// (no "**"), and bare directory names; negation lets a repo ignore a tree but
+// to directories. The supported subset is basename globs, rooted path globs,
+// recursive double-star segments, and bare directory names; negation lets a repo ignore a tree but
 // keep a subtree (e.g. `packages/*/*/` then `!packages/*/src/`).
 func matchAny(pats []string, rel string, isDir bool) (ignored, matched bool) {
 	base := filepath.Base(rel)
@@ -546,7 +703,7 @@ func matchAny(pats []string, rel string, isDir bool) (ignored, matched bool) {
 			p = p[1:]
 		}
 		dirOnly := strings.HasSuffix(p, "/")
-		p = strings.TrimSuffix(strings.TrimPrefix(p, "/"), "/")
+		p = strings.TrimSuffix(p, "/")
 		if p == "" || (dirOnly && !isDir) {
 			continue
 		}
@@ -562,7 +719,13 @@ func matchAny(pats []string, rel string, isDir bool) (ignored, matched bool) {
 // name matching any path segment); a pattern with a slash is anchored to the
 // project root and matched against the whole path.
 func matchPattern(p, base, rel string, segs []string) bool {
+	anchored := strings.HasPrefix(p, "/")
+	p = strings.TrimPrefix(p, "/")
 	if !strings.Contains(p, "/") {
+		if anchored {
+			ok, _ := filepath.Match(p, rel)
+			return ok
+		}
 		if ok, _ := filepath.Match(p, base); ok {
 			return true
 		}
@@ -573,6 +736,40 @@ func matchPattern(p, base, rel string, segs []string) bool {
 		}
 		return false
 	}
-	ok, _ := filepath.Match(p, rel)
-	return ok
+	if !strings.Contains("/"+p+"/", "/**/") {
+		ok, _ := filepath.Match(p, rel)
+		return ok
+	}
+	parts := strings.Split(p, "/")
+	// A double-star path segment spans zero or more whole directories.
+	// Memoization bounds patterns with repeated double-stars.
+	type state struct{ pattern, path int }
+	memo := make(map[state]bool)
+	seen := make(map[state]bool)
+	var match func(int, int) bool
+	match = func(i, j int) bool {
+		key := state{i, j}
+		if seen[key] {
+			return memo[key]
+		}
+		seen[key] = true
+		if i == len(parts) {
+			memo[key] = j == len(segs)
+			return memo[key]
+		}
+		if parts[i] == "**" {
+			if i == len(parts)-1 {
+				memo[key] = j < len(segs)
+				return memo[key]
+			}
+			memo[key] = match(i+1, j) || (j < len(segs) && match(i, j+1))
+			return memo[key]
+		}
+		if j < len(segs) {
+			ok, _ := filepath.Match(parts[i], segs[j])
+			memo[key] = ok && match(i+1, j+1)
+		}
+		return memo[key]
+	}
+	return match(0, 0)
 }

@@ -1,16 +1,20 @@
 package knowledge
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/neur0map/prowl/internal/boundedio"
 )
 
 // Proposal is a reviewable candidate durable-knowledge change.
@@ -29,18 +33,56 @@ type Proposal struct {
 
 // ReviewInbox manages filesystem proposals separately from accepted knowledge.
 type ReviewInbox struct {
-	Root       string
-	Repository *Repository
+	Root          string
+	Repository    *Repository
+	pinnedRoot    *os.Root
+	domainRoot    *os.Root
+	inboxBinding  string
+	bundleBinding string
 	// afterCanonicalWrite is a package-private fault-injection seam used to
 	// verify transactional rollback after the first canonical mutation.
 	afterCanonicalWrite func() error
 	// afterCanonicalWrites simulates a process interruption after all canonical
 	// files are durable but before the proposal audit is committed.
 	afterCanonicalWrites func()
+	proposalWriteStage   func(string) error
 }
 
 func NewReviewInbox(root string, repository *Repository) *ReviewInbox {
 	return &ReviewInbox{Root: root, Repository: repository}
+}
+
+// NewPinnedReviewInbox borrows root for the duration of all inbox operations.
+func NewPinnedReviewInbox(root *os.Root, repository *Repository, domain *os.Root) *ReviewInbox {
+	return &ReviewInbox{pinnedRoot: root, Repository: repository, domainRoot: domain}
+}
+
+// NewPinnedProjectReviewInbox verifies both directories still belong to domain after acquiring the workspace lock.
+func NewPinnedProjectReviewInbox(root *os.Root, repository *Repository, domain *os.Root, inboxPath, bundlePath string) (*ReviewInbox, error) {
+	validate := func(path string) bool {
+		clean := filepath.Clean(path)
+		return path != "" && clean != "." && !filepath.IsAbs(clean) && clean != ".." && !strings.HasPrefix(filepath.ToSlash(clean), "../")
+	}
+	if !validate(inboxPath) || !validate(bundlePath) {
+		return nil, errors.New("invalid knowledge directory binding")
+	}
+	return &ReviewInbox{pinnedRoot: root, Repository: repository, domainRoot: domain, inboxBinding: filepath.Clean(inboxPath), bundleBinding: filepath.Clean(bundlePath)}, nil
+}
+
+func (inbox *ReviewInbox) openRoot() (*os.Root, error) {
+	if inbox.pinnedRoot != nil {
+		return inbox.pinnedRoot.OpenRoot(".")
+	}
+	return os.OpenRoot(inbox.Root)
+}
+
+func (inbox *ReviewInbox) readRootFile(path string, limit int64) ([]byte, error) {
+	root, err := inbox.openRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	return readFileInRoot(root, path, limit)
 }
 
 // Propose validates and stores a candidate without changing accepted knowledge.
@@ -52,15 +94,52 @@ func (inbox *ReviewInbox) Propose(candidateFile, targetPath, author, sourceRoot 
 	if err != nil {
 		return nil, "", err
 	}
+	root, _ := os.OpenRoot(sourceRoot)
+	if root != nil {
+		defer root.Close()
+	}
+	return inbox.ProposeData(data, targetPath, author, root, resolve, now)
+}
+
+// ProposeData stores a validated candidate using pinned inbox and evidence roots.
+func (inbox *ReviewInbox) ProposeData(data []byte, targetPath, author string, sourceRoot *os.Root, resolve SymbolResolver, now time.Time) (*Proposal, string, error) {
+	return inbox.ProposeDataContext(context.Background(), data, targetPath, author, sourceRoot, resolve, now)
+}
+
+// ProposeDataContext permits cancellation while waiting for the transaction lock.
+func (inbox *ReviewInbox) ProposeDataContext(ctx context.Context, data []byte, targetPath, author string, sourceRoot *os.Root, resolve SymbolResolver, now time.Time) (result *Proposal, diff string, resultErr error) {
+	if inbox == nil || inbox.Repository == nil || inbox.Repository.Codec == nil {
+		return nil, "", fmt.Errorf("knowledge repository is required")
+	}
+	if int64(len(data)) > MaxDocumentBytes {
+		return nil, "", fmt.Errorf("knowledge candidate exceeds limit")
+	}
+	if inbox.pinnedRoot != nil {
+		unlock, err := inbox.lockPinnedTransaction(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		defer unlock()
+		defer func() {
+			if err := inbox.checkProjectBinding(); err != nil {
+				result = nil
+				diff = ""
+				resultErr = errors.Join(resultErr, err)
+			}
+		}()
+	}
 	_, clean, err := inbox.Repository.resolve(targetPath)
 	if err != nil {
 		return nil, "", err
+	}
+	if base := strings.ToLower(filepath.Base(clean)); base == "index.md" || base == "log.md" {
+		return nil, "", fmt.Errorf("knowledge target is reserved: %s", clean)
 	}
 	doc, err := inbox.Repository.Codec.Parse(clean, data)
 	if err != nil {
 		return nil, "", err
 	}
-	FillMissingAnchorHashes(doc, sourceRoot, resolve)
+	FillMissingAnchorHashesRoot(doc, sourceRoot, resolve)
 	normalized, err := inbox.Repository.Codec.Marshal(doc)
 	if err != nil {
 		return nil, "", err
@@ -77,37 +156,87 @@ func (inbox *ReviewInbox) Propose(candidateFile, targetPath, author, sourceRoot 
 	}
 	sum := sha256.Sum256(append(append([]byte(clean+"\x00"), normalized...), []byte(now.UTC().Format(time.RFC3339Nano))...))
 	id := hex.EncodeToString(sum[:])[:20]
-	dir := filepath.Join(inbox.Root, id)
-	if _, err := os.Stat(dir); err == nil {
-		return nil, "", fmt.Errorf("proposal already exists: %s", id)
-	} else if !os.IsNotExist(err) {
+	if inbox.pinnedRoot == nil {
+		if err := os.MkdirAll(inbox.Root, 0o755); err != nil {
+			return nil, "", err
+		}
+	}
+	root, err := inbox.openRoot()
+	if err != nil {
 		return nil, "", err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	defer root.Close()
+	if err := root.Mkdir(id, 0o755); err != nil {
+		if os.IsExist(err) {
+			return nil, "", fmt.Errorf("proposal already exists: %s", id)
+		}
 		return nil, "", err
 	}
-	candidatePath := filepath.Join(dir, "candidate.md")
+	proposalDirectory, err := root.OpenRoot(id)
+	if err != nil {
+		_ = root.Remove(id)
+		return nil, "", err
+	}
+	defer proposalDirectory.Close()
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		_ = proposalDirectory.Remove("candidate.md")
+		_ = proposalDirectory.Remove("proposal.json")
+		original, originalErr := proposalDirectory.Stat(".")
+		current, currentErr := root.Stat(id)
+		if originalErr == nil && currentErr == nil && os.SameFile(original, current) {
+			_ = root.Remove(id)
+		}
+	}()
+	candidatePath := filepath.ToSlash(filepath.Join(id, "candidate.md"))
 	proposal := &Proposal{
-		ID: id, Operation: operation, TargetPath: clean,
-		CandidatePath: filepath.ToSlash(filepath.Join(id, "candidate.md")),
-		BaseHash:      baseHash, Status: "proposed", Author: author, CreatedAt: now.UTC().Format(time.RFC3339),
+		ID: id, Operation: operation, TargetPath: clean, CandidatePath: candidatePath,
+		BaseHash: baseHash, Status: "proposed", Author: author, CreatedAt: now.UTC().Format(time.RFC3339),
 	}
-	if err := atomicWrite(candidatePath, normalized, 0o644); err != nil {
+	if inbox.proposalWriteStage != nil {
+		if err := inbox.proposalWriteStage("before-candidate"); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := atomicWriteInRoot(root, candidatePath, normalized, 0o644); err != nil {
 		return nil, "", err
+	}
+	if inbox.proposalWriteStage != nil {
+		if err := inbox.proposalWriteStage("before-metadata"); err != nil {
+			return nil, "", err
+		}
 	}
 	if err := inbox.writeProposal(proposal); err != nil {
-		_ = os.RemoveAll(dir)
 		return nil, "", err
 	}
+	if inbox.proposalWriteStage != nil {
+		if err := inbox.proposalWriteStage("after-metadata"); err != nil {
+			return nil, "", err
+		}
+	}
+	committed = true
 	return proposal, documentDiff(clean, old, normalized), nil
 }
 
 // List returns proposal metadata in creation/ID order.
 func (inbox *ReviewInbox) List() ([]Proposal, error) {
-	entries, err := os.ReadDir(inbox.Root)
+	root, err := inbox.openRoot()
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	entries, err := dir.ReadDir(-1)
+	_ = dir.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +266,7 @@ func (inbox *ReviewInbox) Diff(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	candidate, err := readRootFile(inbox.Root, proposal.CandidatePath, MaxDocumentBytes)
+	candidate, err := inbox.readRootFile(proposal.CandidatePath, MaxDocumentBytes)
 	if err != nil {
 		return "", err
 	}
@@ -156,7 +285,7 @@ func (inbox *ReviewInbox) accept(id string, now time.Time, decision *DecisionAud
 	if proposal.Status != "proposed" {
 		return nil, fmt.Errorf("proposal %s is %s", id, proposal.Status)
 	}
-	candidate, err := readRootFile(inbox.Root, proposal.CandidatePath, MaxDocumentBytes)
+	candidate, err := inbox.readRootFile(proposal.CandidatePath, MaxDocumentBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -248,10 +377,14 @@ func (inbox *ReviewInbox) reject(id string, now time.Time, decision *DecisionAud
 }
 
 func (inbox *ReviewInbox) load(id string) (*Proposal, error) {
+	return inbox.loadBounded(id, MaxDocumentBytes)
+}
+
+func (inbox *ReviewInbox) loadBounded(id string, limit int64) (*Proposal, error) {
 	if id == "" || filepath.Base(id) != id || strings.ContainsAny(id, `/\\`) {
 		return nil, fmt.Errorf("invalid proposal id %q", id)
 	}
-	data, err := readRootFile(inbox.Root, filepath.ToSlash(filepath.Join(id, "proposal.json")), MaxDocumentBytes)
+	data, err := inbox.readRootFile(filepath.ToSlash(filepath.Join(id, "proposal.json")), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +404,12 @@ func (inbox *ReviewInbox) writeProposal(proposal *Proposal) error {
 		return err
 	}
 	data = append(data, '\n')
-	return atomicWrite(filepath.Join(inbox.Root, proposal.ID, "proposal.json"), data, 0o644)
+	root, err := inbox.openRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return atomicWriteInRoot(root, filepath.ToSlash(filepath.Join(proposal.ID, "proposal.json")), data, 0o644)
 }
 
 func documentDiff(path string, old, candidate []byte) string {
@@ -302,14 +440,27 @@ type fileSnapshot struct {
 }
 
 func snapshotBundleFiles(repository *Repository, paths ...string) ([]fileSnapshot, error) {
-	root, err := os.OpenRoot(repository.Root)
+	root, err := repository.openRoot()
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
+	return snapshotBundleFilesRoot(repository, root, paths...)
+}
+
+func snapshotBundleFilesRoot(repository *Repository, root *os.Root, paths ...string) ([]fileSnapshot, error) {
 	out := make([]fileSnapshot, 0, len(paths))
 	for _, path := range paths {
-		data, err := repository.ReadBundleFile(path)
+		_, clean, err := repository.resolve(path)
+		if err != nil {
+			return nil, err
+		}
+		file, err := boundedio.OpenRegular(root, filepath.FromSlash(clean))
+		var data []byte
+		if err == nil {
+			data, err = readBoundedRegular(file, clean, MaxDocumentBytes)
+			_ = file.Close()
+		}
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
@@ -323,7 +474,7 @@ func snapshotBundleFiles(repository *Repository, paths ...string) ([]fileSnapsho
 }
 
 func restoreBundleSnapshots(repository *Repository, snapshots []fileSnapshot) error {
-	root, err := os.OpenRoot(repository.Root)
+	root, err := repository.openRoot()
 	if err != nil {
 		return err
 	}
@@ -341,4 +492,79 @@ func restoreBundleSnapshots(repository *Repository, snapshots []fileSnapshot) er
 		}
 	}
 	return errors.Join(restoreErrors...)
+}
+
+// ListContext reads a project inbox under the same lock as its writers.
+func (inbox *ReviewInbox) ListContext(ctx context.Context) ([]Proposal, error) {
+	if inbox.pinnedRoot == nil {
+		return inbox.List()
+	}
+	unlock, err := inbox.lockPinnedTransactionMode(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	proposals, err := inbox.listProjectContext(ctx, 1000)
+	if bindingErr := inbox.checkProjectBinding(); bindingErr != nil {
+		return nil, errors.Join(err, bindingErr)
+	}
+	return proposals, err
+}
+
+func (inbox *ReviewInbox) listProjectContext(ctx context.Context, maxEntries int) ([]Proposal, error) {
+	root, err := inbox.openRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	entries, err := dir.ReadDir(maxEntries + 1)
+	_ = dir.Close()
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if len(entries) > maxEntries {
+		return nil, fmt.Errorf("knowledge proposal inbox exceeds %d entries", maxEntries)
+	}
+	var proposals []Proposal
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		proposal, err := inbox.loadBounded(entry.Name(), 64*1024)
+		if err != nil {
+			return nil, err
+		}
+		proposals = append(proposals, *proposal)
+	}
+	sort.Slice(proposals, func(i, j int) bool {
+		if proposals[i].CreatedAt == proposals[j].CreatedAt {
+			return proposals[i].ID < proposals[j].ID
+		}
+		return proposals[i].CreatedAt < proposals[j].CreatedAt
+	})
+	return proposals, ctx.Err()
+}
+
+// DescribeContext reads a project proposal under the same lock as its writers.
+func (inbox *ReviewInbox) DescribeContext(ctx context.Context, id string) (ProposalState, error) {
+	if inbox.pinnedRoot == nil {
+		return inbox.Describe(id)
+	}
+	unlock, err := inbox.lockPinnedTransactionMode(ctx, true)
+	if err != nil {
+		return ProposalState{}, err
+	}
+	defer unlock()
+	state, err := inbox.Describe(id)
+	if bindingErr := inbox.checkProjectBinding(); bindingErr != nil {
+		return ProposalState{}, errors.Join(err, bindingErr)
+	}
+	return state, err
 }

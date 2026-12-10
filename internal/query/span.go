@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -85,7 +83,7 @@ func (q *Querier) Span(root, target string) ([]SymbolSpan, error) {
 
 	out := make([]SymbolSpan, 0, len(hits))
 	for _, h := range hits {
-		body, start, end, ok := readSpan(root, h)
+		body, start, end, ok := q.readSpan(root, h)
 		if !ok {
 			continue // a file removed since indexing is not a span
 		}
@@ -102,16 +100,8 @@ func (q *Querier) Span(root, target string) ([]SymbolSpan, error) {
 	return out, nil
 }
 
-// readSpan reads the current bytes occupying a symbol's line range from disk and
-// returns them normalised for hashing, plus the clamped 1-based range actually
-// covered. ok is false when the file cannot be read (deleted since indexing),
-// which is not a span. Clamping mirrors Definition: a range is pinned inside the
-// file's real bounds, and a QML component's placeholder 1-1 range means "the
-// whole file". Normalisation strips a trailing '\r' per line and rejoins with
-// '\n' so a CRLF-vs-LF re-save does not change the digest; nothing else is
-// altered, so an in-body whitespace edit still moves it.
-func readSpan(root string, h store.SymbolHit) (body []byte, start, end int, ok bool) {
-	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(h.File)))
+func (q *Querier) readSpan(root string, h store.SymbolHit) (body []byte, start, end int, ok bool) {
+	data, err := q.readIndexedFile(root, h.File)
 	if err != nil {
 		return nil, 0, 0, false
 	}
@@ -124,8 +114,8 @@ func readSpan(root string, h store.SymbolHit) (body []byte, start, end int, ok b
 	if start < 1 {
 		start = 1
 	}
-	if start > n {
-		start = n
+	if start > n || (start == n && lines[start-1] == "") {
+		return nil, 0, 0, false
 	}
 	if end < start {
 		end = start

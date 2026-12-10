@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/neur0map/prowl/internal/boundedio"
 )
 
 // PeekMaxLines bounds how many lines a single peek returns, mirroring
@@ -40,15 +43,27 @@ func PeekLines(root, rel string, start, end int) (Peek, error) {
 		return Peek{}, err
 	}
 	defer rooted.Close()
-	f, err := rooted.Open(clean)
+	f, err := boundedio.OpenRegular(rooted, clean)
 	if err != nil {
 		return Peek{}, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxPeekBytes))
+	data, err := io.ReadAll(io.LimitReader(f, maxPeekBytes+1))
 	if err != nil {
 		return Peek{}, err
 	}
+	byteLimited := len(data) > maxPeekBytes
+	if byteLimited {
+		data = data[:maxPeekBytes]
+		start := len(data) - 1
+		for start > 0 && !utf8.RuneStart(data[start]) && len(data)-start < utf8.UTFMax {
+			start--
+		}
+		if !utf8.FullRune(data[start:]) {
+			data = data[:start]
+		}
+	}
+	partialLine := byteLimited && len(data) > 0 && data[len(data)-1] != '\n'
 	lines := strings.Split(string(data), "\n")
 	// A trailing newline yields a final empty element; drop it so line counts
 	// match an editor's.
@@ -60,15 +75,19 @@ func PeekLines(root, rel string, start, end int) (Peek, error) {
 		start = 1
 	}
 	if start > total {
+		if byteLimited {
+			return Peek{}, fmt.Errorf("requested line is beyond the peek byte limit")
+		}
 		start = total
 	}
+	requestedBeyondPrefix := end <= 0 || end > total
 	if end <= 0 || end > total {
 		end = total
 	}
 	if end < start {
 		end = start
 	}
-	truncated := false
+	truncated := byteLimited && (requestedBeyondPrefix || (end == total && partialLine))
 	if end-start+1 > PeekMaxLines {
 		end = start + PeekMaxLines - 1
 		truncated = true
