@@ -6,9 +6,9 @@ own machine. Nothing here phones home; it is all local.
 
 ## What the number means
 
-Every time your agent calls a prowl tool, prowl records two things:
+For instrumented navigation queries, Prowl records:
 
-- **answer bytes**: the size of the JSON it returned.
+- **answer bytes**: the serialized result size used by the savings counter.
 - **baseline bytes**: the combined size of the files that answer pointed at, i.e.
   the files an agent would otherwise have opened and read to find the same thing.
 
@@ -38,8 +38,23 @@ The JSON `savings` block looks like:
 { "queries": 142, "answer_tokens": 6300, "saved_tokens": 2100000 }
 ```
 
-`queries` and `answer_tokens` are measured exactly; `saved_tokens` is the
-conservative estimate above.
+`queries` is a measured count. `answer_tokens` is derived from bytes, not an exact
+tokenizer count; `saved_tokens` is the conservative estimate above. These status
+counters are not a universal measurement of every command or transport.
+
+## Bound a complete reply
+
+For agent context, use `prowl context search "<question>" --response-bytes 8192`
+or `prowl batch --requests '<json>' --response-bytes 12000`. These limits cover
+the complete successful encoded reply, not just source excerpts. CLI bytes
+include the final newline; MCP budgets cover its result body, not JSON-RPC
+framing. Token budgets remain estimates.
+
+Packets disclose omissions and recoverable IDs. Tight replies reduce recovery
+bookkeeping before dropping more useful evidence. Batch requests share a budget
+and reference repeated evidence instead of duplicating it. See
+[context](CONTEXT.md) for the wire contract and
+[agent intelligence](AGENT_INTELLIGENCE.md) for output retention and model choices.
 
 ## Check it yourself, by hand
 

@@ -55,6 +55,10 @@ budgets, automatic memory, native OMP/Claude hooks, and optional static companio
 models. External generation/reranking helpers are explicit opt-ins; finding an
 installed agent does not invoke it. No gateway or background service is required.
 
+Knowledge learning starts automatically after normal workspace setup; there is
+no separate memory initialization. `prowl knowledge init` is only for an optional
+reviewed OKF bundle. See [knowledge](docs/KNOWLEDGE.md) for the distinction.
+
 ## Recovered intelligence work
 
 `consolidation/` retains additional implementations and language-analysis fixes

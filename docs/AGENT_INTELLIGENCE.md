@@ -45,6 +45,10 @@ MCP discovery should use the versioned packet contract instead.
 
 ## Automatic knowledge
 
+After normal `prowl init`, learning is enabled by default and creates its private
+storage lazily on ingestion. Do not run `prowl knowledge init` to enable it:
+that command only scaffolds the optional reviewed OKF bundle.
+
 Knowledge has two distinct purposes:
 
 - **Accepted project knowledge:** reviewed decisions and claims in canonical

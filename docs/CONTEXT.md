@@ -35,7 +35,11 @@ Retrieval combines:
 4. freshness, confidence, observed feedback, and diversity factors;
 5. evidence packing followed by complete encoded-response budgeting.
 
-When workspace AI is enabled and the configured local inferencer is reachable, CLI and MCP context services wire the existing provider-neutral rerank operation into candidate scoring. A missing, disabled, timed-out, malformed, or failing reranker leaves deterministic lexical/graph ordering unchanged.
+Generation and reranking helpers require an explicit provider configuration.
+Enabling workspace AI alone uses bundled static embeddings, not an installed
+agent or Ollama service. An explicitly configured helper may rerank CLI and MCP
+context candidates. Missing, timed-out, malformed, or failing rerankers preserve
+deterministic retrieval.
 
 Changed anchors lower stale accepted knowledge with an explicit warning.
 Stale automatic recipes are excluded by default. Private scoped observations and

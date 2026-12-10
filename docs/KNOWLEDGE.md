@@ -1,6 +1,45 @@
-# Durable knowledge and OKF
+# Automatic knowledge and reviewed OKF
 
-Prowl stores accepted project knowledge as portable Markdown under `.prowl/knowledge/`. SQLite is a derived search/index cache: deleting `.prowl/index.db` never deletes accepted concepts, decisions, claims, or playbooks.
+Prowl learns private project observations automatically after normal workspace
+setup with `prowl init`. There is no separate knowledge initialization step.
+Navigation queries retain source-backed recipes; native agent hooks can also
+capture corrections, observed outcomes, and session handoffs. Learning is enabled
+by default and creates its private storage on first ingestion.
+
+Knowledge has two separate layers:
+
+- **Automatic memory:** scoped observations under
+  `.prowl/knowledge/learned/`, ignored by Git. Use `prowl learn recall` and
+  `prowl learn handoff` to retrieve it. It is evidence, not accepted policy.
+- **Reviewed knowledge:** optional decisions, claims, and playbooks stored as
+  portable OKF Markdown elsewhere under `.prowl/knowledge/`. Promotion into
+  this layer requires review; automatic learning never accepts policy.
+
+SQLite is a derived search/index cache. Deleting `.prowl/index.db` does not
+delete either layer's canonical Markdown, but does discard index-only state such
+as retained tool-output artifacts.
+
+## Normal workflow: no knowledge init
+
+```bash
+prowl init --no-input --integrations none --ai-provider static
+prowl context search "request cancellation" --json
+prowl learn status --json
+prowl learn recall "request cancellation" --json
+```
+
+Repeat useful navigation naturally; recipes become eligible after repeated
+observations of the same current anchors. This verifies locations, not the
+semantic correctness of a claim. Expired, contested, superseded, and stale
+recipes are excluded by default. Hooks are optional integrations, not a
+requirement for learning from navigation queries.
+
+Set `PROWL_LEARNING=off` to disable ingestion and recall. Use
+`prowl learn forget <id>` for targeted deletion or
+`prowl learn forget --all --yes` for all automatic records in this project.
+Handoffs remain session-private; set `PROWL_SESSION_ID` consistently.
+See [agent intelligence](AGENT_INTELLIGENCE.md) for configuration, feedback,
+retention, privacy limits, native hooks, and recovery.
 
 ## Layout
 
@@ -8,9 +47,10 @@ Prowl stores accepted project knowledge as portable Markdown under `.prowl/knowl
 .prowl/
   config.toml       # trackable settings
   rules.toml        # trackable policy
-  knowledge/        # canonical OKF bundle; track this in Git
-    index.md
-    log.md
+  knowledge/        # canonical Markdown
+    learned/        # private automatic memory; ignored, never add to Git
+    index.md        # optional reviewed bundle index
+    log.md          # optional reviewed bundle decision log
   proposals/        # review inbox; optionally track this in Git
   index.db*         # derived and ignored
   cache/            # derived and ignored
@@ -19,12 +59,17 @@ Prowl stores accepted project knowledge as portable Markdown under `.prowl/knowl
 
 Older repositories may contain a broad `.prowl/` ignore. Prowl preserves that user-visible line and appends marker-owned negations so settings, knowledge, and proposals remain trackable. It never silently removes an unowned ignore rule.
 
-## Start a bundle
+## Optional: initialize a reviewed bundle
 
 ```bash
 prowl knowledge init
 prowl knowledge list
 ```
+
+This command creates the reviewed bundle scaffold, not the automatic memory
+engine. Run it only when you want to curate accepted project knowledge. The
+following OKF authoring, proposal, acceptance, and lint commands concern that
+reviewed layer; they are not prerequisites for automatic learning.
 
 A concept is an OKF v0.1 Markdown file:
 
@@ -146,4 +191,7 @@ lint pass.
 
 Opening an older on-disk index creates a self-contained SQLite backup using `VACUUM INTO` before applying the transactional migration. Future schema versions are refused without modification. `store.RestoreBackup` replaces a closed database and retains the previous database as `index.db.restore-previous` for reversal.
 
-These safeguards protect derived state. Canonical knowledge remains independently recoverable from `.prowl/knowledge/` and Git.
+These safeguards protect derived state. Reviewed knowledge remains recoverable
+from canonical Markdown and Git. Automatic memory is private canonical Markdown,
+not tracked project history; it requires its own backups if you want recovery
+beyond the current machine. Do not export or commit learned notes unintentionally.

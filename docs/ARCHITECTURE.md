@@ -31,7 +31,13 @@ internal/cli         indexing, read-only queries, status/doctor, review, update,
 internal/config      per-project config.toml / rules.toml and a global ~/.config/prowl-agent/config.toml that remembers the semantic tier and backend
 internal/workspace   .prowl/ workspace, global registry, gitignore wiring
 internal/embed       in-process static embedder: bundled model2vec model + WordPiece tokenizer (semantic search, no setup)
-internal/assist      optional Ollama / coding-agent inferencer (higher-quality embeddings, query rewrite, rerank)
+internal/assist      explicitly configured optional generation / rewrite / rerank helper; never replaces bundled source embeddings
+internal/learning    automatic private scoped observations, freshness, feedback, expiry, and handoffs
+internal/knowledge   canonical OKF Markdown and optional reviewed-policy proposals
+internal/context     hybrid recall, pinned evidence, shared batches, and complete-response budgets
+internal/artifact    scoped retained output and exact bounded recovery
+internal/traverse    bounded typed relationships and structural community orientation
+internal/companion   pinned optional static models, license gates, and local evaluation
 ```
 
 ## How it works
@@ -135,22 +141,26 @@ human evidence adjudication, and metric calculation as distinct boundaries.
 
 ## Semantic layer
 
-Semantic search is always on and needs no setup. `embed` runs a small,
-code-trained static model (model2vec `potion-code-16M`) that ships inside the
+Semantic search uses the bundled embedder by default and needs no model setup.
+`embed` runs the code-trained static model2vec `potion-code-16M` shipped inside the
 binary: it tokenizes with WordPiece, looks up a vector per token, takes a
 weighted mean, and normalizes -- no neural runtime, no daemon, no download. Those
 vectors live in `sqlite-vec` and power `similar_code` (vector nearest-neighbor
 fused with full-text search by reciprocal rank fusion). `smart_search` adds a
 query rewrite and a re-rank on top.
 
-`assist` is the optional upgrade. If a local Ollama embed model is present it is
-used instead (higher-quality embeddings, all-in-one embed/rewrite/rerank), and
-`init` can manage the Ollama lifecycle (reuse a service, install a user
-`ollama.service`, or spawn it, then warm the model). Failing that, a detected
-coding-agent CLI supplies the rewrite and re-rank step. If neither is present the
-built-in embedder still gives you vector search; only a total embedder failure
-falls back to plain full-text search. Any helper model only reorders or rewrites
--- it never invents results and is never exposed as its own tool.
+`assist` is an explicit opt-in for generation, query rewriting, and reranking.
+An installed Ollama service or agent CLI is never selected merely because it
+exists. Normal `init` selects the static backend; `--ai-provider ollama` or
+`--ai-provider agent` selects a helper deliberately. Source embeddings remain
+bundled Potion Code. A missing or failing helper preserves deterministic
+retrieval; an unavailable embedder leaves lexical and structural search.
+
+Optional static companion models can serve the knowledge-retrieval role without
+a daemon. Installation requires license approval and pinned content verification.
+Automatic knowledge needs no `knowledge init`: normal navigation learns private
+scoped observations lazily. Reviewed OKF policy remains a separate opt-in.
+See [knowledge](KNOWLEDGE.md) and [agent intelligence](AGENT_INTELLIGENCE.md).
 
 ## Development
 
