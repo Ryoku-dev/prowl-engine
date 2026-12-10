@@ -99,5 +99,7 @@ public ones to index and poke at:
 - https://github.com/end-4/dots-hyprland
 - https://github.com/noctalia-dev/noctalia-shell
 
-Clone one, run `prowl init`, point your agent at it, and watch the savings
-add up across projects in `prowl status`.
+Clone one and ask `prowl overview` or `prowl search "<question>"`; no `prowl init`
+is required. Point your agent at it and watch the savings add up across projects
+in `prowl status`. Per-worktree indexes also retain usage and tool outputs: do
+not delete their SQLite databases merely to reset derived source data.

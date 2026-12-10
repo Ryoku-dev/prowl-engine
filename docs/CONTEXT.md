@@ -1,14 +1,14 @@
 # Context packets and MCP v2
 
-Prowl builds one context packet contract for the CLI, MCP clients, and future human interfaces. Retrieval is local and deterministic by default; no model or provider is required.
+Prowl builds one context packet contract for the CLI, MCP clients, and future human interfaces. Retrieval is local and deterministic by default; no external model or provider is required. Recognized projects need no initialization; actual source requests lazily open and refresh only the current worktree's managed index.
 
 ## Context packet contract
 
 Use the CLI directly:
 
 ```bash
-prowl context search "how are authentication tokens validated?" --mode compact --budget-tokens 1800 --json
-prowl context get concept:authentication --mode standard --budget-tokens 1800 --json
+prowl context search "how are authentication tokens validated?" --mode compact --budget-tokens 1800
+prowl context get concept:authentication --mode standard --budget-tokens 1800
 ```
 
 A packet includes:
@@ -29,7 +29,7 @@ return an error. `full` requests still require an explicit evidence budget.
 
 Retrieval combines:
 
-1. derived FTS and model-keyed semantic recall over canonical knowledge;
+1. scoped FTS and model-keyed semantic recall over canonical brain notes and reviewed knowledge;
 2. lexical and bundled Potion source recall, with exact named definitions;
 3. capped one-hop typed relationship evidence in both directions;
 4. freshness, confidence, observed feedback, and diversity factors;
@@ -45,6 +45,22 @@ Changed anchors lower stale accepted knowledge with an explicit warning.
 Stale automatic recipes are excluded by default. Private scoped observations and
 reviewed policy are separate; see [agent intelligence](AGENT_INTELLIGENCE.md).
 
+Brain candidates retain globally qualified `brain:v1/<project>/<worktree>/<id>`
+references and their originating project, worktree, source revision, evidence,
+trust, and freshness. Default memory selection is the current worktree plus
+policy-eligible reusable observations; foreign project recall requires explicit
+selection. Session notes additionally require the exact current owner and a
+matching nonempty session, even under all-project selection. These filters apply
+before ranking and limits. A missing source root retains notes without claiming
+their evidence is currently verified.
+
+Recover selected memory with `prowl brain show '<ref>'`; follow its canonical
+hash, UTF-8 byte windows, omissions, and next offset rather than guessing local
+IDs. Qualified non-session references can recover notes outside the checkout;
+they do not grant session access. For cross-project commands and privacy controls,
+see [knowledge](KNOWLEDGE.md). `PROWL_LEARNING=off` excludes automatic candidates,
+not explicit durable notes or accepted policy.
+
 ## MCP surfaces
 
 `prowl serve` retains the historical surface by default:
@@ -54,6 +70,12 @@ prowl serve --mcp-surface legacy  # compatible legacy tools
 prowl serve --mcp-surface core    # focused code-intelligence and memory tools
 prowl serve --mcp-surface all     # legacy plus core
 ```
+
+Starting the server, advertising tools, and using memory-only tools do not index
+source, migrate a large legacy source database, load a model, or invoke a helper.
+The first code request lazily opens the real source services and refreshes the
+current project; subsequent source requests retain freshness checks and boundary
+errors. This applies to the legacy, core, and all discovery surfaces.
 
 The core tools are:
 
@@ -117,6 +139,13 @@ prowl capabilities get retrieve-context
 
 Search is deterministic weighted lexical matching over names, titles, descriptions, and triggers. Manifests declare tools, resources, outputs, privacy, read/write behavior, and version.
 
+Agent bootstrap uses `prowl agent boot` for bounded project/session routing,
+memory references, counts, and omissions, not a large startup knowledge dump.
+It does not start source indexing or a model. Discover workflow metadata first,
+fetch only a matching manifest, then request bounded evidence and selected detail.
+Unknown/home/root working directories report unattached and an explicit
+`prowl brain projects attach PATH` recipe rather than scanning the drive.
+
 ## Privacy-safe traces
 
 Context runs store only:
@@ -128,16 +157,16 @@ Context runs store only:
 - creation time and trace ID.
 
 Trace records never contain question text, source bodies, sampled replies, provider
-payloads, or secrets. Automatic learning is a separate, opt-out store of bounded
-private navigation recipes and observations; it is not a trace store. Aggregate
-traces are retained for 30 days. `exact_bytes` remains the exact evidence-field
-cost; `response_bytes` reports the complete encoded reply-body cost.
+payloads, or secrets. Automatic learning is a separate, opt-out global catalog of
+minimized, private, scoped navigation recipes and observations; it is not a trace
+or raw transcript store. Aggregate traces are retained for 30 days.
+`exact_bytes` remains the exact evidence-field cost; `response_bytes` reports
+the complete encoded reply-body cost.
 
 Inspect the safe projection with:
 
 ```bash
 prowl context traces --limit 20
-prowl context traces --limit 20 --json
 ```
 
 ## Deterministic retrieval evaluation

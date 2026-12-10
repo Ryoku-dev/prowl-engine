@@ -20,7 +20,7 @@ func TestTrackedRejectsCallWhenFreshnessFails(t *testing.T) {
 	sentinel := errors.New("refresh failed")
 	called := false
 	h := &handlers{beforeCall: func(context.Context) error { return sentinel }}
-	wrapped := tracked(h, func(context.Context, *sdk.CallToolRequest, struct{}) (*sdk.CallToolResult, struct{}, error) {
+	wrapped := tracked(h, func(*handlers, context.Context, *sdk.CallToolRequest, struct{}) (*sdk.CallToolResult, struct{}, error) {
 		called = true
 		return nil, struct{}{}, nil
 	})

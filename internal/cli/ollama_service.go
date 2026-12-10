@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -227,13 +228,22 @@ func ollamaEnvLines(environ []string) []string {
 }
 
 // spawnOllama starts `ollama serve` in its own session (so it outlives init),
-// logging to the project's .prowl/logs/ollama.log.
+// logging to the workspace's managed logs directory.
 func spawnOllama(root string) error {
-	logDir := filepath.Join(root, workspace.Dir, "logs")
-	if err := os.MkdirAll(logDir, 0o755); err != nil {
+	ws, err := workspace.LocateContext(context.Background(), root)
+	if errors.Is(err, workspace.ErrNotFound) {
+		// This helper is reached only by explicit reviewed init, which may be
+		// attaching a markerless folder before its settings are written.
+		ws, err = workspace.AttachContext(context.Background(), root)
+	}
+	if err != nil {
 		return err
 	}
-	logf, err := os.OpenFile(filepath.Join(logDir, "ollama.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logDir := ws.Logs
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return err
+	}
+	logf, err := os.OpenFile(filepath.Join(logDir, "ollama.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}

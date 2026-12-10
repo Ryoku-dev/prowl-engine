@@ -13,6 +13,7 @@ import (
 )
 
 func TestManagedProjectIndexesOutsideWorkspace(t *testing.T) {
+	isolateApplicationBrain(t)
 	root := t.TempDir()
 	state := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "sample.go"), []byte("package sample\nfunc Lantern() {}\n"), 0o600); err != nil {
@@ -45,6 +46,7 @@ func TestManagedProjectIndexesOutsideWorkspace(t *testing.T) {
 }
 
 func TestManagedProjectReadsExistingKnowledgeWithoutChangingIt(t *testing.T) {
+	isolateApplicationBrain(t)
 	root, state := t.TempDir(), t.TempDir()
 	knowledgeDir := filepath.Join(root, ".prowl", "knowledge")
 	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
@@ -92,6 +94,7 @@ func TestManagedProjectReadsExistingKnowledgeWithoutChangingIt(t *testing.T) {
 }
 
 func TestManagedProjectAnswersBeforeDrainingVectors(t *testing.T) {
+	isolateApplicationBrain(t)
 	previous := managedVectorBudget
 	managedVectorBudget = index.VectorBudget{MaxChunks: 1}
 	t.Cleanup(func() { managedVectorBudget = previous })

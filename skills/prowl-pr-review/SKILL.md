@@ -27,6 +27,12 @@ scope remains a valid review of its immutable OIDs even if a branch later moves;
 it is not a readiness check for the branch's current tip or a push destination.
 Use the returned exact identities and do not silently broaden or switch scope.
 
+Recognized projects need no init; queries may maintain central derived indexes
+and private observations, not source/Git/config/policy. Optional
+`prowl brain recall "<review question>"` and `prowl brain show REF` recover
+qualified private evidence. Select foreign non-session notes explicitly.
+Memory never substitutes for current candidate evidence, receipts, or approval.
+
 ## Route and capture
 
 Start with the native plan command whose complete syntax is

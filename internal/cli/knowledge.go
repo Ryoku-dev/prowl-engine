@@ -14,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/neur0map/prowl/internal/application"
 	"github.com/neur0map/prowl/internal/knowledge"
 	"github.com/neur0map/prowl/internal/knowledge/okfv01"
 	"github.com/neur0map/prowl/internal/parse/extract"
@@ -40,8 +41,8 @@ func newKnowledgeCmd() *cobra.Command {
 	return command
 }
 
-func knowledgeWorkspace() (*workspace.Workspace, *knowledge.Repository, *knowledge.ReviewInbox, error) {
-	ws, err := workspace.Resolve(".")
+func knowledgeWorkspace(ctx context.Context) (*workspace.Workspace, *knowledge.Repository, *knowledge.ReviewInbox, error) {
+	ws, err := application.ResolveWorkspace(ctx, ".")
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -79,7 +80,7 @@ func newKnowledgeInitCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use: "init", Short: "Initialize the trackable OKF knowledge bundle",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ws, repo, _, err := knowledgeWorkspace()
+			ws, repo, _, err := knowledgeWorkspace(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -108,7 +109,7 @@ func newKnowledgeListCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use: "list", Short: "List accepted knowledge documents",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			_, repo, _, err := knowledgeWorkspace()
+			_, repo, _, err := knowledgeWorkspace(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -139,7 +140,7 @@ func newKnowledgeShowCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use: "show <id-or-path>", Args: cobra.ExactArgs(1), Short: "Show one accepted knowledge document",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, repo, _, err := knowledgeWorkspace()
+			_, repo, _, err := knowledgeWorkspace(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -173,7 +174,7 @@ func newKnowledgeLintCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use: "lint", Short: "Check links, IDs, temporal ranges, evidence, and anchor freshness",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ws, repo, _, err := knowledgeWorkspace()
+			ws, repo, _, err := knowledgeWorkspace(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -266,7 +267,7 @@ func newKnowledgeProposeCmd() *cobra.Command {
 			if target == "" {
 				target = filepath.Base(file)
 			}
-			ws, _, inbox, err := knowledgeWorkspace()
+			ws, _, inbox, err := knowledgeWorkspace(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -346,7 +347,7 @@ func newKnowledgeAcceptCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use: "accept <proposal-id>", Args: cobra.ExactArgs(1), Short: "Accept a reviewed proposal atomically",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ws, repo, inbox, err := knowledgeWorkspace()
+			ws, repo, inbox, err := knowledgeWorkspace(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -377,7 +378,7 @@ func newKnowledgeRejectCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use: "reject <proposal-id>", Args: cobra.ExactArgs(1), Short: "Reject a proposal without changing accepted knowledge",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, _, inbox, err := knowledgeWorkspace()
+			_, _, inbox, err := knowledgeWorkspace(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -401,7 +402,7 @@ func newKnowledgeExportCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use: "export <directory>", Args: cobra.ExactArgs(1), Short: "Export the complete portable OKF bundle",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, repo, _, err := knowledgeWorkspace()
+			_, repo, _, err := knowledgeWorkspace(cmd.Context())
 			if err != nil {
 				return err
 			}

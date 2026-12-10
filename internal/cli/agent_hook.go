@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -22,6 +24,9 @@ type lifecycleInput struct {
 	Hook      string `json:"hook_event_name"`
 	Cwd       string `json:"cwd"`
 	Session   string `json:"session_id"`
+	EventID   string `json:"event_id"`
+	ToolUseID string `json:"tool_use_id"`
+	Timestamp string `json:"timestamp"`
 	Prompt    string `json:"prompt"`
 	Tool      string `json:"tool_name"`
 	ToolInput struct {
@@ -43,17 +48,24 @@ func newAgentHookCmd() *cobra.Command {
 			return nil
 		}
 		if input.Hook == "SessionStart" {
-			return json.NewEncoder(cmd.OutOrStdout()).Encode(advisoryResponse{HookSpecificOutput: advisoryHook{HookEventName: "SessionStart", AdditionalContext: "Prowl is the local code-intelligence sidecar: start with prowl agent boot for bounded discovery and project memory. Use context search for concepts, find/def for symbols, batch for related reads, traverse/orient for relationships, and learn recall for earlier lessons. Observations are not accepted policy. No gateway, model download, or external model is needed."}})
+			_ = json.NewEncoder(cmd.OutOrStdout()).Encode(advisoryResponse{HookSpecificOutput: advisoryHook{HookEventName: "SessionStart", AdditionalContext: "Prowl is the local code-intelligence sidecar: start with prowl agent boot for bounded zero-init discovery and project memory. Use context search for concepts, find/def for symbols, batch for related reads, traverse/orient for relationships, and brain recall for earlier lessons. Observations are not accepted policy. No gateway, model download, or external model is needed."}})
+			return nil
 		}
-		ws, err := application.ResolveWorkspace(cmd.Context(), input.Cwd)
+		ctx, cancel := context.WithTimeout(cmd.Context(), 500*time.Millisecond)
+		defer cancel()
+		b, err := application.OpenBrain(application.WithSession(ctx, input.Session), input.Cwd)
 		if err != nil {
 			return nil
 		}
-		engine, err := learning.ForWorkspace(ws)
-		if err != nil || !engine.Enabled() {
-			return nil
+		defer b.Close()
+		eventID := input.EventID
+		if eventID != "" {
+			eventID = hookDigest(input.Hook + "\x00" + input.Session + "\x00" + eventID)
 		}
-		event := learning.Event{Version: 1, Session: input.Session, Agent: "claude", Timestamp: time.Now().UTC().Format(time.RFC3339Nano)}
+		if eventID == "" && input.ToolUseID != "" {
+			eventID = hookDigest(input.Hook + "\x00" + input.Session + "\x00" + input.ToolUseID)
+		}
+		event := learning.Event{Version: 1, Session: input.Session, Agent: "claude", Timestamp: input.Timestamp, ProducerID: "claude-hook", Epoch: "v1", EventID: eventID}
 		switch input.Hook {
 		case "UserPromptSubmit":
 			match := explicitCorrection.FindStringSubmatch(input.Prompt)
@@ -91,14 +103,17 @@ func newAgentHookCmd() *cobra.Command {
 			event.Origin = "tool"
 			event.Topic = "tool:Bash:" + hookDigest(input.ToolInput.Command)
 			event.Command = "Bash"
-			event.Summary = boundedHookText(text, 600)
 			event.Outcome = "success"
 			if input.Hook == "PostToolUseFailure" || response.ExitCode != 0 {
 				event.Outcome = "failure"
 				event.ExitCode = 1
 			}
+			event.Summary = "Bash command observed " + event.Outcome
+			if os.Getenv("PROWL_CAPTURE_OUTPUT") == "1" && text != "" {
+				event.Summary = boundedHookText(text, 600)
+			}
 		case "Stop":
-			if input.LastAssistant == "" {
+			if os.Getenv("PROWL_CAPTURE_OUTPUT") != "1" || input.LastAssistant == "" {
 				return nil
 			}
 			event.Kind = "handoff"
@@ -108,7 +123,10 @@ func newAgentHookCmd() *cobra.Command {
 		default:
 			return nil
 		}
-		_, _ = engine.Ingest(cmd.Context(), event)
+		observation, err := brainObservation(b, event)
+		if err == nil {
+			_, _ = b.Catalog.Observe(application.WithSession(ctx, input.Session), observation)
+		}
 		return nil
 	}}
 }

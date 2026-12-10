@@ -10,6 +10,7 @@ import (
 
 	"charm.land/huh/v2"
 
+	"github.com/neur0map/prowl/internal/application"
 	"github.com/neur0map/prowl/internal/assist"
 	"github.com/neur0map/prowl/internal/config"
 	"github.com/neur0map/prowl/internal/embed"
@@ -43,7 +44,11 @@ func selectTier() string {
 func setupAI(ctx context.Context, out io.Writer, p config.ModelPreset, interactive bool) {
 	fmt.Fprintf(out, "AI tier %q: embeddings built in (%s), assist %s\n", p.Name, embed.ModelName, p.AssistModel)
 	oll := assist.NewOllama("", p.AssistModel)
-	root, _ := os.Getwd()
+	root, err := application.ResolvePath(ctx, ".")
+	if err != nil {
+		uiLog.Warnf("optional assist setup: %v", err)
+		return
+	}
 
 	// Ensure Ollama is installed before trying to start it.
 	if !oll.Available(ctx) {

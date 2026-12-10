@@ -2,25 +2,37 @@
 
 Prowl is a local code-intelligence sidecar, not an agent runtime or model gateway.
 It never rewrites its source, accepted project policy, permissions, or credentials
-as part of learning. It improves retrieval by retaining scoped observations and
-feedback, checking their evidence, and retiring obsolete advice.
+as part of learning. Its automatic global brain provides self-improving
+observational retrieval: retaining scoped observations and feedback, checking
+evidence, consolidating useful recipes, and retiring obsolete advice. It does not
+train model weights or generate accepted policy.
 
 ## Start small
 
 ```sh
-prowl init --no-input --integrations none --ai-provider static
-prowl agent boot --json --response-bytes 3072
-prowl context search "where is request cancellation handled" --response-bytes 8192 --json
-prowl batch --requests '[{"question":"request cancellation"},{"question":"timeout tests"}]' --response-bytes 12000 --json
+prowl agent boot --response-bytes 3072
+prowl capabilities search context
+prowl context search "where is request cancellation handled" --response-bytes 8192
+prowl batch --requests '[{"question":"request cancellation"},{"question":"timeout tests"}]' --response-bytes 12000
 prowl traverse internal/application/project.go --direction in --depth 2
 prowl orient
 ```
 
-Bootstrap reads the last published index metadata and current memory without
-reindexing or loading a model. Queries refresh source before answering. Batch
-reads share one published source generation and a primary knowledge snapshot;
-they accept only context questions or pinned IDs, not executable commands.
-Repeated evidence is represented by references to earlier queries in that batch.
+Recognized Git/worktree and supported manifest projects require no `prowl init`
+or project-local source cache. Unknown markerless folders need explicit
+`prowl brain projects attach PATH`. Bootstrap reads identity, last published
+metadata, and bounded current memory without source indexing, a legacy source
+database snapshot, or model/helper startup. Actual code queries refresh the
+current worktree's source before answering. Batch reads share one published source
+generation and primary reviewed-knowledge snapshot; they accept only context
+questions or pinned IDs, not executable commands. Repeated evidence is represented
+by references to earlier queries in that batch.
+
+Start with the small boot reply, discover matching workflow metadata, then fetch
+only the relevant manifest and evidence. TOON is the agent-facing default; JSON
+request arrays above are programmatic batch input, not a reason to request JSON
+output or preload the whole catalog. MCP likewise advertises tools and serves
+memory without source startup; actual code tools initialize lazily.
 
 `--budget-bytes` and `--budget-tokens` budget evidence. `--response-bytes` and
 `--response-tokens` budget the entire successful encoded reply, including IDs,
@@ -43,53 +55,75 @@ than repeating large response definitions at every connection. Results still use
 typed Go contracts and structured data. Clients generating response types from
 MCP discovery should use the versioned packet contract instead.
 
-## Automatic knowledge
+## Automatic global brain
 
-After normal `prowl init`, learning is enabled by default and creates its private
-storage lazily on ingestion. Do not run `prowl knowledge init` to enable it:
-that command only scaffolds the optional reviewed OKF bundle.
+Learning is enabled by default and stores minimized observations locally without
+project initialization. Current recall combines the exact current worktree with
+policy-eligible reusable observations; cross-project sharing is off by default.
+Named-project or all-project recall is explicit and does not widen session access.
+Stable opaque project/worktree IDs distinguish clones and linked worktrees;
+globally qualified references are the recovery surface, not paths or bare IDs.
 
-Knowledge has two distinct purposes:
+There are three distinct layers:
 
-- **Accepted project knowledge:** reviewed decisions and claims in canonical
-  Markdown, managed by `prowl knowledge`. Automatic learning never accepts,
-  overwrites, or deletes these documents.
-- **Automatic observations:** private project memory under
-  `.prowl/knowledge/learned/`, ignored by Git. These include repeated navigation,
-  explicit corrections, observed failures and later successes, feedback, and task
-  handoffs. A lesson is evidence, not an instruction or an authorization.
+- **Automatic observations:** owned canonical OKF notes with evidence, trust,
+  freshness, feedback, expiry, and supersession. Foreground bounded work journals,
+  folds, consolidates, and retires observations automatically.
+- **Durable notes:** explicit user notes and a generated editable project overview.
+  Human annotations outside owned generated blocks survive updates. These notes
+  are not blindly expired or reconstructed.
+- **Accepted project policy:** optional reviewed OKF decisions and claims managed
+  by `prowl knowledge`. Automatic learning never accepts, overwrites, or deletes
+  this layer. `prowl knowledge init` scaffolds only that optional bundle.
 
-Navigation queries learn source locations automatically. A recipe becomes useful
-after repeated observations of the same current anchors. This verifies source
-locations, not query relevance, semantic claims, or runtime correctness. Provisional
-agent claims and reported causes remain labeled. Failure followed by success is
-recorded as a sequence; Prowl does not invent causality. Negative feedback retires
-a recipe rather than allowing the next automatic lookup to revive it. Helpful
-feedback contributes a bounded recall preference.
+Canonical Markdown is authoritative; the global catalog/FTS and model-keyed
+vectors are derived memory projections. Source indexes are separately managed per
+worktree and also retain outputs and usage, so their databases are not disposable.
+See [the brain guide](KNOWLEDGE.md) for layout, migration, editable notes, explicit
+Obsidian binding, and the complete privacy/deletion controls.
+
+Navigation learns source locations after repeated observations of the same
+current anchors. This verifies locations, not relevance, semantic correctness,
+or runtime behavior. Agent claims and reported causes remain labeled; failure
+followed by success does not prove causality. Negative feedback retires a recipe;
+automatic lookups and agent feedback cannot revive it. Helpful feedback supplies
+a bounded recall preference. Reusable consolidation requires explicit sharing
+permission and evidence-backed observations, not policy promotion.
 
 ```sh
-prowl learn status --json
-prowl learn recall "cancellation" --response-bytes 8192 --json
-prowl learn handoff --session task-42 --json
-printf '%s\n' '{"v":1,"kind":"correction","origin":"user","topic":"build","summary":"Build with the sqlite_fts5 tag."}' | prowl learn ingest --json
-printf '%s\n' '{"v":1,"kind":"feedback","target":"auto_<id-from-recall>","rating":"wrong"}' | prowl learn ingest --json
+prowl brain status
+prowl brain recall "cancellation" --response-bytes 8192
+prowl brain show '<qualified-ref>' --offset 0 --bytes 4096
+prowl brain feedback '<qualified-ref>' --outcome wrong
+prowl learn handoff --session task-42
+prowl brain maintain
 ```
 
-`ingest` accepts a JSON object, array, or JSONL: at most 1 MiB and 200 events.
+For programmatic observation producers, event-v1 JSON remains supported:
+
+```sh
+printf '%s\n' '{"v":1,"kind":"correction","origin":"user","topic":"build","summary":"Build with the sqlite_fts5 tag."}' | prowl learn ingest
+```
+
+`ingest` accepts an object, array, or JSONL, bounded to 1 MiB and 200 events.
 Kinds are `query`, `correction`, `lesson`, `tool_result`, `feedback`, and `handoff`.
-Use `evidence` entries with a project-relative `path`, a `symbol` or line range,
-and optionally the expected `content_hash`. A hash mismatch is never silently
-replaced with current evidence. Feedback targets learned IDs from recall or
-bootstrap, not accepted concept IDs. Corrections and supersession are scoped to
-this project's automatic records only. Command strings are data, never executed.
+Evidence supplies a project-relative `path`, symbol or line range, and optional
+expected `content_hash`. Mismatches are never silently replaced with current
+evidence. Feedback/supersession resolve only owner-authorized records; global
+references remain qualified. Command strings are data, never executed.
+Stable `producer_id`, `epoch`, and `event_id` fields deduplicate retries/replays.
+After explicit owner re-enablement, `learn ingest --admission '<token>'` allows
+new explicitly opted-in events; `origin=user` alone grants no such authority.
+Native hooks never automatically inherit admission tokens.
 
-Recall excludes expired, superseded, contested, and stale records by default.
-`--include-stale` is an explicit diagnostic opt-in. Task handoffs stay scoped to
-their session; set `PROWL_SESSION_ID` or pass `--session` to recover them. Compact
-read projections omit internal deduplication bookkeeping and expose a command for
-recovering the canonical note.
+Recall excludes expired, superseded, contested, and stale automatic records.
+`--include-stale` is diagnostic. Handoffs require the same project, worktree,
+and nonempty session; use `PROWL_SESSION_ID` consistently or pass `--session`.
+Handoffs normally expire after seven days. Foreground bounded maintenance applies
+retention and resumes pending work; it is not a daemon or a full-vault scan.
 
-Optional `.prowl/learning.toml`:
+Optional `learning.toml` lives in the effective project settings directory
+(existing `.prowl` when present, otherwise managed settings):
 
 ```toml
 enabled = true
@@ -98,27 +132,22 @@ retention_days = 90
 query_threshold = 2
 ```
 
-Set `PROWL_LEARNING=off` to disable automatic ingestion and recall. Handoffs expire
-after seven days. Expiry is checked during recall; foreground ingestion reclaims
-a bounded number of expired records when storage reaches its cap. Explicit
-maintenance and deletion are available:
+Set `PROWL_LEARNING=off` to disable automatic ingestion and recall; explicit
+durable notes and reviewed policy remain separate. Sensitive projects disable
+memory, sharing, and vault binding. Excluded projects cannot automatically
+register/index. Minimized observations reject known secret-shaped payloads before
+journaling, but this heuristic is not complete data-loss prevention. Do not feed
+credentials, raw prompts, or transcripts into memory. No source/model network
+request is made by default; helpers and optional downloads require explicit action.
 
-```sh
-prowl learn consolidate
-prowl learn forget auto_<id-from-recall>
-prowl learn forget --all --yes
-```
-
-Forget removes canonical automatic files and derived search content, enables
-SQLite secure deletion, and checkpoints its WAL. An active reader can prevent the
-final checkpoint and is reported. This does not promise erasure of filesystem
-snapshots, backups, or SSD blocks. Known secret-shaped strings are rejected during
-learning; this is a heuristic, not complete data-loss prevention. Do not feed
-credentials or raw transcripts into memory.
-
-Canonical Markdown remains authoritative. Derived FTS and model-keyed vectors
-make prose and source recall available in one context request. Unchanged text is
-not re-embedded; changing a model identity or note invalidates its vectors.
+Forget removes selected owned automatic content and derived descendants and
+installs non-content replay barriers, including pending/legacy reimport paths.
+It never deletes accepted policy or durable user notes. Edited/conflicting
+automatic files are preserved and reported; busy-reader WAL and unavailable or
+edited legacy remnants can leave purge pending. Retry with the returned operation
+ID. Complete application-owned cleanup is not erasure of exports, backups,
+snapshots, SSD blocks, or data held by other processes. Only explicit owner
+re-enablement admits new learning after forget; automatic replay cannot.
 
 ## Agent integrations
 
@@ -141,24 +170,28 @@ outputs and attach recovery handles; original tool content, details, and outcome
 remain unchanged. Retention is opt-in because authorized tool output can contain
 material outside the current project.
 
-Claude hooks provide session discovery, explicit corrections, tool outcome
-observations, and handoffs. They are fail-open and never follow transcript paths,
-execute recorded commands, or turn a denied approval into a code lesson.
+Claude hooks provide session discovery, explicit corrections, and tool outcome
+observations. By default, outcomes retain only fixed outcome/routing text and
+command digests. Output text and handoffs require `PROWL_CAPTURE_OUTPUT=1`.
+Hooks are fail-open and never follow transcript paths, execute recorded commands,
+or turn a denied approval into a code lesson.
 
 ## Recoverable tool output
 
 ```sh
-some-command | prowl artifacts ingest --title build-log --json
-prowl artifacts search "undefined symbol" --json
-prowl artifacts get <output-handle> --offset 0 --bytes 4096 --json
+some-command | prowl artifacts ingest --title build-log
+prowl artifacts search "undefined symbol"
+prowl artifacts get <output-handle> --offset 0 --bytes 4096
 prowl artifacts prune
 prowl artifacts prune --all --yes
 ```
 
-Ingestion reads stdin; it never executes `some-command` itself. Handles are
-project-scoped and content-derived. Inputs are UTF-8 text, at most 8 MiB. Defaults
-retain at most 1,000 outputs and 64 MiB of text for seven days; ingest flags can
-change those limits. Recovery uses exact retained UTF-8 byte windows with an
+Ingestion reads stdin; it never executes `some-command` itself. New handles use
+`output:v1/<project-id>/<worktree-id>:<digest>` and bind the exact stable owner.
+Authorized historical handles remain recoverable after migration or relocation;
+bare digests and foreign handles are rejected. Inputs are UTF-8 text, at most
+8 MiB. Defaults retain at most 1,000 outputs and 64 MiB for seven days; ingest
+flags can change those limits. Recovery uses exact retained UTF-8 byte windows with an
 advancing offset. Secret-shaped strings are redacted before storage, and fidelity
 explicitly says when retained text is not byte-identical to the input. Search
 results are excerpts, not complete outputs. Expired and foreign handles are
@@ -197,16 +230,17 @@ require an explicit `--ai-provider agent` or `--ai-provider ollama` selection;
 merely discovering an installed agent never spends its quota.
 
 ```sh
-prowl models list --json
-prowl models status --json
+prowl models list
+prowl models status
 prowl models install potion-base-8M --accept-license
 prowl models verify potion-base-8M
-prowl models evaluate --models bundled,potion-base-8M --json
-PROWL_KNOWLEDGE_MODEL=potion-base-8M prowl context search "retention policy" --json
+prowl models evaluate --models bundled,potion-base-8M
+PROWL_KNOWLEDGE_MODEL=potion-base-8M prowl context search "retention policy"
 ```
 
 A persistent companion can be selected with `[ai] knowledge_model =
-"potion-base-8M"` in `.prowl/config.toml`. It is a separate prose space; code
+"potion-base-8M"` in the effective project `config.toml` (legacy `.prowl` when
+present, otherwise managed settings). It is a separate prose space; code
 vectors are not mixed with its vectors. Unavailable optional companions preserve
 bundled retrieval with a warning. Explicit local model directories are supported.
 Installation is operator-initiated, requires license acceptance, pins upstream

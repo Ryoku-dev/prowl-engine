@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createProwlMemory } from "../lib/prowl-memory.ts";
 
 // This extension keeps the routing rule close to the turn that needs it. OMP's
@@ -43,7 +43,10 @@ const SKILL_RULES: ReadonlyArray<{ name: string; matches: readonly RegExp[] }> =
   },
   {
     name: "prowl-durable-knowledge",
-    matches: [/\b(document|remember|record|capture)\b.{0,48}\b(decision|convention|trap|knowledge|why)\b/i],
+    matches: [
+      /\b(document|remember|record|capture)\b.{0,48}\b(decision|convention|trap|knowledge|why)\b/i,
+      /\b(recall|forget|correct|recover|feedback)\b.{0,48}\b(memory|lesson|handoff|brain|observation)\b/i,
+    ],
   },
   {
     name: "issue-resolution",
@@ -444,20 +447,26 @@ export function isBroadStructuralSearch(
 }
 
 export default function prowlRouting(pi: ExtensionAPI) {
-  let structuralTurn = false;
-  let advised = false;
+  const turns = new Map<string, { structural: boolean; advised: boolean }>();
+  const key = (ctx: ExtensionContext) =>
+    JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd]);
+  const reset = (_event: unknown, ctx: ExtensionContext) => { turns.delete(key(ctx)); };
+  pi.on("session_clear", reset);
+  pi.on("session_switch", reset);
+  pi.on("session_shutdown", reset);
   const memory = createProwlMemory(pi);
 
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.reason === "revive") return;
-    advised = false;
     const skills = relevantProwlSkills(event.prompt);
-    structuralTurn = skills.includes("code-search");
-    const discovery = await memory.before(event.prompt, ctx, structuralTurn);
+    const structural = skills.includes("code-search");
+    if (turns.size >= 128) turns.delete(turns.keys().next().value!);
+    turns.set(key(ctx), { structural, advised: false });
+    const discovery = await memory.before(event.prompt, ctx, structural);
     if (skills.length === 0 && !discovery) return;
 
     const skillList = skills.map((name) => `\`skill://${name}\``).join(", ");
-    const routing = structuralTurn ? ` ${ROUTING_REMINDER}` : "";
+    const routing = structural ? ` ${ROUTING_REMINDER}` : "";
     return {
       message: {
         customType: "prowl-skill-routing",
@@ -468,11 +477,12 @@ export default function prowlRouting(pi: ExtensionAPI) {
     };
   });
 
-  pi.on("tool_call", async (event) => {
-    if (!structuralTurn || advised) return;
+  pi.on("tool_call", async (event, ctx) => {
+    const turn = turns.get(key(ctx));
+    if (!turn?.structural || turn.advised) return;
     const input = event.input as Record<string, unknown>;
     if (!isBroadStructuralSearch(event.toolName, input)) return;
-    advised = true;
+    turn.advised = true;
     return {
       additionalContext:
         "This turn asks a structural repository question. " +

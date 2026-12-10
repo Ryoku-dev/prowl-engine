@@ -18,16 +18,7 @@ func (service *Service) knowledgeDocuments() ([]*knowledge.Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !service.IgnoreAutomatic {
-		return docs, nil
-	}
-	manual := make([]*knowledge.Document, 0, len(docs))
-	for _, doc := range docs {
-		if doc.Prowl.Source != "automatic" {
-			manual = append(manual, doc)
-		}
-	}
-	return manual, nil
+	return service.reviewedDocuments(docs), nil
 }
 
 // Batch holds one published source generation and one primary knowledge snapshot.
@@ -36,7 +27,9 @@ func (service *Service) Batch(ctx context.Context, requests []Request) ([]Packet
 	if len(requests) < 1 || len(requests) > 16 {
 		return nil, fmt.Errorf("batch requires 1 to 16 context requests")
 	}
+	requests = append([]Request(nil), requests...)
 	for i := range requests {
+		requests[i].Context = service.requestContext(ctx, requests[i])
 		if err := requests[i].Validate(); err != nil {
 			return nil, fmt.Errorf("query %d: %w", i+1, err)
 		}
@@ -67,6 +60,10 @@ func (service *Service) Batch(ctx context.Context, requests []Request) ([]Packet
 		}
 	}
 	pinned := service.Pinned()
+	pinned.brainSnapshot, err = service.snapshotBrain(ctx, requests)
+	if err != nil {
+		return nil, err
+	}
 	pinned.RequirePublished = false
 	pinned.knowledgeSnapshot, err = service.knowledgeDocuments()
 	if err != nil {
@@ -84,9 +81,9 @@ func (service *Service) Batch(ctx context.Context, requests []Request) ([]Packet
 		}
 		var packet Packet
 		if len(request.IDs) > 0 {
-			packet, err = pinned.Get(request)
+			packet, err = pinned.GetContext(request.Context, request)
 		} else {
-			packet, err = pinned.Search(request)
+			packet, err = pinned.SearchContext(request.Context, request)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("query %d: %w", i+1, err)

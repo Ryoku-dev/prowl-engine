@@ -2,9 +2,9 @@ name: inspect-structure
 title: Inspect code structure and impact
 description: Find symbols, relations, entrypoints, tests, clusters, and change blast radius.
 triggers: [find symbol, analyze dependency, review impact, locate tests]
-requires: [workspace index]
+requires: [recognized or explicitly attached project]
 outputs: [symbols, cited relations, impact summary]
-privacy: local-only
+privacy: local derived indexes/private observations; no source or Git mutation
 read_only: true
 version: "1"
 prompts: [review-change, prepare-implementation]

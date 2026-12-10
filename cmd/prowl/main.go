@@ -43,13 +43,13 @@ func newRootCommand(version, commit, managedBy string) *cobra.Command {
 questions about it from a cited index, over the CLI, MCP, and LSP.
 
 Agent quickstart (TOON output is token-lean; add --json for machine parsing):
-  prowl init                                      index and configure the current project
-  prowl agent boot                                discover capabilities and scoped memory
+  prowl agent boot                                zero-init capabilities and scoped memory; no indexing
+  prowl brain status                              inspect automatic memory and privacy controls
   prowl git status                                inspect repository-wide Git state without indexing
   prowl git preflight --help                       check exact commit/publication candidates; no writes
   prowl context search "<question>"                retrieve code and knowledge within a wire budget
   prowl batch --requests '<json>'                  share one budget across related read-only queries
-  prowl learn recall "<question>"                  recover earlier observations and lessons
+  prowl brain recall "<question>"                  recover scoped observations and durable notes
   prowl traverse <path>                            follow typed, bounded static relationships
   prowl orient                                    find structural communities and entry files
   prowl overview                                  map the repo (languages, subsystems, entrypoints)
@@ -59,6 +59,10 @@ Agent quickstart (TOON output is token-lean; add --json for machine parsing):
   prowl impact <path>                             what breaks if you change a file
   prowl capabilities search "<intent>"            find the right command by intent
   prowl review plan                               capture and partition the current change
+
+Recognized projects work immediately; code queries lazily build their managed index.
+Unknown folders require 'prowl brain projects attach PATH'. Optional reviewed setup:
+  prowl init                                      configure integrations and reviewed project knowledge
 
 Every command accepts --format {toon,json,human,markdown} and --json.`,
 		SilenceUsage:  true,

@@ -15,6 +15,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/neur0map/prowl/internal/assist"
+	"github.com/neur0map/prowl/internal/brain"
 	"github.com/neur0map/prowl/internal/capability"
 	"github.com/neur0map/prowl/internal/config"
 	contextpacket "github.com/neur0map/prowl/internal/context"
@@ -86,6 +87,8 @@ type Project struct {
 	Query          *query.Querier
 	Context        *contextpacket.Service
 	Knowledge      *knowledge.Repository
+	Brain          *brain.Catalog
+	Owner          brain.Owner
 	Review         *review.Service
 	Inferencer     assist.Inferencer
 	ReadGuard      store.ReadGuard
@@ -149,11 +152,7 @@ func resolveStart(ctx context.Context, start string) string {
 // configuration, refreshes stale structural data, and assembles shared services.
 func OpenProject(ctx context.Context, start string, opts Options) (*Project, error) {
 	start = resolveStart(ctx, start)
-	project, err := assembleProject(ctx, start, opts, func(_ context.Context, start string) (*workspace.Workspace, error) {
-		return workspace.Resolve(start)
-	}, func(_ context.Context, path string) (config.Config, error) {
-		return config.Load(path)
-	}, func(_ context.Context, path string) (*store.Store, error) {
+	project, err := assembleProject(ctx, start, opts, workspace.ResolveContext, config.LoadContext, func(_ context.Context, path string) (*store.Store, error) {
 		return store.Open(path)
 	})
 	if err != nil {
@@ -185,11 +184,19 @@ func assembleProject(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	rootIdentity, err := os.Stat(state.Root)
+	if err != nil {
+		return nil, err
+	}
 	database, err := openStore(ctx, state.DB)
 	if err != nil {
 		return nil, err
 	}
+	var memory *brain.Catalog
 	fail := func(err error) (*Project, error) {
+		if memory != nil {
+			err = errors.Join(err, memory.Close())
+		}
 		return nil, errors.Join(err, database.Close())
 	}
 	cfg, err := loadConfig(ctx, state.Path)
@@ -198,6 +205,14 @@ func assembleProject(
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(err)
+	}
+	cfg.Ignore, err = runtimeIgnores(state, cfg.Ignore, opts.ReviewStateRoot)
+	if err != nil {
+		return fail(err)
+	}
+	memory, err = openBrainCatalog(ctx)
+	if err != nil {
+		return fail(fmt.Errorf("open project brain: %w", err))
 	}
 
 	var inferencer assist.Inferencer
@@ -214,10 +229,17 @@ func assembleProject(
 	if inferencer != nil {
 		querier = query.NewWithAssist(database, inferencer)
 	}
-	readGuard := generationReadGuard(filepath.Join(state.Derived, "index-refresh.lock"))
+	readGuard := sourceReadGuard(state.Root, rootIdentity, generationReadGuard(filepath.Join(state.Derived, "index-refresh.lock")))
 	querier.RequirePublishedGeneration().WithReadGuard(readGuard)
 	contextService := &contextpacket.Service{Store: database, Knowledge: knowledgeRepo, Root: state.Root, Tracer: contextpacket.StoreTracer{Store: database}, RequirePublished: true, ReadGuard: readGuard}
-	configureContextMemory(ctx, state, cfg, contextService, inferencer, opts.EnableAI)
+	if err := configureContextMemory(ctx, state, cfg, contextService, memory, inferencer, opts.EnableAI); err != nil {
+		return fail(fmt.Errorf("load learning config: %w", err))
+	}
+	if !contextService.IgnoreAutomatic {
+		if err := importLegacyMemory(ctx, state, memory); err != nil {
+			return fail(fmt.Errorf("import legacy automatic memory: %w", err))
+		}
+	}
 	helper := inferencer
 	if composite, ok := inferencer.(assist.Composite); ok {
 		helper = composite.Assist
@@ -240,11 +262,14 @@ func assembleProject(
 		Query:          querier,
 		Context:        contextService,
 		Knowledge:      knowledgeRepo,
+		Brain:          memory,
+		Owner:          brainOwner(state),
 		Inferencer:     inferencer,
 		ReadGuard:      readGuard,
+		rootIdentity:   rootIdentity,
 		refreshGate:    make(chan struct{}, 1),
 		vectorProgress: opts.VectorProgress,
-		vectorBudget:   opts.VectorBudget,
+		vectorBudget:   boundedVectorBudget(opts.VectorBudget),
 	}
 	project.Review = review.NewService(review.ServiceOptions{
 		Root:            state.Root,
@@ -279,14 +304,14 @@ func (p *Project) Refresh(ctx context.Context) (RefreshResult, error) {
 	return p.refreshWithProgress(ctx, nil)
 }
 
-// Embedding is never rationed. It runs in-process against the bundled code
-// embedder at roughly 650 chunks/second, so a repository's whole backlog is
-// seconds to a minute of local CPU -- there is nothing to ration. This used to be
-// capped per invocation because embeddings could be routed to a remote Ollama
-// model at ~47 chunks/second, where a full build took tens of minutes; that path
-// is gone. A binary upgrade re-chunks every file and so invalidates every vector,
-// and draining here is what keeps semantic search whole immediately afterwards
-// instead of creeping back a couple of seconds per command.
+// boundedVectorBudget makes implicit source embedding incremental. Explicit
+// BuildSemanticIndex remains the opt-in operation that drains the backlog.
+func boundedVectorBudget(budget index.VectorBudget) index.VectorBudget {
+	if budget.MaxChunks <= 0 && budget.MaxDuration <= 0 {
+		return index.VectorBudget{MaxChunks: 256, MaxDuration: 500 * time.Millisecond}
+	}
+	return budget
+}
 
 // withRefreshLock serializes derived-index mutation against other goroutines in
 // this process and other prowl processes on the same project.
@@ -383,7 +408,7 @@ func (p *Project) refresh(ctx context.Context, report index.ProgressReporter, bu
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	opt := index.Options{Ignore: p.Config.Ignore, Languages: p.Config.Languages}
+	opt := index.Options{Ignore: p.Config.Ignore, Languages: p.Config.Languages, ExpectedRoot: p.RootIdentity()}
 	preSnapshot, err := index.SourceSnapshotWithOptionsContext(ctx, p.Workspace.Root, opt)
 	if err != nil {
 		return result, err
@@ -484,14 +509,10 @@ func (p *Project) BuildSemanticIndex(ctx context.Context, progress func(index.Ve
 	return result, lockErr
 }
 
-// ensureFresh brings the derived index up to date before any query is served. A
-// stale structural index is reindexed and the embedding backlog is then drained,
-// so a prowl upgrade heals itself on the next command: a new binary revision
-// forces a full re-parse, which re-chunks every file and thereby invalidates
-// every vector, and semantic search is whole again when the command answers
-// rather than creeping back over hundreds of invocations.
+// ensureFresh repairs structural state and makes a bounded, resumable embedding
+// pass before serving queries. Lexical queries do not wait for the full backlog.
 func (p *Project) ensureFresh(ctx context.Context) (RefreshResult, error) {
-	opt := index.Options{Ignore: p.Config.Ignore, Languages: p.Config.Languages}
+	opt := index.Options{Ignore: p.Config.Ignore, Languages: p.Config.Languages, ExpectedRoot: p.RootIdentity()}
 	snapshot, sigErr := index.SourceSnapshotWithOptionsContext(ctx, p.Workspace.Root, opt)
 	sig := snapshot.Signature
 	if sigErr != nil && ctx.Err() != nil {
@@ -520,6 +541,9 @@ func (p *Project) Close() error {
 		if p.Store != nil {
 			p.closeErr = errors.Join(p.closeErr, p.Store.Close())
 		}
+		if p.Brain != nil {
+			p.closeErr = errors.Join(p.closeErr, p.Brain.Close())
+		}
 	})
 	return p.closeErr
 }
@@ -538,5 +562,20 @@ func generationReadGuard(path string) store.ReadGuard {
 			return nil, errors.New("project generation read lock was not acquired")
 		}
 		return func() { _ = fileLock.Unlock() }, nil
+	}
+}
+
+func sourceReadGuard(root string, identity os.FileInfo, generation store.ReadGuard) store.ReadGuard {
+	return func(ctx context.Context) (func(), error) {
+		release, err := generation(ctx)
+		if err != nil {
+			return nil, err
+		}
+		current, err := os.Stat(root)
+		if err != nil || !os.SameFile(identity, current) {
+			release()
+			return nil, errors.Join(index.ErrSourcesChanged, err)
+		}
+		return release, nil
 	}
 }

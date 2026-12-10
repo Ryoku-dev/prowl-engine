@@ -2,10 +2,12 @@ package cli
 
 import (
 	"context"
-	"os"
+	"crypto/rand"
+	"encoding/hex"
 	"reflect"
 	"time"
 
+	"github.com/neur0map/prowl/internal/application"
 	"github.com/neur0map/prowl/internal/learning"
 	"github.com/neur0map/prowl/internal/workspace"
 )
@@ -53,11 +55,20 @@ func observeNavigation(ctx context.Context, ws *workspace.Workspace, question st
 	if len(evidence) == 0 {
 		return
 	}
-	engine, err := learning.ForWorkspace(ws)
-	if err != nil || !engine.Enabled() {
-		return
-	}
 	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	_, _ = engine.ObserveQuery(ctx, os.Getenv("PROWL_SESSION_ID"), question, evidence)
+	b, err := application.OpenBrain(application.WithRoot(ctx, ws.Root), ".")
+	if err != nil {
+		return
+	}
+	defer b.Close()
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return
+	}
+	event := learning.Event{Version: 1, Kind: "query", Origin: "navigation", Query: question, Evidence: evidence, Session: application.SessionID(ctx), ProducerID: "cli-navigation", Epoch: "v1", EventID: hex.EncodeToString(id[:])}
+	observation, err := brainObservation(b, event)
+	if err == nil {
+		_, _ = b.Catalog.Observe(ctx, observation)
+	}
 }

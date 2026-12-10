@@ -1,63 +1,293 @@
-# Automatic knowledge and reviewed OKF
+# Global brain, durable notes, and reviewed OKF
 
-Prowl learns private project observations automatically after normal workspace
-setup with `prowl init`. There is no separate knowledge initialization step.
-Navigation queries retain source-backed recipes; native agent hooks can also
-capture corrections, observed outcomes, and session handoffs. Learning is enabled
-by default and creates its private storage on first ingestion.
+Prowl automatically discovers Git repositories, supported linked worktrees, and
+recognized manifest projects. Run a query; neither `prowl init` nor
+`prowl knowledge init` is required, and no project-local `.prowl` source cache is
+created. Unknown markerless folders require explicit attachment:
 
-Knowledge has two separate layers:
-
-- **Automatic memory:** scoped observations under
-  `.prowl/knowledge/learned/`, ignored by Git. Use `prowl learn recall` and
-  `prowl learn handoff` to retrieve it. It is evidence, not accepted policy.
-- **Reviewed knowledge:** optional decisions, claims, and playbooks stored as
-  portable OKF Markdown elsewhere under `.prowl/knowledge/`. Promotion into
-  this layer requires review; automatic learning never accepts policy.
-
-SQLite is a derived search/index cache. Deleting `.prowl/index.db` does not
-delete either layer's canonical Markdown, but does discard index-only state such
-as retained tool-output artifacts.
-
-## Normal workflow: no knowledge init
-
-```bash
-prowl init --no-input --integrations none --ai-provider static
-prowl context search "request cancellation" --json
-prowl learn status --json
-prowl learn recall "request cancellation" --json
+```sh
+cd /path/to/project
+prowl agent boot
+prowl context search "request cancellation"
+prowl brain status
+prowl brain recall "request cancellation"
+# Only for an otherwise unrecognized folder:
+prowl brain projects attach /path/to/folder
 ```
 
-Repeat useful navigation naturally; recipes become eligible after repeated
-observations of the same current anchors. This verifies locations, not the
-semantic correctness of a claim. Expired, contested, superseded, and stale
-recipes are excluded by default. Hooks are optional integrations, not a
-requirement for learning from navigation queries.
+Bootstrap and memory-only operations resolve identity and memory without source
+indexing, a large legacy source database migration, model loading, or helpers.
+The first code request indexes only the current recognized project; subsequent
+code queries refresh changed source. Home, filesystem, mount, and brain-storage
+roots are not implicitly projects. No drive or whole-vault scan runs.
 
-Set `PROWL_LEARNING=off` to disable ingestion and recall. Use
-`prowl learn forget <id>` for targeted deletion or
-`prowl learn forget --all --yes` for all automatic records in this project.
-Handoffs remain session-private; set `PROWL_SESSION_ID` consistently.
-See [agent intelligence](AGENT_INTELLIGENCE.md) for configuration, feedback,
-retention, privacy limits, native hooks, and recovery.
+The brain provides **self-improving observational retrieval**, not model-weight
+training, autonomous source edits, accepted policy generation, or authorization
+to run commands. Navigation learns source-backed locations; optional native agent
+hooks add minimized corrections, outcomes, feedback, and session handoffs.
 
-## Layout
+## Three distinct layers
+
+- **Automatic observations:** private, owned OKF Markdown with source provenance,
+  trust, freshness, expiry, feedback, and supersession. Bounded foreground work
+  journals and folds events, consolidates eligible evidence, and retires old or
+  contested observations.
+- **Durable notes:** explicit user notes and the generated editable
+  `project-overview.md`. Updates replace only the owned generated block,
+  preserving human body/frontmatter outside it. Durable notes are not blindly
+  expired, forgotten, or reconstructed by automatic learning.
+- **Reviewed project knowledge:** optional accepted decisions, claims, and
+  playbooks managed by `prowl knowledge`. Review is required; automatic learning
+  never accepts, overwrites, or deletes project policy.
+
+Canonical OKF Markdown is authoritative. Global FTS and model-keyed vectors are
+search projections, not the notebook. Human edits to automatic generated notes
+are preserved and reported as conflicts, not overwritten or served as old cached
+text. Put lasting annotations in durable notes rather than generated observations.
+
+```sh
+printf '%s\n' 'Keep cancellation tied to the request context.' |
+  prowl brain note put notes/cancellation.md --title "Cancellation"
+prowl brain maintain
+```
+
+The overview links scoped notes with trust, freshness, and origin information; it
+is editable continuity, not accepted policy or proof that a claim is correct.
+Maintenance is bounded and may report more work; repeat it to continue rather
+than expecting one unlimited scan.
+
+## Managed storage and identities
+
+The private brain home is `PROWL_BRAIN_HOME`, otherwise
+`$XDG_DATA_HOME/prowl-agent/brain`, falling back to
+`~/.local/share/prowl-agent/brain`. Managed directories/files use 0700/0600.
 
 ```text
-.prowl/
-  config.toml       # trackable settings
-  rules.toml        # trackable policy
-  knowledge/        # canonical Markdown
-    learned/        # private automatic memory; ignored, never add to Git
-    index.md        # optional reviewed bundle index
-    log.md          # optional reviewed bundle decision log
-  proposals/        # review inbox; optionally track this in Git
-  index.db*         # derived and ignored
-  cache/            # derived and ignored
-  logs/             # derived and ignored
+<brain-home>/
+  brain.db                                      # global registry, memory, minimized events
+  indexes/<project-id>/<worktree-id>/
+    index.db                                    # source index AND retained outputs/usage
+    cache/
+    logs/
+  projects/<project-id>/
+    settings/                                   # effective config/rules/learning.toml
+    knowledge/                                  # optional reviewed OKF
+    proposals/                                  # optional review inbox
+  notes/projects/<project-id>/worktrees/<worktree-id>/
+    learned/                                    # owned automatic OKF notes
+    project-overview.md                          # durable editable overview
 ```
 
-Older repositories may contain a broad `.prowl/` ignore. Prowl preserves that user-visible line and appends marker-owned negations so settings, knowledge, and proposals remain trackable. It never silently removes an unowned ignore rule.
+An existing explicit `.prowl` retains settings and reviewed-bundle precedence;
+nested explicit workspaces are not silently replaced. Recognized linked worktrees
+use the canonical primary settings unless an explicit local workspace overrides
+them. Optional explicit setup remains available; automatic reads do not rewrite
+config, rules, integrations, Git metadata, or `.gitignore`. Explicit setup may
+add marker-owned ignore rules while preserving user-owned ignore lines.
+
+Project and worktree IDs are stable opaque identities, not path hashes, remote
+URLs, or Git history. Linked worktrees share a project ID but have separate
+worktree IDs, indexes, and locks. Independent clones stay separate even with
+identical remotes/content. Validated aliases and same-filesystem moves retain IDs.
+Unavailable projects retain memory; a missing root does not trigger deletion or
+make evidence current. For an explicit relocation, use the registered identity:
+
+```sh
+prowl brain projects --limit 20 --offset 0
+prowl brain relocate /new/source/root --project '<project-id>' --worktree '<worktree-id>' --yes
+```
+
+Project listing uses stable project/worktree ordering. Follow `next_offset` while
+`more` is true; bounded pages report omissions and a recovery recipe rather than
+silently hiding the rest of the catalog.
+
+Relocation refuses conflicting live copies or claimed destinations rather than
+merging projects by path. The source index SQLite database is **not disposable**:
+besides rebuildable source data, it retains tool outputs, usage, and other state.
+Do not delete it as a cache reset. Back up canonical notes and retained state
+deliberately; private notes are not automatically protected by project Git.
+
+## Scope, references, and bounded recovery
+
+Default recall selects the exact current worktree plus policy-eligible reusable
+observations. Sharing is off per project by default. Explicit named projects
+include their registered non-session worktrees, optionally narrowed with
+`--worktree`; all-project recall is also explicit:
+
+```sh
+prowl brain recall "cancellation" --response-bytes 8192
+prowl brain recall "cancellation" --project '<project-id>'
+prowl brain recall "cancellation" --all-projects --limit 5
+prowl brain recall "cancellation" --project '<project-id>' --worktree '<worktree-id>'
+```
+
+Project/worktree, session, privacy, status, and expiry predicates apply before
+ranking and limits. Session handoffs require the exact current project/worktree
+and a matching nonempty session (`PROWL_SESSION_ID` or `--session`); choosing
+another project or all projects never widens that authority.
+
+Use the globally qualified reference returned by recall:
+`brain:v1/<project-id>/<worktree-id>/<id>`. Bare learned IDs are only legacy
+owner-bound aliases, never global addresses or cross-project credentials.
+
+```sh
+prowl brain show '<qualified-ref>' --offset 0 --bytes 4096 --response-bytes 8192
+```
+
+`show` returns UTF-8-safe canonical byte windows, the complete content hash,
+omissions, next offset, and a recovery recipe. Follow the returned offset; do not
+infer omitted bytes from an excerpt. An explicit qualified non-session reference
+can recover a note outside its checkout; session restrictions still apply.
+Whole-response budgets include framing and recovery metadata. TOON is the
+agent-facing default; use `--json` only for clients parsing JSON.
+
+## Automatic lifecycle and feedback
+
+Repeated observations of unchanged current anchors can verify source locations,
+not query relevance, semantic truth, or runtime correctness. Agent assertions and
+reported causes stay labeled. Failure followed by success is a sequence, not an
+invented causal explanation. Freshness follows the origin checkout and hashes,
+never the requesting project's unrelated source.
+
+Expired, superseded, contested, and stale automatic records are excluded by
+default; `--include-stale` is diagnostic. Negative feedback retires observations;
+automatic queries, tool outcomes, and agent feedback do not clear retirement.
+Helpful feedback contributes a bounded recall preference.
+
+```sh
+prowl brain feedback '<qualified-ref>' --outcome helpful
+prowl brain feedback '<qualified-ref>' --outcome outdated --summary "The old anchor changed."
+prowl brain maintain --max-events 64 --max-notes 32 --max-bytes 524288 --max-duration 200ms
+```
+
+Maintenance automatically consolidates only eligible evidence-backed reusable
+recipes when origin sharing is explicitly enabled; every contributing origin's
+current privacy still applies. It preserves provenance and never promotes a
+recipe into accepted policy. Automatic events/notes have bounded retention;
+durable notes are separate. `learn ingest`, `status`, `recall`, `handoff`,
+`forget`, and `consolidate` remain available over the same global brain, with
+event-v1 compatibility, not a second learner. See
+[agent intelligence](AGENT_INTELLIGENCE.md) for event input, learning settings,
+native hooks, output retention, and models.
+
+## Privacy and opt-out
+
+Memory is enabled and private by default; cross-project reusable sharing is off.
+No source/model network request, model gateway, quota use, or helper invocation
+occurs by default. Optional helper configuration, model installation, output
+capture, export, and vault binding are explicit actions.
+
+```sh
+prowl brain policy
+prowl brain policy --memory-enabled=false
+prowl brain policy --sensitive=true
+prowl brain policy --excluded=true
+# Deliberate opt-in for one registered project's eligible reusable recipes:
+prowl brain policy --project '<project-id>' --share-reusable=true
+```
+
+Policy flags change only explicitly selected fields. Sensitive projects disable
+memory, sharing, and vault binding. Exclusions prevent automatic registration/
+indexing. Disabling or excluding does not silently delete previously retained
+data; explicit privacy cleanup remains available under those policies.
+
+Set `PROWL_LEARNING=off` (also `0` or `false`) to disable automatic ingestion and
+recall. Effective project `learning.toml` can also disable learning. Explicit
+durable notes and reviewed policy are not automatic-learning content.
+Only validated/minimized observations are journaled, not raw prompts or
+transcripts. Known secret-shaped payloads are rejected before retention; this is
+a heuristic, not complete data-loss prevention. Never submit credentials or
+assume arbitrary tool output is safe. Native output retention is separately
+opt-in with `PROWL_CAPTURE_OUTPUT=1`.
+
+## Forget, replay barriers, and erasure limits
+
+```sh
+prowl brain forget '<qualified-ref>'
+prowl brain forget --topic "obsolete recipe" --yes
+prowl brain forget --all --yes
+prowl brain forget --project '<project-id>' --all --all-sessions --yes
+prowl brain forget --retry '<operation-id>'
+```
+
+Broad selectors (`--all`, `--topic`, `--secrets`) and `--all-sessions` require
+`--yes`. Cross-project deletion also needs explicit project/all-project scope.
+`--all-sessions` is owner-confirmed deletion authority, not recall/export access
+to other sessions. Forget deletes only owned automatic notes, never durable
+notes, user Markdown, or accepted policy.
+
+Forget hides selected content and installs non-content replay barriers before
+purging canonical automatic notes, projections/vectors, raw event payloads,
+pending writes, and consolidated descendants. Old producer retries, new event
+IDs on a forgotten topic, pending recovery, and legacy reimport cannot silently
+resurrect it. Explicit owner re-enablement is separate from agent feedback:
+
+```sh
+prowl brain reenable '<qualified-ref>' --generation '<barrier-generation>' --yes --file /path/to/new-owner-instruction.json
+```
+
+The instruction is a new event-v1 owner action; the generation comes from the
+forget result. Re-enablement returns a new admission for explicitly opted-in
+producer continuation:
+
+```sh
+prowl learn ingest --admission '<new-admission>' < /path/to/new-events.jsonl
+```
+
+Use new event identities and stable `producer_id`, `epoch`, and `event_id` fields.
+Neither `origin=user` nor replaying old events grants admission. Native hooks do
+not automatically inherit the token; old events remain blocked.
+
+Inspect `Preserved`, purge state, and operation ID. Edited/conflicting automatic
+files and edited/unsafe/unavailable legacy copies are preserved and reported,
+not claimed erased. Active SQLite readers can block final WAL truncation;
+retry the operation after those readers close. An incomplete purge remains
+incomplete even though recall is already blocked. Complete application-owned
+cleanup does not erase backups, filesystem snapshots, exported copies, SSD
+remanence, or data held by open readers/other processes.
+
+## Explicit export and optional Obsidian binding
+
+```sh
+prowl brain export /path/to/empty-export '<qualified-ref>' --project '<project-id>'
+prowl brain export /path/to/another-export --project '<project-id>' --all
+prowl brain vault status --project '<project-id>' --worktree '<worktree-id>'
+prowl brain vault preview /path/to/vault/Prowl/project --project '<project-id>' --worktree '<worktree-id>'
+prowl brain vault bind /path/to/vault/Prowl/project --project '<project-id>' --worktree '<worktree-id>' --yes
+prowl brain vault unbind --project '<project-id>' --worktree '<worktree-id>' --yes
+```
+
+Export requires explicit owner project selection and refs or `--all`; it includes
+only selected owned notes, not arbitrary bundle files, transcripts, or unrelated
+Markdown. Use an absent/empty dedicated destination; collisions are refused.
+Exports are snapshots outside subsequent forget guarantees.
+
+Obsidian is optional. Preview/bind require an explicit project and worktree and a
+dedicated destination subtree; review collisions before binding. Binding transfers
+the single canonical editable notebook location, with recoverable moves, rather
+than creating divergent mirrors. Unbind transfers it back to managed storage.
+No `.obsidian` settings or unrelated vault content are scanned or changed.
+Vault sync/plugins/backups may copy private data elsewhere; binding explicitly
+crosses that device/backup boundary.
+
+## Upgrade and legacy migration
+
+Restart existing Prowl MCP/LSP/embedded processes after upgrading; do not keep old
+writers using legacy state while new processes use the managed catalog.
+Legacy registry entries, including unavailable projects, are retained. Source
+migration snapshots committed WAL and all retained SQLite tables, preserving
+unexpired output handles and their original expiry, usage, proposal state,
+settings, rules, learning config, accepted knowledge, and notes. Old canonical
+bytes are not wholesale removed; no silent data deletion occurs.
+
+Legacy automatic notes import in bounded resumable work with stable owner-bound
+IDs, counts, sessions, and expiry. Conflicting/edited originals remain preserved;
+maintenance can continue incomplete imports. Historical scope aliases permit
+authorized old output/note recovery, not clone merging or foreign ownership.
+Malformed/future schemas, changed source identity, and conflicting destinations
+fail closed. Interrupted migration is retryable, not a reason to delete either
+database. Keep backups until migration and retained-output recovery are complete.
+
 
 ## Optional: initialize a reviewed bundle
 
@@ -91,7 +321,7 @@ prowl:
       content_hash: sha256:...
 ---
 
-SQLite is rebuildable. Accepted reasoning is not.
+Canonical accepted reasoning belongs in Markdown, not a search projection.
 ```
 
 Unknown OKF types, top-level fields, nested `prowl:` fields, and YAML scalar types are retained. `index.md` and `log.md` may omit `type`. Missing indexes and broken links are lint findings rather than import failures.
@@ -191,7 +421,9 @@ lint pass.
 
 Opening an older on-disk index creates a self-contained SQLite backup using `VACUUM INTO` before applying the transactional migration. Future schema versions are refused without modification. `store.RestoreBackup` replaces a closed database and retains the previous database as `index.db.restore-previous` for reversal.
 
-These safeguards protect derived state. Reviewed knowledge remains recoverable
-from canonical Markdown and Git. Automatic memory is private canonical Markdown,
-not tracked project history; it requires its own backups if you want recovery
-beyond the current machine. Do not export or commit learned notes unintentionally.
+These safeguards protect retained SQLite state as well as derived source data.
+Managed legacy migration additionally preserves committed WAL, historical scopes,
+and all retained tables as described above. Reviewed knowledge remains canonical
+Markdown and can be tracked in Git. Automatic/durable private notes need their
+own deliberate backups; exports and backups are outside later forget guarantees.
+Do not export or commit learned notes unintentionally.

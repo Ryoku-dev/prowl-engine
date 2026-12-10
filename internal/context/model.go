@@ -2,7 +2,12 @@
 // the web workbench, and editor integrations.
 package context
 
-import "fmt"
+import (
+	"context"
+	"fmt"
+
+	"github.com/neur0map/prowl/internal/brain"
+)
 
 // Mode controls progressive disclosure.
 type Mode string
@@ -16,14 +21,19 @@ const (
 
 // Request asks the compiler for bounded project context.
 type Request struct {
-	Question       string            `json:"question,omitempty"`
-	IDs            []string          `json:"ids,omitempty"`
-	Mode           Mode              `json:"mode,omitempty"`
-	BudgetTokens   int               `json:"budget_tokens,omitempty"`
-	BudgetBytes    int               `json:"budget_bytes,omitempty"`
-	ResponseBytes  int               `json:"response_bytes,omitempty"`
-	ResponseTokens int               `json:"response_tokens,omitempty"`
-	Filters        map[string]string `json:"filters,omitempty"`
+	Question        string            `json:"question,omitempty"`
+	IDs             []string          `json:"ids,omitempty"`
+	Mode            Mode              `json:"mode,omitempty"`
+	BudgetTokens    int               `json:"budget_tokens,omitempty"`
+	BudgetBytes     int               `json:"budget_bytes,omitempty"`
+	ResponseBytes   int               `json:"response_bytes,omitempty"`
+	ResponseTokens  int               `json:"response_tokens,omitempty"`
+	Filters         map[string]string `json:"filters,omitempty"`
+	MemorySelection brain.Selection   `json:"memory_selection,omitzero"`
+	SessionID       string            `json:"session_id,omitempty"`
+	// Context is the execution context for the backwards-compatible Search/Get
+	// entry points. Transports should prefer Execute or SearchContext/GetContext.
+	Context context.Context `json:"-"`
 	// Reranker overrides the service-level semantic reranker for a single
 	// request. It is runtime-only and never serialized.
 	Reranker SemanticReranker `json:"-"`
@@ -31,11 +41,12 @@ type Request struct {
 
 // Citation points to deterministic evidence.
 type Citation struct {
-	URI         string `json:"uri"`
-	Path        string `json:"path,omitempty"`
-	LineStart   int    `json:"line_start,omitempty"`
-	LineEnd     int    `json:"line_end,omitempty"`
-	ContentHash string `json:"content_hash,omitempty"`
+	URI         string        `json:"uri"`
+	Path        string        `json:"path,omitempty"`
+	LineStart   int           `json:"line_start,omitempty"`
+	LineEnd     int           `json:"line_end,omitempty"`
+	ContentHash string        `json:"content_hash,omitempty"`
+	Origin      *brain.Origin `json:"origin,omitempty"`
 }
 
 // Item is one selected context unit.
@@ -98,8 +109,8 @@ func (request *Request) Validate() error {
 	if request.Mode == ModeFull && request.BudgetTokens == 0 && request.BudgetBytes == 0 {
 		return fmt.Errorf("full context requires --budget-tokens or --budget-bytes")
 	}
-	if len(request.Question) > 8192 || len(request.IDs) > 128 {
-		return fmt.Errorf("context request exceeds its question or ID limit")
+	if len(request.Question) > 8192 || len(request.IDs) > 128 || len(request.SessionID) > 1024 {
+		return fmt.Errorf("context request exceeds its question, ID, or session limit")
 	}
 	if request.IDs == nil {
 		request.IDs = []string{}

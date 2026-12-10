@@ -28,7 +28,7 @@ type notebookTransfer struct {
 }
 
 func (t *notebookTransfer) validate() error {
-	if !filepath.IsAbs(t.Source) || !filepath.IsAbs(t.Destination) || filepath.Clean(t.Source) != t.Source || filepath.Clean(t.Destination) != t.Destination || len(t.ID) != 32 || len(t.Files) > maxNotebookNotes || t.Files == nil || (t.Phase != "copying" && t.Phase != "published") {
+	if !filepath.IsAbs(t.Source) || !filepath.IsAbs(t.Destination) || filepath.Clean(t.Source) != t.Source || filepath.Clean(t.Destination) != t.Destination || len(t.ID) != 32 || len(t.Files) > maxNotebookNotes || t.Files == nil || (t.Phase != "copying" && t.Phase != "published" && t.Phase != "aborting") {
 		return errors.New("invalid notebook transfer journal")
 	}
 	for path, hash := range t.Files {
@@ -132,6 +132,13 @@ func notebookCollision(ctx context.Context, root *os.Root, path string) (bool, e
 	return true, nil
 }
 
+// A fully cleaned tombstone can be reused only by the same notebook at the
+// location to which it retired. Note paths are still collision-checked below.
+func notebookRetiredDestination(source *Notebook, m, destination *notebookManifest) bool {
+	return destination.ID == m.ID && destination.Retired == source.path &&
+		destination.Pending == nil && destination.Transfer == nil && len(destination.Notes) == 0
+}
+
 func notebookPreview(ctx context.Context, source, destination *Notebook, m *notebookManifest) (*NotebookTransferPlan, error) {
 	plan := &NotebookTransferPlan{Source: source.path, Destination: destination.path, Paths: notebookPaths(m)}
 	occupied, err := notebookCollision(ctx, destination.root, notebookManifestName)
@@ -139,7 +146,13 @@ func notebookPreview(ctx context.Context, source, destination *Notebook, m *note
 		return nil, err
 	}
 	if occupied {
-		plan.Collisions = append(plan.Collisions, notebookManifestName)
+		retired, err := destination.load(ctx)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil || !notebookRetiredDestination(source, m, retired) {
+			plan.Collisions = append(plan.Collisions, notebookManifestName)
+		}
 	}
 	for _, path := range plan.Paths {
 		if _, _, _, err := source.owned(ctx, m, path); err != nil {
@@ -360,8 +373,12 @@ func (n *Notebook) Relocate(ctx context.Context, destination string, publish fun
 	if t.Source != n.path || t.Destination != destination || t.ID != m.ID {
 		return nil, ErrNotebookMoving
 	}
+	if t.Phase == "aborting" {
+		return nil, ErrNotebookMoving
+	}
 	dm, err := dest.load(ctx)
-	if os.IsNotExist(err) {
+	reuseRetired := err == nil && notebookRetiredDestination(n, m, dm)
+	if os.IsNotExist(err) || reuseRetired {
 		if t.Phase != "copying" {
 			return nil, ErrNotebookConflict
 		}
@@ -380,7 +397,12 @@ func (n *Notebook) Relocate(ctx context.Context, destination string, publish fun
 		if err := dest.root.Chmod(".", 0700); err != nil {
 			return nil, err
 		}
-		if err := dest.saveNew(ctx, dm); err != nil {
+		if reuseRetired {
+			err = dest.save(ctx, dm)
+		} else {
+			err = dest.saveNew(ctx, dm)
+		}
+		if err != nil {
 			return nil, err
 		}
 	} else if err != nil {
@@ -542,6 +564,26 @@ func (n *Notebook) RecoverRelocation(ctx context.Context, publish func(context.C
 	}
 	if m.Transfer == nil {
 		if m.Retired != "" {
+			// A reverse transfer can have persisted its source journal before
+			// replacing this old tombstone with the new destination journal.
+			other, err := OpenNotebook(ctx, m.Retired, n.repository.Codec, false)
+			if err != nil {
+				return nil, err
+			}
+			defer other.Close()
+			unlockOther, err := lockRootDirectory(ctx, other.root)
+			if err != nil {
+				return nil, err
+			}
+			otherManifest, err := other.load(ctx)
+			unlockOther()
+			if err != nil {
+				return nil, err
+			}
+			if t := otherManifest.Transfer; t != nil && t.ID == m.ID &&
+				t.Source == other.path && t.Destination == n.path {
+				return other.Relocate(ctx, n.path, publish)
+			}
 			return n.Relocate(ctx, m.Retired, publish)
 		}
 		return n, nil
@@ -556,4 +598,185 @@ func (n *Notebook) RecoverRelocation(ctx context.Context, publish func(context.C
 	}
 	defer source.Close()
 	return source.Relocate(ctx, t.Destination, publish)
+}
+
+// AbortRelocation cancels only an unpublished copying relocation, leaving source
+// notes intact. canAbort must verify that the caller's registry still points to
+// source, not destination: a copying journal alone cannot prove publication did
+// not commit before a crash. The caller must hold its owner-operation exclusion
+// throughout this call so the pointer cannot publish concurrently. The guard runs
+// with both notebook roots locked and must not reenter notebook operations.
+//
+// Published journals return ErrNotebookConflict. Cancellation and crashes leave
+// an aborting journal that must be retried here, never resumed by Relocate.
+// Only unchanged journal-owned staging files are removed; human edits, symlinks,
+// foreign manifests and unrelated files are preserved and reported as conflicts.
+// The destination retains a content-free retired tombstone so interrupted final
+// source unblocking is recoverable from either endpoint.
+func (n *Notebook) AbortRelocation(ctx context.Context, canAbort func(context.Context, string, string) error) error {
+	if canAbort == nil {
+		return errors.New("relocation abort requires an unpublished registry guard")
+	}
+	unlock, err := lockRootDirectory(ctx, n.root)
+	if err != nil {
+		return err
+	}
+	snapshot, err := n.load(ctx)
+	unlock()
+	if err != nil {
+		return err
+	}
+	if snapshot.Transfer == nil {
+		if snapshot.Retired == "" {
+			return nil
+		}
+		// The destination may still be its old reverse-transfer tombstone, or
+		// may have finished staging cleanup before the source was unblocked.
+		source, err := OpenNotebook(ctx, snapshot.Retired, n.repository.Codec, false)
+		if err != nil {
+			return err
+		}
+		defer source.Close()
+		unlockSource, err := lockRootDirectory(ctx, source.root)
+		if err != nil {
+			return err
+		}
+		sm, err := source.load(ctx)
+		unlockSource()
+		if err != nil {
+			return err
+		}
+		if sm.ID != snapshot.ID {
+			return ErrNotebookConflict
+		}
+		if sm.Transfer == nil {
+			return nil
+		}
+		if sm.Transfer.Source != source.path || sm.Transfer.Destination != n.path {
+			return ErrNotebookConflict
+		}
+		return source.AbortRelocation(ctx, canAbort)
+	}
+	t := snapshot.Transfer
+	if t.Phase == "published" {
+		return ErrNotebookConflict
+	}
+	if t.Source != n.path {
+		source, err := OpenNotebook(ctx, t.Source, n.repository.Codec, false)
+		if err != nil {
+			return err
+		}
+		defer source.Close()
+		return source.AbortRelocation(ctx, canAbort)
+	}
+	dest, err := notebookDestination(ctx, n, t.Destination, false)
+	if err != nil {
+		return err
+	}
+	defer dest.Close()
+	unlockPair, err := notebookLockPair(ctx, n, dest)
+	if err != nil {
+		return err
+	}
+	defer unlockPair()
+	m, err := n.load(ctx)
+	if err != nil {
+		return err
+	}
+	if m.Transfer == nil {
+		if m.Retired != "" {
+			return ErrNotebookConflict
+		}
+		return nil
+	}
+	if !notebookSameTransfer(m.Transfer, t) || m.Retired != "" || m.Transfer.Phase == "published" {
+		return ErrNotebookConflict
+	}
+	t = m.Transfer
+	if err := n.checkBinding(ctx); err != nil {
+		return err
+	}
+	if err := dest.checkBinding(ctx); err != nil {
+		return err
+	}
+	if err := canAbort(ctx, n.path, dest.path); err != nil {
+		return err
+	}
+	dm, err := dest.load(ctx)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if os.IsNotExist(err) {
+		for path := range t.Files {
+			occupied, err := notebookCollision(ctx, dest.root, path)
+			if err != nil {
+				return err
+			}
+			if occupied {
+				return ErrNotebookConflict
+			}
+		}
+	}
+	staged := err == nil && dm.Transfer != nil
+	if staged {
+		if dm.ID != m.ID || dm.Retired != "" || dm.Pending != nil ||
+			dm.Transfer.Phase == "published" || !notebookSameTransfer(dm.Transfer, t) ||
+			!notebookSameEntries(dm.Notes, m.Notes) {
+			return ErrNotebookConflict
+		}
+	} else if err == nil && !notebookRetiredDestination(n, m, dm) {
+		return ErrNotebookCollision
+	}
+	t.Phase = "aborting"
+	if err := n.save(ctx, m); err != nil {
+		return err
+	}
+	if staged {
+		dm.Transfer.Phase = "aborting"
+		if err := dest.save(ctx, dm); err != nil {
+			return err
+		}
+		paths := make([]string, 0, len(t.Files))
+		for path := range t.Files {
+			paths = append(paths, path)
+		}
+		sort.Strings(paths)
+		// Preflight every extant staging file before removing any. Missing
+		// files are expected for interrupted copy and interrupted abort.
+		for _, path := range paths {
+			data, err := notebookRead(ctx, dest.root, path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if notebookHash(data) != t.Files[path] {
+				return fmt.Errorf("%w: edited staging file %s", ErrNotebookConflict, path)
+			}
+		}
+		for _, path := range paths {
+			data, err := notebookRead(ctx, dest.root, path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if notebookHash(data) != t.Files[path] {
+				return ErrNotebookConflict
+			}
+			if err := notebookRemove(ctx, dest.root, path); err != nil {
+				return err
+			}
+		}
+		dm.Transfer = nil
+		dm.Notes = map[string]notebookEntry{}
+		dm.Retired = n.path
+		if err := dest.save(ctx, dm); err != nil {
+			return err
+		}
+	}
+	m.Transfer = nil
+	return n.save(ctx, m)
 }

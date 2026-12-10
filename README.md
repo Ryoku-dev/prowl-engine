@@ -1,10 +1,11 @@
 # Prowl Engine
 
-Local code intelligence, indexing, and cited context for coding agents and editors.
+Local code intelligence, indexing, and cited context for coding agents and editors,
+with a private automatic global brain for observations and durable notes.
 
-Prowl incrementally indexes source files into SQLite with FTS5 and sqlite-vec.
-The bundled `potion-code-16M` model provides semantic search in-process without
-credentials, downloads, a neural runtime, or a background service.
+Prowl incrementally indexes source files into per-worktree managed SQLite indexes
+with FTS5 and sqlite-vec. The bundled `potion-code-16M` model provides semantic
+search in-process without credentials, downloads, a neural runtime, or a service.
 
 ## Build
 
@@ -21,7 +22,7 @@ Go and a C compiler are required. Use the Go version in `go.mod`.
 ```sh
 cd /path/to/project
 prowl git status
-prowl init --no-input
+prowl agent boot
 prowl overview
 prowl search "how is authentication validated"
 prowl find ValidateToken
@@ -31,8 +32,8 @@ prowl outline internal/auth/service.go
 prowl impact internal/auth/service.go
 prowl peek internal/auth/service.go:40-90
 prowl context search "authentication flow"
-prowl agent boot --json
-prowl batch --requests '[{"question":"authentication flow"},{"question":"token expiry tests"}]' --json
+prowl brain status
+prowl brain recall "authentication"
 prowl learn recall "authentication"
 prowl traverse internal/auth/service.go --depth 2
 prowl orient
@@ -41,11 +42,15 @@ prowl wip
 prowl doctor
 ```
 
-Queries refresh changed files before answering. Results carry file and line
-citations. TOON is the default output; use `--json`, `--format human`, or
-`--format markdown` when needed. Bare `prowl` prints command help.
+Recognized Git repositories, linked worktrees, and supported manifest projects
+work without `prowl init` or a project-local `.prowl` source cache. The first code
+query indexes the current project; subsequent code queries refresh changed files.
+Bootstrap and memory-only requests do not index source or load a model.
+Results carry file and line citations. TOON is the default agent-facing output;
+use `--json` for parsing scripts, or `--format human` / `--format markdown`.
+Bare `prowl` prints command help.
 
-Additional tools include searchable automatic project observations, recoverable
+Additional tools include scoped automatic observations, recoverable
 tool-output artifacts, documentation indexing, reviewed knowledge proposals,
 Git-aware review plans, typed dependency traversal, structural communities,
 UI sketches, and symbol history. `prowl serve` provides MCP over stdio, and
@@ -56,9 +61,17 @@ budgets, automatic memory, native OMP/Claude hooks, and optional static companio
 models. External generation/reranking helpers are explicit opt-ins; finding an
 installed agent does not invoke it. No gateway or background service is required.
 
-Knowledge learning starts automatically after normal workspace setup; there is
-no separate memory initialization. `prowl knowledge init` is only for an optional
-reviewed OKF bundle. See [knowledge](docs/KNOWLEDGE.md) for the distinction.
+The global brain retains minimized observations locally, consolidates useful
+evidence, and applies feedback, freshness, expiry, and retirement. This is
+self-improving observational retrieval, not model-weight training, autonomous
+source editing, or accepted policy generation. Cross-project sharing is off by
+default; `PROWL_LEARNING=off` opts out of automatic learning.
+
+See [the global brain and knowledge guide](docs/KNOWLEDGE.md) for stable
+project/worktree identities, explicit cross-project scope, canonical editable OKF
+Markdown, optional Obsidian binding, privacy controls, and honest deletion limits.
+`prowl init` remains optional explicit setup; `prowl knowledge init` only creates
+an optional reviewed OKF bundle. Neither is a memory prerequisite.
 
 For agent Git workflows, [Git controls](docs/GIT.md) covers bounded status,
 exact staged-candidate preflights, host-declared task paths, and explicit

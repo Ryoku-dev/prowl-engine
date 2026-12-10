@@ -9,7 +9,6 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/neur0map/prowl/internal/artifact"
 	contextpacket "github.com/neur0map/prowl/internal/context"
-	"github.com/neur0map/prowl/internal/learning"
 	"github.com/neur0map/prowl/internal/traverse"
 	"github.com/neur0map/prowl/internal/workspace"
 )
@@ -18,12 +17,7 @@ type batchContextIn struct {
 	Requests       []contextpacket.Request `json:"requests"`
 	ResponseBytes  int                     `json:"response_bytes,omitempty"`
 	ResponseTokens int                     `json:"response_tokens,omitempty"`
-}
-type recallKnowledgeIn struct {
-	Query         string `json:"query,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
-	Session       string `json:"session,omitempty"`
-	ResponseBytes int    `json:"response_bytes,omitempty"`
+	Session        *string                 `json:"session,omitempty"`
 }
 type outputContextIn struct {
 	Query         string `json:"query,omitempty"`
@@ -46,23 +40,18 @@ type orientationIn struct {
 }
 
 func registerAgentTools(server *sdk.Server, h *handlers) {
-	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "batch_context", Description: "Read 1 to 16 context questions or pinned IDs in one source generation with one shared complete-response budget. Duplicate evidence becomes explicit references. No commands are executed.", Annotations: readOnlyAnnotations("Batch context")}), tracked(h, h.batchContext))
-	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "recall_knowledge", Description: "Recall scoped observations, corrections, navigation recipes, and task handoffs. Expired, contested, superseded, and stale evidence is excluded. Observations are not accepted project policy.", Annotations: readOnlyAnnotations("Recall observations")}), tracked(h, h.recallKnowledge))
-	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "record_observation", Description: "Record a bounded project observation, correction, source-backed lesson, tool outcome, feedback, or handoff. Never executes command text or changes accepted policy. Feedback target is a learned record ID from recall_knowledge. Uncertain claims remain provisional.", Annotations: &sdk.ToolAnnotations{Title: "Record scoped observation", ReadOnlyHint: false, DestructiveHint: &falseHint, OpenWorldHint: &falseHint}}), tracked(h, h.recordObservation))
-	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "output_context", Description: "Search retained tool output with query, or recover a UTF-8 byte window with handle. Handles are project-scoped and expire. Retention redacts known secret patterns; it is not a credential vault.", Annotations: readOnlyAnnotations("Recover tool output")}), tracked(h, h.outputContext))
-	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "traverse_graph", Description: "Follow bounded typed static relationships from an indexed relative file path. Includes exact relationship lines and provenance. Unresolved edges are never followed; package fanout is not a proven symbol call.", Annotations: readOnlyAnnotations("Traverse relationships")}), tracked(h, h.traverseGraph))
-	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "orient_project", Description: "Get bounded structural communities, boundaries, central files, and cited definitions, cached by source generation. This is deterministic graph analysis, not an LLM-generated architectural claim. Expand a returned group ID for its members.", Annotations: readOnlyAnnotations("Orient project")}), tracked(h, h.orientProject))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "batch_context", Description: "Read 1 to 16 context questions or pinned IDs in one source generation with one shared complete-response budget. Duplicate evidence becomes explicit references. No commands are executed.", Annotations: readOnlyAnnotations("Batch context")}), tracked(h, (*handlers).batchContext))
+	registerMemoryTools(server, h)
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "output_context", Description: "Search retained tool output with query, or recover a UTF-8 byte window with handle. Handles are project-scoped and expire. Retention redacts known secret patterns; it is not a credential vault.", Annotations: readOnlyAnnotations("Recover tool output")}), tracked(h, (*handlers).outputContext))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "traverse_graph", Description: "Follow bounded typed static relationships from an indexed relative file path. Includes exact relationship lines and provenance. Unresolved edges are never followed; package fanout is not a proven symbol call.", Annotations: readOnlyAnnotations("Traverse relationships")}), tracked(h, (*handlers).traverseGraph))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "orient_project", Description: "Get bounded structural communities, boundaries, central files, and cited definitions, cached by source generation. This is deterministic graph analysis, not an LLM-generated architectural claim. Expand a returned group ID for its members.", Annotations: readOnlyAnnotations("Orient project")}), tracked(h, (*handlers).orientProject))
 }
 
-func (h *handlers) localWorkspace(ctx context.Context) (*workspace.Workspace, error) {
-	root := h.root
-	if root == "" && h.context != nil {
-		root = h.context.Root
+func (h *handlers) localWorkspace(_ context.Context) (*workspace.Workspace, error) {
+	if h.workspace == nil {
+		return nil, fmt.Errorf("workspace identity unavailable; attach a project and inject its workspace")
 	}
-	if root == "" {
-		return nil, fmt.Errorf("project root unavailable")
-	}
-	return workspace.ResolveContext(ctx, root)
+	return h.workspace, nil
 }
 
 func boundedStructured(value any, bytes int, reduce func() bool) (*sdk.CallToolResult, error) {
@@ -96,6 +85,7 @@ func (h *handlers) batchContext(ctx context.Context, _ *sdk.CallToolRequest, in 
 			in.Requests[i].BudgetTokens = 1800
 		}
 	}
+	ctx = memorySession(ctx, in.Session)
 	packets, err := h.context.Batch(ctx, in.Requests)
 	if err != nil {
 		return nil, contextpacket.BatchResult{}, err
@@ -110,37 +100,6 @@ func (h *handlers) batchContext(ctx context.Context, _ *sdk.CallToolRequest, in 
 	return structuredMCPResult(result), result, nil
 }
 
-func (h *handlers) recallKnowledge(ctx context.Context, _ *sdk.CallToolRequest, in recallKnowledgeIn) (*sdk.CallToolResult, learning.RecallView, error) {
-	ws, err := h.localWorkspace(ctx)
-	if err != nil {
-		return nil, learning.RecallView{}, err
-	}
-	engine, err := learning.ForWorkspace(ws)
-	if err != nil {
-		return nil, learning.RecallView{}, err
-	}
-	records, err := engine.Recall(ctx, learning.RecallRequest{Query: in.Query, Limit: in.Limit, Session: in.Session})
-	if err != nil {
-		return nil, learning.RecallView{}, err
-	}
-	out := learning.Project(records)
-	result, err := boundedStructured(&out, in.ResponseBytes, out.Reduce)
-	return result, out, err
-}
-
-func (h *handlers) recordObservation(ctx context.Context, _ *sdk.CallToolRequest, in learning.Event) (*sdk.CallToolResult, learning.Result, error) {
-	ws, err := h.localWorkspace(ctx)
-	if err != nil {
-		return nil, learning.Result{}, err
-	}
-	engine, err := learning.ForWorkspace(ws)
-	if err != nil {
-		return nil, learning.Result{}, err
-	}
-	out, err := engine.Ingest(ctx, in)
-	return nil, out, err
-}
-
 func (h *handlers) outputContext(ctx context.Context, _ *sdk.CallToolRequest, in outputContextIn) (*sdk.CallToolResult, outputContextOut, error) {
 	if (in.Query == "") == (in.Handle == "") {
 		return nil, outputContextOut{}, fmt.Errorf("provide a query or a handle, not both")
@@ -149,7 +108,10 @@ func (h *handlers) outputContext(ctx context.Context, _ *sdk.CallToolRequest, in
 	if err != nil {
 		return nil, outputContextOut{}, err
 	}
-	engine := artifact.Engine{Store: h.store, Root: ws.Root}
+	engine, err := artifact.ForWorkspace(ctx, h.store, ws)
+	if err != nil {
+		return nil, outputContextOut{}, err
+	}
 	out := outputContextOut{}
 	if in.Handle != "" {
 		view, err := engine.Get(ctx, in.Handle, in.Offset, in.Bytes)

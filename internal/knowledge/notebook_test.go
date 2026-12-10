@@ -703,3 +703,660 @@ func TestNotebookRelocationDestinationRecoveryRetainsSourceCleanupTrail(t *testi
 		})
 	}
 }
+
+func TestNotebookReverseRelocationReusesOnlyCleanOwnedTombstone(t *testing.T) {
+	n, managedRoot := notebookFixture(t)
+	ctx := context.Background()
+	putNotebook(t, n, "learned/a.md", knowledge.NotebookAutomatic, "managed automatic")
+	putNotebook(t, n, "durable.md", knowledge.NotebookDurable, "managed durable")
+	native := filepath.Join(managedRoot, "unrelated.md")
+	notebookWriteBytes(t, native, []byte("managed owner file"))
+	vaultRoot := t.TempDir()
+	settingsRoot := filepath.Join(vaultRoot, ".obsidian")
+	if err := os.Mkdir(settingsRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(settingsRoot, "sync.json")
+	notebookWriteBytes(t, settings, []byte("owner sync configuration"))
+	vaultNotes := filepath.Join(vaultRoot, "Prowl")
+	if err := os.Mkdir(vaultNotes, 0700); err != nil {
+		t.Fatal(err)
+	}
+	canonical := managedRoot
+	publish := func(_ context.Context, old, next string) error {
+		if canonical == next {
+			return nil
+		}
+		if canonical != old {
+			return errors.New("registry conflict")
+		}
+		canonical = next
+		return nil
+	}
+	bound, err := n.Relocate(ctx, vaultNotes, publish)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bound.Close()
+	putNotebook(t, bound, "learned/a.md", knowledge.NotebookAutomatic, "vault automatic update")
+	durable := append(notebookBytes(t, filepath.Join(vaultNotes, "durable.md")), []byte("\nHuman vault annotation\n")...)
+	notebookWriteBytes(t, filepath.Join(vaultNotes, "durable.md"), durable)
+	manifestPath := filepath.Join(managedRoot, ".prowl-notebook.json")
+	tombstone := notebookBytes(t, manifestPath)
+	collision := filepath.Join(managedRoot, "learned", "a.md")
+	notebookWriteBytes(t, collision, []byte("new unrelated owner content"))
+	plan, err := bound.PreviewRelocation(ctx, managedRoot)
+	if err != nil || len(plan.Collisions) != 1 || plan.Collisions[0] != "learned/a.md" {
+		t.Fatalf("reverse note collision preview: %+v, %v", plan, err)
+	}
+	if _, err := bound.Relocate(ctx, managedRoot, publish); !errors.Is(err, knowledge.ErrNotebookCollision) {
+		t.Fatalf("occupied retired endpoint accepted: %v", err)
+	}
+	if canonical != vaultNotes || string(notebookBytes(t, collision)) != "new unrelated owner content" ||
+		!bytes.Equal(notebookBytes(t, manifestPath), tombstone) {
+		t.Fatal("refused reverse relocation mutated owner content, tombstone, or registry")
+	}
+	if err := os.Remove(collision); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = bound.PreviewRelocation(ctx, managedRoot)
+	if err != nil || len(plan.Collisions) != 0 {
+		t.Fatalf("clean matching tombstone collision: %+v, %v", plan, err)
+	}
+	unbound, err := bound.Relocate(ctx, managedRoot, publish)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unbound.Close()
+	if canonical != managedRoot || unbound.Root() != managedRoot {
+		t.Fatal("reverse relocation did not restore the canonical managed root")
+	}
+	doc, err := unbound.Read(ctx, "learned/a.md")
+	if err != nil || !bytes.Contains(doc.Body, []byte("vault automatic update")) {
+		t.Fatalf("reverse relocation lost automatic update: %+v, %v", doc, err)
+	}
+	if !bytes.Equal(notebookBytes(t, filepath.Join(managedRoot, "durable.md")), durable) {
+		t.Fatal("reverse relocation discarded human annotations")
+	}
+	if _, err := bound.Read(ctx, "durable.md"); !errors.Is(err, knowledge.ErrNotebookRetired) {
+		t.Fatalf("vault copy remained editable: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(vaultNotes, "durable.md")); !os.IsNotExist(err) {
+		t.Fatalf("vault canonical copy remained after unbinding: %v", err)
+	}
+	if string(notebookBytes(t, native)) != "managed owner file" ||
+		string(notebookBytes(t, settings)) != "owner sync configuration" {
+		t.Fatal("reverse relocation touched unrelated files or vault sync settings")
+	}
+	rebound, err := unbound.Relocate(ctx, vaultNotes, publish)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rebound.Close()
+	if _, err := rebound.Read(ctx, "durable.md"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNotebookReverseRelocationRefusesForeignOrUnfinishedTombstone(t *testing.T) {
+	for _, state := range []string{"foreign-id", "wrong-retirement-binding", "unfinished-ownership"} {
+		t.Run(state, func(t *testing.T) {
+			n, root := notebookFixture(t)
+			putNotebook(t, n, "a.md", knowledge.NotebookAutomatic, "owned automatic")
+			destination := t.TempDir()
+			bound, err := n.Relocate(context.Background(), destination, func(context.Context, string, string) error { return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer bound.Close()
+			manifestPath := filepath.Join(root, ".prowl-notebook.json")
+			var manifest map[string]any
+			if err := json.Unmarshal(notebookBytes(t, manifestPath), &manifest); err != nil {
+				t.Fatal(err)
+			}
+			switch state {
+			case "foreign-id":
+				id := manifest["id"].(string)
+				if id[0] == '0' {
+					manifest["id"] = "1" + id[1:]
+				} else {
+					manifest["id"] = "0" + id[1:]
+				}
+			case "wrong-retirement-binding":
+				manifest["retired"] = filepath.Join(t.TempDir(), "other")
+			case "unfinished-ownership":
+				digest := sha256.Sum256([]byte("unfinished"))
+				manifest["notes"] = map[string]any{
+					"a.md": map[string]any{"kind": "automatic", "id": "a.md", "hash": hex.EncodeToString(digest[:])},
+				}
+			}
+			data, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			notebookWriteBytes(t, manifestPath, data)
+			plan, err := bound.PreviewRelocation(context.Background(), root)
+			if err != nil || len(plan.Collisions) != 1 || plan.Collisions[0] != ".prowl-notebook.json" {
+				t.Fatalf("invalid retired endpoint preview: %+v, %v", plan, err)
+			}
+			called := false
+			_, err = bound.Relocate(context.Background(), root, func(context.Context, string, string) error {
+				called = true
+				return nil
+			})
+			if !errors.Is(err, knowledge.ErrNotebookCollision) || called {
+				t.Fatalf("invalid retired endpoint publication: %v, called=%v", err, called)
+			}
+			if !bytes.Equal(notebookBytes(t, manifestPath), data) {
+				t.Fatal("unowned or unfinished tombstone was overwritten")
+			}
+			if _, err := bound.Read(context.Background(), "a.md"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNotebookReverseRelocationRecoversFromEitherDestinationJournal(t *testing.T) {
+	for _, cutpoint := range []string{"before-destination-journal", "after-registry-publication"} {
+		t.Run(cutpoint, func(t *testing.T) {
+			n, root := notebookFixture(t)
+			ctx := context.Background()
+			putNotebook(t, n, "a.md", knowledge.NotebookAutomatic, "roundtrip automatic")
+			vaultNotes := t.TempDir()
+			canonical := root
+			publish := func(_ context.Context, old, next string) error {
+				if canonical == next {
+					return nil
+				}
+				if canonical != old {
+					return errors.New("registry conflict")
+				}
+				canonical = next
+				return nil
+			}
+			bound, err := n.Relocate(ctx, vaultNotes, publish)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer bound.Close()
+			if cutpoint == "before-destination-journal" {
+				manifestPath := filepath.Join(vaultNotes, ".prowl-notebook.json")
+				var manifest map[string]any
+				if err := json.Unmarshal(notebookBytes(t, manifestPath), &manifest); err != nil {
+					t.Fatal(err)
+				}
+				digest := sha256.Sum256(notebookBytes(t, filepath.Join(vaultNotes, "a.md")))
+				manifest["transfer"] = map[string]any{
+					"source": vaultNotes, "destination": root, "id": manifest["id"],
+					"phase": "copying", "files": map[string]string{"a.md": hex.EncodeToString(digest[:])},
+				}
+				data, err := json.Marshal(manifest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				notebookWriteBytes(t, manifestPath, data)
+			} else {
+				stop := errors.New("simulated crash after reverse publication")
+				_, err := bound.Relocate(ctx, root, func(ctx context.Context, old, next string) error {
+					if err := publish(ctx, old, next); err != nil {
+						return err
+					}
+					return stop
+				})
+				if !errors.Is(err, stop) {
+					t.Fatalf("reverse relocation interruption: %v", err)
+				}
+			}
+			recovered, err := n.RecoverRelocation(ctx, publish)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer recovered.Close()
+			if canonical != root || recovered.Root() != root {
+				t.Fatal("reverse destination recovery did not restore the managed canonical location")
+			}
+			if _, err := recovered.Read(ctx, "a.md"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := bound.Read(ctx, "a.md"); !errors.Is(err, knowledge.ErrNotebookRetired) {
+				t.Fatalf("reverse recovery left source editable: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(vaultNotes, "a.md")); !os.IsNotExist(err) {
+				t.Fatalf("reverse recovery stranded source content: %v", err)
+			}
+		})
+	}
+}
+
+func notebookInterruptedRelocation(t *testing.T) (*knowledge.Notebook, string, *knowledge.Notebook, string) {
+	t.Helper()
+	n, source := notebookFixture(t)
+	putNotebook(t, n, "a.md", knowledge.NotebookAutomatic, "private automatic")
+	putNotebook(t, n, "z.md", knowledge.NotebookDurable, "durable generated")
+	durablePath := filepath.Join(source, "z.md")
+	notebookWriteBytes(t, durablePath, append(notebookBytes(t, durablePath), []byte("\nOwner annotation\n")...))
+	destination := t.TempDir()
+	stop := errors.New("interrupted before registry publication")
+	_, err := n.Relocate(context.Background(), destination, func(context.Context, string, string) error { return stop })
+	if !errors.Is(err, stop) {
+		t.Fatalf("relocation interruption: %v", err)
+	}
+	staging, err := knowledge.OpenNotebook(context.Background(), destination, okfv01.Codec{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = staging.Close() })
+	return n, source, staging, destination
+}
+
+func TestNotebookAbortRelocationUnblocksPrivateSourceWithoutPublishing(t *testing.T) {
+	for _, endpoint := range []string{"source", "destination"} {
+		t.Run(endpoint, func(t *testing.T) {
+			n, source, staging, destination := notebookInterruptedRelocation(t)
+			originalDurable := notebookBytes(t, filepath.Join(source, "z.md"))
+			unrelated := filepath.Join(destination, "owner.md")
+			notebookWriteBytes(t, unrelated, []byte("unrelated owner file"))
+			handle := n
+			if endpoint == "destination" {
+				handle = staging
+			}
+			sourceManifest := notebookBytes(t, filepath.Join(source, ".prowl-notebook.json"))
+			destManifest := notebookBytes(t, filepath.Join(destination, ".prowl-notebook.json"))
+			denied := errors.New("registry no longer authorizes abort")
+			if err := handle.AbortRelocation(context.Background(), func(context.Context, string, string) error { return denied }); !errors.Is(err, denied) {
+				t.Fatalf("abort guard error was not preserved: %v", err)
+			}
+			if !bytes.Equal(notebookBytes(t, filepath.Join(source, ".prowl-notebook.json")), sourceManifest) ||
+				!bytes.Equal(notebookBytes(t, filepath.Join(destination, ".prowl-notebook.json")), destManifest) {
+				t.Fatal("denied abort changed a journal")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			err := handle.AbortRelocation(ctx, func(context.Context, string, string) error {
+				cancel()
+				return nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled abort: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(destination, "a.md")); err != nil {
+				t.Fatalf("cancelled abort removed staging content: %v", err)
+			}
+			if err := handle.AbortRelocation(context.Background(), func(_ context.Context, old, next string) error {
+				if old != source || next != destination {
+					return errors.New("wrong source/destination guard binding")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{"a.md", "z.md"} {
+				if _, err := n.Read(context.Background(), path); err != nil {
+					t.Fatalf("source remained blocked after abort: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(destination, path)); !os.IsNotExist(err) {
+					t.Fatalf("private staging copy retained: %s: %v", path, err)
+				}
+			}
+			if !bytes.Equal(notebookBytes(t, filepath.Join(source, "z.md")), originalDurable) ||
+				string(notebookBytes(t, unrelated)) != "unrelated owner file" {
+				t.Fatal("abort modified source annotations or unrelated destination content")
+			}
+			if err := n.DeleteAutomatic(context.Background(), []string{"a.md"}); err != nil {
+				t.Fatalf("privacy purge remained blocked after abort: %v", err)
+			}
+			if _, err := n.Read(context.Background(), "z.md"); err != nil {
+				t.Fatalf("privacy purge removed durable ownership: %v", err)
+			}
+			if err := n.AbortRelocation(context.Background(), func(context.Context, string, string) error {
+				t.Fatal("completed abort rechecked a nonexistent transfer")
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNotebookAbortRelocationPreservesEditedStagingAndResumesAbort(t *testing.T) {
+	n, source, staging, destination := notebookInterruptedRelocation(t)
+	path := filepath.Join(destination, "z.md")
+	original := notebookBytes(t, path)
+	edited := append(append([]byte(nil), original...), []byte("\nHuman changed staging content\n")...)
+	notebookWriteBytes(t, path, edited)
+	guard := func(context.Context, string, string) error { return nil }
+	if err := n.AbortRelocation(context.Background(), guard); !errors.Is(err, knowledge.ErrNotebookConflict) {
+		t.Fatalf("edited staging abort: %v", err)
+	}
+	if !bytes.Equal(notebookBytes(t, path), edited) {
+		t.Fatal("abort overwrote the human staging edit")
+	}
+	if _, err := os.Stat(filepath.Join(destination, "a.md")); err != nil {
+		t.Fatalf("abort deleted a prefix before conflict preflight: %v", err)
+	}
+	if _, err := n.Relocate(context.Background(), destination, func(context.Context, string, string) error {
+		t.Fatal("aborting relocation attempted publication")
+		return nil
+	}); !errors.Is(err, knowledge.ErrNotebookMoving) {
+		t.Fatalf("aborting relocation resumed as a publish: %v", err)
+	}
+	// Only the owner resolves the conflict; abort never reconstructs annotations.
+	notebookWriteBytes(t, path, original)
+	if err := staging.AbortRelocation(context.Background(), guard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Read(context.Background(), "a.md"); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(notebookBytes(t, filepath.Join(source, "z.md")), original) {
+		t.Fatal("abort altered original durable human content")
+	}
+}
+
+func TestNotebookAbortRelocationRefusesCommittedRegistryPointer(t *testing.T) {
+	for _, phase := range []string{"copying-after-cas", "published"} {
+		t.Run(phase, func(t *testing.T) {
+			n, source := notebookFixture(t)
+			putNotebook(t, n, "a.md", knowledge.NotebookAutomatic, "canonical content")
+			original := notebookBytes(t, filepath.Join(source, "a.md"))
+			destination := t.TempDir()
+			canonical := source
+			stop := errors.New("crash after registry commit")
+			_, err := n.Relocate(context.Background(), destination, func(context.Context, string, string) error {
+				canonical = destination
+				if phase == "copying-after-cas" {
+					return stop
+				}
+				notebookWriteBytes(t, filepath.Join(source, "a.md"), append(append([]byte(nil), original...), []byte("\nOwner cleanup conflict\n")...))
+				return nil
+			})
+			if phase == "copying-after-cas" && !errors.Is(err, stop) {
+				t.Fatalf("interrupted CAS: %v", err)
+			}
+			if phase == "published" && !errors.Is(err, knowledge.ErrNotebookConflict) {
+				t.Fatalf("published cleanup interruption: %v", err)
+			}
+			staging, err := knowledge.OpenNotebook(context.Background(), destination, okfv01.Codec{}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer staging.Close()
+			denied := errors.New("registry already points at destination")
+			err = staging.AbortRelocation(context.Background(), func(_ context.Context, old, next string) error {
+				if canonical != old || canonical == next {
+					return denied
+				}
+				return nil
+			})
+			if phase == "copying-after-cas" && !errors.Is(err, denied) {
+				t.Fatalf("ambiguous copying journal bypassed registry guard: %v", err)
+			}
+			if phase == "published" && !errors.Is(err, knowledge.ErrNotebookConflict) {
+				t.Fatalf("published journal was abortable: %v", err)
+			}
+			if !bytes.Equal(notebookBytes(t, filepath.Join(destination, "a.md")), original) {
+				t.Fatal("abort removed or changed already-published canonical content")
+			}
+			notebookWriteBytes(t, filepath.Join(source, "a.md"), original)
+			recovered, err := staging.RecoverRelocation(context.Background(), func(_ context.Context, _, next string) error {
+				if canonical != next {
+					return errors.New("recovery must not publish a new registry pointer")
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer recovered.Close()
+			if _, err := recovered.Read(context.Background(), "a.md"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNotebookAbortRelocationCrashRetryFromDestination(t *testing.T) {
+	for _, cutpoint := range []string{"partial-stage-cleanup", "stage-tombstone", "before-stage-manifest"} {
+		t.Run(cutpoint, func(t *testing.T) {
+			n, source, staging, destination := notebookInterruptedRelocation(t)
+			for _, root := range []string{source, destination} {
+				path := filepath.Join(root, ".prowl-notebook.json")
+				var manifest map[string]any
+				if err := json.Unmarshal(notebookBytes(t, path), &manifest); err != nil {
+					t.Fatal(err)
+				}
+				manifest["transfer"].(map[string]any)["phase"] = "aborting"
+				data, err := json.Marshal(manifest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				notebookWriteBytes(t, path, data)
+			}
+			if err := os.Remove(filepath.Join(destination, "a.md")); err != nil {
+				t.Fatal(err)
+			}
+			if cutpoint != "partial-stage-cleanup" {
+				if err := os.Remove(filepath.Join(destination, "z.md")); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(destination, ".prowl-notebook.json")
+				if cutpoint == "before-stage-manifest" {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					var manifest map[string]any
+					if err := json.Unmarshal(notebookBytes(t, path), &manifest); err != nil {
+						t.Fatal(err)
+					}
+					delete(manifest, "transfer")
+					manifest["notes"] = map[string]any{}
+					manifest["retired"] = source
+					data, err := json.Marshal(manifest)
+					if err != nil {
+						t.Fatal(err)
+					}
+					notebookWriteBytes(t, path, data)
+				}
+			}
+			handle := staging
+			if cutpoint == "before-stage-manifest" {
+				handle = n // No notebook was yet claimed at the destination.
+			}
+			if err := handle.AbortRelocation(context.Background(), func(_ context.Context, old, next string) error {
+				if old != source || next != destination {
+					return errors.New("wrong abort binding")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n.Read(context.Background(), "a.md"); err != nil {
+				t.Fatalf("source remained blocked after abort recovery: %v", err)
+			}
+			if err := n.DeleteAutomatic(context.Background(), []string{"a.md"}); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{"a.md", "z.md"} {
+				if _, err := os.Stat(filepath.Join(destination, path)); !os.IsNotExist(err) {
+					t.Fatalf("staging content stranded after abort recovery: %s: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestNotebookEntriesListsMetadataWithoutReadingOrRecoveringBodies(t *testing.T) {
+	n, root := notebookFixture(t)
+	ctx := context.Background()
+	putNotebook(t, n, "z.md", knowledge.NotebookAutomatic, "automatic observation")
+	putNotebook(t, n, "a.md", knowledge.NotebookDurable, "durable generated")
+	notebookWriteBytes(t, filepath.Join(root, "unowned.md"), []byte("unowned invalid Markdown"))
+	// Metadata enumeration must still work when selected canonical reads would
+	// reject an oversized file or replacement symlink. It never reads either.
+	oversized := bytes.Repeat([]byte("x"), int(knowledge.MaxDocumentBytes)+1)
+	notebookWriteBytes(t, filepath.Join(root, "a.md"), oversized)
+	outside := filepath.Join(t.TempDir(), "owner.md")
+	notebookWriteBytes(t, outside, []byte("outside owner content"))
+	if err := os.Remove(filepath.Join(root, "z.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "z.md")); err != nil {
+		t.Fatal(err)
+	}
+	assertEntries := func() {
+		t.Helper()
+		entries, err := n.Entries(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 2 ||
+			entries[0] != (knowledge.NotebookEntryInfo{Path: "a.md", Kind: knowledge.NotebookDurable, ID: "a.md"}) ||
+			entries[1] != (knowledge.NotebookEntryInfo{Path: "z.md", Kind: knowledge.NotebookAutomatic, ID: "z.md"}) {
+			t.Fatalf("wrong owned metadata/order: %+v", entries)
+		}
+	}
+	assertEntries()
+	for _, path := range []string{"a.md", "z.md"} {
+		if _, err := n.Read(ctx, path); err == nil {
+			t.Fatalf("metadata enumeration replaced canonical validation for %s", path)
+		}
+	}
+	manifestPath := filepath.Join(root, ".prowl-notebook.json")
+	var manifest map[string]any
+	if err := json.Unmarshal(notebookBytes(t, manifestPath), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256([]byte("prior canonical bytes"))
+	manifest["pending"] = map[string]any{
+		"path": "a.md", "before": hex.EncodeToString(digest[:]), "after": "",
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notebookWriteBytes(t, manifestPath, data)
+	// Recovering this pending mutation would attempt an oversized body read.
+	// Entries must leave that reconciliation to an explicit canonical operation.
+	assertEntries()
+	if !bytes.Equal(notebookBytes(t, manifestPath), data) {
+		t.Fatal("metadata enumeration mutated the pending journal")
+	}
+	if string(notebookBytes(t, outside)) != "outside owner content" {
+		t.Fatal("metadata enumeration touched a replacement symlink target")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := n.Entries(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled metadata enumeration: %v", err)
+	}
+}
+
+func TestNotebookEntriesHonorsRelocationState(t *testing.T) {
+	n, _, staging, _ := notebookInterruptedRelocation(t)
+	for _, handle := range []*knowledge.Notebook{n, staging} {
+		if _, err := handle.Entries(context.Background()); !errors.Is(err, knowledge.ErrNotebookMoving) {
+			t.Fatalf("enumerated a pending relocation endpoint: %v", err)
+		}
+	}
+	if err := n.AbortRelocation(context.Background(), func(context.Context, string, string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := n.Entries(context.Background())
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("active source metadata after abort: %+v, %v", entries, err)
+	}
+	if _, err := staging.Entries(context.Background()); !errors.Is(err, knowledge.ErrNotebookRetired) {
+		t.Fatalf("enumerated a retired destination: %v", err)
+	}
+}
+
+func TestNotebookReadSnapshotAutomaticRejectsHumanEditsWithoutChangingRead(t *testing.T) {
+	n, root := notebookFixture(t)
+	ctx := context.Background()
+	putNotebook(t, n, "automatic.md", knowledge.NotebookAutomatic, "owned observation")
+	path := filepath.Join(root, "automatic.md")
+	original := notebookBytes(t, path)
+	doc, snapshot, err := n.ReadSnapshot(ctx, "automatic.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(snapshot, original) || !bytes.Contains(doc.Body, []byte("owned observation")) {
+		t.Fatal("strict snapshot did not return exact canonical content")
+	}
+	edited := append(append([]byte(nil), original...), []byte("\nHuman automatic annotation\n")...)
+	notebookWriteBytes(t, path, edited)
+	doc, snapshot, err = n.ReadSnapshot(ctx, "automatic.md")
+	if !errors.Is(err, knowledge.ErrNotebookConflict) || doc != nil || snapshot != nil {
+		t.Fatalf("edited automatic snapshot exposed unvalidated content: %+v, %q, %v", doc, snapshot, err)
+	}
+	read, err := n.Read(ctx, "automatic.md")
+	if err != nil || !bytes.Contains(read.Body, []byte("Human automatic annotation")) {
+		t.Fatalf("ordinary Read no longer exposes preserved human content: %+v, %v", read, err)
+	}
+	if !bytes.Equal(notebookBytes(t, path), edited) {
+		t.Fatal("strict snapshot overwrote a human edit")
+	}
+}
+
+func TestNotebookReadSnapshotDurablePreservesHumanBytesAndRejectsOwnedEdits(t *testing.T) {
+	n, root := notebookFixture(t)
+	ctx := context.Background()
+	putNotebook(t, n, "durable.md", knowledge.NotebookDurable, "owned generated paragraph")
+	path := filepath.Join(root, "durable.md")
+	original := notebookBytes(t, path)
+	human := bytes.Replace(original, []byte("---\n"), []byte("---\n# human YAML comment\ncustom: 'exact owner quotes'\n"), 1)
+	human = bytes.Replace(human, []byte("title: Notebook test"), []byte("title: Owner title"), 1)
+	human = bytes.Replace(human, []byte("<!-- prowl:note:start -->"), []byte("Human introduction\n\n<!-- prowl:note:start -->"), 1)
+	human = append(human, []byte("\nHuman trailing annotations\n")...)
+	notebookWriteBytes(t, path, human)
+	doc, snapshot, err := n.ReadSnapshot(ctx, "durable.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(snapshot, human) || doc.Title != "Owner title" ||
+		!bytes.Contains(doc.Body, []byte("Human introduction")) ||
+		!bytes.Contains(doc.Body, []byte("Human trailing annotations")) {
+		t.Fatalf("durable snapshot changed or excluded human content: %+v, %q", doc, snapshot)
+	}
+	for _, edit := range []string{"generated-paragraph", "missing-marker", "duplicate-marker"} {
+		t.Run(edit, func(t *testing.T) {
+			var changed []byte
+			switch edit {
+			case "generated-paragraph":
+				changed = bytes.Replace(human, []byte("owned generated paragraph"), []byte("human correction inside owned block"), 1)
+			case "missing-marker":
+				changed = bytes.Replace(human, []byte("<!-- prowl:note:end -->"), nil, 1)
+			case "duplicate-marker":
+				changed = append(append([]byte(nil), human...), []byte("\n<!-- prowl:note:start -->\n")...)
+			}
+			notebookWriteBytes(t, path, changed)
+			doc, snapshot, err := n.ReadSnapshot(ctx, "durable.md")
+			if !errors.Is(err, knowledge.ErrNotebookConflict) || doc != nil || snapshot != nil {
+				t.Fatalf("owned durable edit accepted as a strict snapshot: %+v, %q, %v", doc, snapshot, err)
+			}
+			if _, err := n.Read(ctx, "durable.md"); err != nil {
+				t.Fatalf("ordinary Read rejected preserved durable content: %v", err)
+			}
+			if !bytes.Equal(notebookBytes(t, path), changed) {
+				t.Fatal("strict snapshot changed conflicting durable content")
+			}
+		})
+	}
+}
+
+func TestNotebookReadSnapshotAutomaticMalformedEditIsOwnershipConflict(t *testing.T) {
+	n, root := notebookFixture(t)
+	putNotebook(t, n, "a.md", knowledge.NotebookAutomatic, "owned generated content")
+	path := filepath.Join(root, "a.md")
+	original := notebookBytes(t, path)
+	malformed := bytes.Replace(original, []byte("type: Playbook"), []byte("type: [unterminated"), 1)
+	notebookWriteBytes(t, path, malformed)
+	doc, data, err := n.ReadSnapshot(context.Background(), "a.md")
+	if !errors.Is(err, knowledge.ErrNotebookConflict) || doc != nil || data != nil {
+		t.Fatalf("malformed automatic edit bypassed full-file ownership conflict: %+v, %q, %v", doc, data, err)
+	}
+	if !bytes.Equal(notebookBytes(t, path), malformed) {
+		t.Fatal("malformed human edit was rewritten")
+	}
+}

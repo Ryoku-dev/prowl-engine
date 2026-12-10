@@ -27,17 +27,27 @@ const (
 
 func registerResources(server *sdk.Server, h *handlers) {
 	server.AddResource(&sdk.Resource{URI: "prowl://workspaces", Name: "workspaces", Title: "Known workspaces", Description: "Current local workspace metadata.", MIMEType: "application/json", Annotations: resourceAnnotations(h.root, 0.8)}, h.readWorkspaces)
-	server.AddResource(&sdk.Resource{URI: "prowl://workspace/current/overview", Name: "current-overview", Title: "Current workspace overview", Description: "Structural project overview.", MIMEType: "application/json", Annotations: resourceAnnotations(h.root, 0.8)}, h.readOverview)
+	server.AddResource(&sdk.Resource{URI: "prowl://workspace/current/overview", Name: "current-overview", Title: "Current workspace overview", Description: "Structural project overview.", MIMEType: "application/json", Annotations: resourceAnnotations(h.root, 0.8)}, sourceResource(h, (*handlers).readOverview))
 	knowledgeRoot := ""
 	knowledgeIndex := ""
 	if h.knowledge != nil {
 		knowledgeRoot = h.knowledge.Root
 		knowledgeIndex = filepath.Join(h.knowledge.Root, "index.md")
 	}
-	server.AddResource(&sdk.Resource{URI: "prowl://workspace/current/knowledge/index", Name: "knowledge-index", Title: "Knowledge index", Description: "Canonical marker-owned OKF knowledge index.", MIMEType: "text/markdown", Annotations: resourceAnnotations(knowledgeIndex, 0.9)}, h.readKnowledgeIndex)
-	server.AddResource(&sdk.Resource{URI: "prowl://workspace/current/changes", Name: "current-changes", Title: "Current Git changes", Description: "Project-relative changed and untracked paths.", MIMEType: "application/json", Annotations: resourceAnnotations(h.root, 0.9)}, h.readChanges)
-	server.AddResourceTemplate(&sdk.ResourceTemplate{URITemplate: "prowl://workspace/current/concept/{id}", Name: "concept", Title: "Knowledge concept", Description: "Canonical OKF concept by durable ID.", MIMEType: "text/markdown", Annotations: resourceAnnotations(knowledgeRoot, 0.9)}, h.readConcept)
-	server.AddResourceTemplate(&sdk.ResourceTemplate{URITemplate: "prowl://workspace/current/source/{+path}", Name: "source", Title: "Project source", Description: "Project-relative source file with traversal protection.", MIMEType: "text/plain", Annotations: resourceAnnotations(h.root, 0.8)}, h.readSource)
+	server.AddResource(&sdk.Resource{URI: "prowl://workspace/current/knowledge/index", Name: "knowledge-index", Title: "Knowledge index", Description: "Canonical marker-owned OKF knowledge index.", MIMEType: "text/markdown", Annotations: resourceAnnotations(knowledgeIndex, 0.9)}, sourceResource(h, (*handlers).readKnowledgeIndex))
+	server.AddResource(&sdk.Resource{URI: "prowl://workspace/current/changes", Name: "current-changes", Title: "Current Git changes", Description: "Project-relative changed and untracked paths.", MIMEType: "application/json", Annotations: resourceAnnotations(h.root, 0.9)}, sourceResource(h, (*handlers).readChanges))
+	server.AddResourceTemplate(&sdk.ResourceTemplate{URITemplate: "prowl://workspace/current/concept/{id}", Name: "concept", Title: "Knowledge concept", Description: "Canonical OKF concept by durable ID.", MIMEType: "text/markdown", Annotations: resourceAnnotations(knowledgeRoot, 0.9)}, sourceResource(h, (*handlers).readConcept))
+	server.AddResourceTemplate(&sdk.ResourceTemplate{URITemplate: "prowl://workspace/current/source/{+path}", Name: "source", Title: "Project source", Description: "Project-relative source file with traversal protection.", MIMEType: "text/plain", Annotations: resourceAnnotations(h.root, 0.8)}, sourceResource(h, (*handlers).readSource))
+}
+
+func sourceResource(h *handlers, fn func(*handlers, context.Context, *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error)) func(context.Context, *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
+	return func(ctx context.Context, request *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
+		source, err := h.sourceForCall(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return fn(source, ctx, request)
+	}
 }
 
 func resourceAnnotations(path string, priority float64) *sdk.Annotations {
@@ -56,11 +66,6 @@ func (h *handlers) readWorkspaces(_ context.Context, request *sdk.ReadResourceRe
 }
 
 func (h *handlers) readOverview(ctx context.Context, request *sdk.ReadResourceRequest) (*sdk.ReadResourceResult, error) {
-	if h.beforeCall != nil {
-		if err := h.beforeCall(ctx); err != nil {
-			return nil, err
-		}
-	}
 	if h.q == nil {
 		return nil, sdk.ResourceNotFoundError(request.Params.URI)
 	}

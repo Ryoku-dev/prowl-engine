@@ -36,6 +36,7 @@ func TestManagedRefreshRecoversAfterProcessKill(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires Unix process termination")
 	}
+	isolateApplicationBrain(t)
 	root, state := t.TempDir(), t.TempDir()
 	file := filepath.Join(root, "sample.go")
 	if err := os.WriteFile(file, []byte("package sample\nfunc OldBeacon() {}\n"), 0600); err != nil {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/neur0map/prowl/internal/config"
 	"github.com/neur0map/prowl/internal/store"
+	"github.com/neur0map/prowl/internal/workspace"
 )
 
 func copyDir(t *testing.T, src, dst string) {
@@ -47,10 +48,6 @@ func TestRunInit(t *testing.T) {
 		t.Fatalf("indexed = %d, want 11", sum.Indexed)
 	}
 
-	// Workspace + index exist.
-	if _, err := os.Stat(filepath.Join(root, ".prowl", "index.db")); err != nil {
-		t.Fatalf("index.db missing: %v", err)
-	}
 	// .mcp.json registers prowl.
 	mcpData, err := os.ReadFile(filepath.Join(root, ".mcp.json"))
 	if err != nil || !strings.Contains(string(mcpData), `"prowl"`) {
@@ -67,7 +64,11 @@ func TestRunInit(t *testing.T) {
 		t.Fatalf(".gitignore = %q", gi)
 	}
 	// Store actually populated.
-	s, err := store.Open(filepath.Join(root, ".prowl", "index.db"))
+	ws, err := workspace.Resolve(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Open(ws.DB)
 	if err != nil {
 		t.Fatal(err)
 	}

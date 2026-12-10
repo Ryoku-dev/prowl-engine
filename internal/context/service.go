@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/neur0map/prowl/internal/assist"
+	"github.com/neur0map/prowl/internal/brain"
 	"github.com/neur0map/prowl/internal/knowledge"
 	"github.com/neur0map/prowl/internal/store"
 )
@@ -26,28 +27,34 @@ type Service struct {
 	ProjectLocalKnowledge []*knowledge.Document
 	ProjectLocalRoot      *os.Root
 	Root                  string
-	Estimator             CostEstimator
-	Tracer                Tracer
-	Reranker              SemanticReranker
-	Embedder              assist.Embedder
-	KnowledgeEmbedder     assist.Embedder
-	Now                   func() time.Time
-	knowledgeSnapshot     []*knowledge.Document
-	knowledgeSnapshotSet  bool
-	knowledgeIndexPinned  bool
-	IgnoreAutomatic       bool
-	OnSearch              func(Request, Packet)
+	Brain                 *brain.Catalog
+	MemoryOwner           brain.Owner
+	// MemorySession resolves transport-specific session defaults at the request
+	// boundary. Retrieval itself never reads environment variables.
+	MemorySession        func(context.Context) string
+	brainSnapshot        *brainSnapshot
+	Estimator            CostEstimator
+	Tracer               Tracer
+	Reranker             SemanticReranker
+	Embedder             assist.Embedder
+	KnowledgeEmbedder    assist.Embedder
+	Now                  func() time.Time
+	knowledgeSnapshot    []*knowledge.Document
+	knowledgeSnapshotSet bool
+	knowledgeIndexPinned bool
+	IgnoreAutomatic      bool
+	OnSearch             func(context.Context, Request, Packet)
 	// RequirePublished rejects structural reads while a failed refresh is
 	// awaiting repair. Low-level callers remain compatible by leaving it false.
 	RequirePublished bool
 	ReadGuard        store.ReadGuard
 }
 
-func (service *Service) beginRead() (func(), error) {
+func (service *Service) beginRead(ctx context.Context) (func(), error) {
 	if service.ReadGuard == nil {
 		return func() {}, nil
 	}
-	return service.ReadGuard(context.Background())
+	return service.ReadGuard(ctx)
 }
 
 func (service *Service) knowledgeCandidates(question string) ([]Candidate, error) {
@@ -57,7 +64,11 @@ func (service *Service) knowledgeCandidates(question string) ([]Candidate, error
 	}
 	primary := knowledgeCandidatesFromDocuments(docs, service.Root, question, nil)
 	for index, repository := range service.AdditionalKnowledge {
-		extra, err := knowledgeCandidates(repository, service.Root, question)
+		var docs []*knowledge.Document
+		if repository != nil {
+			docs, err = repository.List()
+		}
+		extra := knowledgeCandidatesFromDocuments(service.reviewedDocuments(docs), service.Root, question, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -72,7 +83,7 @@ func (service *Service) knowledgeCandidates(question string) ([]Candidate, error
 		}
 		primary = append(primary, extra...)
 	}
-	local := knowledgeCandidatesFromDocuments(service.ProjectLocalKnowledge, service.Root, question, service.ProjectLocalRoot)
+	local := knowledgeCandidatesFromDocuments(service.reviewedDocuments(service.ProjectLocalKnowledge), service.Root, question, service.ProjectLocalRoot)
 	for i := range local {
 		local[i].WhySelected = append(local[i].WhySelected, "project-local knowledge only")
 		if len(local[i].Citations) > 0 {
@@ -89,7 +100,18 @@ func (service *Service) knowledgeCandidates(question string) ([]Candidate, error
 
 // Search retrieves, ranks, and packs curated knowledge plus raw source evidence.
 func (service *Service) Search(request Request) (packet Packet, err error) {
-	release, err := service.beginRead()
+	return service.SearchContext(request.Context, request)
+}
+
+// SearchContext retrieves source, reviewed policy, and scoped observational
+// memory using the actual execution context.
+func (service *Service) SearchContext(ctx context.Context, request Request) (packet Packet, err error) {
+	ctx = service.requestContext(ctx, request)
+	request.Context = ctx
+	if err := ctx.Err(); err != nil {
+		return Packet{}, err
+	}
+	release, err := service.beginRead(ctx)
 	if err != nil {
 		return Packet{}, err
 	}
@@ -111,7 +133,7 @@ func (service *Service) Search(request Request) (packet Packet, err error) {
 	if err != nil {
 		return Packet{}, err
 	}
-	curated, err := service.indexedKnowledgeCandidates(request.Question)
+	curated, err := service.indexedKnowledgeCandidatesContext(ctx, request.Question)
 	if err != nil {
 		return Packet{}, err
 	}
@@ -119,7 +141,7 @@ func (service *Service) Search(request Request) (packet Packet, err error) {
 	if err != nil {
 		return Packet{}, err
 	}
-	semantic, err := service.semanticSourceCandidates(request.Question, 24)
+	semantic, err := service.semanticSourceCandidatesContext(ctx, request.Question, 24)
 	if err != nil {
 		return Packet{}, err
 	}
@@ -142,6 +164,11 @@ func (service *Service) Search(request Request) (packet Packet, err error) {
 	candidates = append(candidates, paths...)
 	applySymbolMatch(candidates, service.Store, request.Question)
 	applyPathMatch(candidates, request.Question)
+	memories, more, err := service.brainCandidates(ctx, request)
+	if err != nil {
+		return Packet{}, err
+	}
+	candidates = append(candidates, memories...)
 	reranker := service.Reranker
 	if request.Reranker != nil {
 		reranker = request.Reranker
@@ -151,17 +178,32 @@ func (service *Service) Search(request Request) (packet Packet, err error) {
 	if err != nil {
 		return Packet{}, err
 	}
+	if more {
+		packet.Omitted["memory_scan"]++
+		packet.Next = append(packet.Next, "More scoped memory may match; refine the question or use prowl brain recall.")
+	}
 	packet.TraceID = newTraceID()
 	service.finishPacket(request, &packet)
 	if service.OnSearch != nil {
-		service.OnSearch(request, packet)
+		service.OnSearch(ctx, request, packet)
 	}
 	return packet, nil
 }
 
 // Get fetches selected IDs with the same budget and packet contract.
 func (service *Service) Get(request Request) (packet Packet, err error) {
-	release, err := service.beginRead()
+	return service.GetContext(request.Context, request)
+}
+
+// GetContext recovers qualified memory refs without resolving their anchors
+// against the requesting service's source root.
+func (service *Service) GetContext(ctx context.Context, request Request) (packet Packet, err error) {
+	ctx = service.requestContext(ctx, request)
+	request.Context = ctx
+	if err := ctx.Err(); err != nil {
+		return Packet{}, err
+	}
+	release, err := service.beginRead(ctx)
 	if err != nil {
 		return Packet{}, err
 	}
@@ -190,7 +232,29 @@ func (service *Service) Get(request Request) (packet Packet, err error) {
 	var candidates []Candidate
 	missing := 0
 	stale := 0
+	var memoryOmittedIDs []string
+	memoryBudget := 0
 	for _, id := range request.IDs {
+		if strings.HasPrefix(id, "brain:") {
+			candidate, ok, getErr := service.brainByID(ctx, request, id)
+			if errors.Is(getErr, errBrainBudget) {
+				memoryBudget++
+				if len(memoryOmittedIDs) < 8 {
+					memoryOmittedIDs = append(memoryOmittedIDs, id)
+				}
+				continue
+			}
+			if getErr != nil {
+				return Packet{}, getErr
+			}
+			if !ok {
+				missing++
+				continue
+			}
+			candidate.DirectMatch = true
+			candidates = append(candidates, candidate)
+			continue
+		}
 		if candidate, ok := knowledgeByID[id]; ok {
 			candidate.DirectMatch = true
 			candidates = append(candidates, candidate)
@@ -217,6 +281,14 @@ func (service *Service) Get(request Request) (packet Packet, err error) {
 	packet, err = Pack(request, candidates, service.Estimator)
 	if err != nil {
 		return Packet{}, err
+	}
+	if memoryBudget > 0 {
+		packet.Omitted["memory_budget"] = memoryBudget
+		packet.OmittedIDs = uniqueStrings(append(packet.OmittedIDs, memoryOmittedIDs...))
+		if len(packet.OmittedIDs) > 8 {
+			packet.OmittedIDs = packet.OmittedIDs[:8]
+		}
+		packet.Next = append(packet.Next, "Recover qualified memory with prowl brain show REF using a bounded window.")
 	}
 	if stale > 0 {
 		packet.Omitted["stale"] = stale

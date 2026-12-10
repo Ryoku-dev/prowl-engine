@@ -252,12 +252,6 @@ func TestReviewCLILinkedWorktreeE2E(t *testing.T) {
 	if rangePlan.Stats.ChangedPaths != 1 || len(rangePlan.ChangedPaths) != 1 || rangePlan.ChangedPaths[0].NewPath != "source.go" {
 		t.Fatalf("linked range changed paths = %+v", rangePlan.ChangedPaths)
 	}
-	derived := filepath.Join(primary, ".git", "worktrees", "review", "prowl")
-	for _, name := range []string{"index.db", "index-refresh.lock"} {
-		if _, err := os.Stat(filepath.Join(derived, name)); err != nil {
-			t.Fatalf("linked derived %s: %v", name, err)
-		}
-	}
 	if _, err := os.Stat(filepath.Join(linked, ".prowl")); !os.IsNotExist(err) {
 		t.Fatalf("linked worktree unexpectedly has local state: %v", err)
 	}

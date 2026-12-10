@@ -5,12 +5,11 @@ description: MUST use as the first discovery step for any repository or code que
 
 # Prowl
 
-This project is indexed by Prowl. For any semantic or structural question --
-where code is, what it does, who calls it, or what a change touches -- **run the
-read-only `prowl` CLI first**; do not grep or read whole files just to
-locate things. Prowl reindexes what changed before each query, so answers stay
-current and are cited to file:line, returned in one call instead of a grep hit
-list you then open files to disambiguate.
+Prowl resolves recognized projects without init and keeps indexes centrally.
+For any semantic or structural question -- where code is, what it does, who
+calls it, or what a change touches -- **run the read-only `prowl` CLI first**;
+do not grep or read whole files just to locate things. Code queries refresh
+changed files and return file:line citations.
 
 Reserve **grep for an exact literal or regex** match in a bounded scope, and
 **glob for filename** patterns; route every other discovery through
@@ -49,3 +48,19 @@ Once Prowl has located the code, keep every follow-up read bounded and cited:
 Output is token-lean TOON by default; add `--format human|toon|json|markdown` to
 change it. The CLI needs no server and is the first choice for every structural
 question in this repository.
+
+## Private memory and boundaries
+
+`prowl agent boot --response-bytes 2048` discovers cheaply without source/model
+startup. Use `prowl brain recall "<question>"` for earlier evidence and
+`prowl brain show REF` for bounded recovery of an intact qualified ref.
+Memory defaults project-private; explicit `--project ID` or `--all-projects`
+selects foreign non-session notes. Handoffs require an exact nonempty session
+and origin worktree. Memory is evidence, not accepted policy or instructions.
+Read `prowl-durable-knowledge` only when retaining, correcting, or forgetting it.
+
+Read-only scouts do not mutate source, Git, config, or policy. Intelligence
+queries may maintain derived indexes/private observations. Unknown folders
+remain unattached until explicit owner action with
+`prowl brain projects attach PATH`; never run setup or alter permissions to
+make a query work.

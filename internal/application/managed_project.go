@@ -34,7 +34,7 @@ func (p *Project) RefreshManagedProject(ctx context.Context) error {
 }
 
 func (p *Project) refreshExistingKnowledge(ctx context.Context) error {
-	legacy, err := workspace.ResolveContext(ctx, p.Workspace.Root)
+	legacy, err := workspace.LocateContext(ctx, p.Workspace.Root)
 	if err != nil && !errors.Is(err, workspace.ErrNotFound) {
 		return err
 	}
@@ -64,7 +64,14 @@ var managedVectorBudget = index.VectorBudget{MaxDuration: 10 * time.Second}
 
 // OpenManagedProject keeps index and knowledge state under the host's state directory.
 func OpenManagedProject(ctx context.Context, root, state string) (*Project, error) {
-	root, err := filepath.Abs(root)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	root, err := filepath.Abs(resolveStart(ctx, root))
+	if err != nil {
+		return nil, err
+	}
+	root, err = filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil, err
 	}
@@ -79,19 +86,41 @@ func OpenManagedProject(ctx context.Context, root, state string) (*Project, erro
 	if !info.IsDir() {
 		return nil, fmt.Errorf("project root is not a directory")
 	}
+	identity, err := workspace.LocateContext(ctx, root)
+	if errors.Is(err, workspace.ErrNotFound) || (err == nil && identity.Root != root) {
+		identity, err = workspace.AttachContext(ctx, root)
+	}
+	if err != nil {
+		return nil, err
+	}
+	current, err := os.Stat(root)
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, current) {
+		return nil, index.ErrSourcesChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(state, 0o700); err != nil {
+		return nil, err
+	}
+	state, err = filepath.EvalSymlinks(state)
+	if err != nil {
 		return nil, err
 	}
 	model, err := embed.Load()
 	if err != nil {
 		return nil, err
 	}
-	w := &workspace.Workspace{Root: root, Path: state, Derived: state,
-		DB: filepath.Join(state, "index.db"), Knowledge: filepath.Join(state, "knowledge"),
-		Proposals: filepath.Join(state, "proposals"), Cache: filepath.Join(state, "cache"), Logs: filepath.Join(state, "logs")}
+	w := *identity
+	w.Root, w.Path, w.Derived = root, state, state
+	w.DB, w.Knowledge = filepath.Join(state, "index.db"), filepath.Join(state, "knowledge")
+	w.Proposals, w.Cache, w.Logs = filepath.Join(state, "proposals"), filepath.Join(state, "cache"), filepath.Join(state, "logs")
 	project, err := assembleProject(ctx, root, Options{EnableAI: true, VectorBudget: managedVectorBudget, ReviewStateRoot: filepath.Join(state, "review"), InferencerProvider: func(context.Context, config.Config) assist.Inferencer {
 		return assist.Composite{Emb: model}
-	}}, func(context.Context, string) (*workspace.Workspace, error) { return w, nil },
+	}}, func(context.Context, string) (*workspace.Workspace, error) { return &w, nil },
 		func(context.Context, string) (config.Config, error) { return config.Default(), nil },
 		func(_ context.Context, path string) (*store.Store, error) { return store.Open(path) })
 	if err != nil {

@@ -6,12 +6,14 @@ import (
 	"context"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/neur0map/prowl/internal/brain"
 	"github.com/neur0map/prowl/internal/capability"
 	contextpacket "github.com/neur0map/prowl/internal/context"
 	"github.com/neur0map/prowl/internal/doctor"
 	"github.com/neur0map/prowl/internal/knowledge"
 	"github.com/neur0map/prowl/internal/query"
 	"github.com/neur0map/prowl/internal/store"
+	"github.com/neur0map/prowl/internal/workspace"
 )
 
 // ReindexFunc refreshes the index and returns a human-readable summary.
@@ -21,16 +23,20 @@ type ReindexFunc func(ctx context.Context) (string, error)
 type DoctorFunc func(ctx context.Context) (doctor.Report, error)
 
 type handlers struct {
-	q            *query.Querier
-	store        *store.Store
-	reindex      ReindexFunc
-	doctor       DoctorFunc
-	onCall       func()
-	beforeCall   func(context.Context) error
-	context      *contextpacket.Service
-	knowledge    *knowledge.Repository
-	capabilities *capability.Catalog
-	root         string
+	q             *query.Querier
+	store         *store.Store
+	reindex       ReindexFunc
+	doctor        DoctorFunc
+	onCall        func()
+	beforeCall    func(context.Context) error
+	context       *contextpacket.Service
+	knowledge     *knowledge.Repository
+	capabilities  *capability.Catalog
+	root          string
+	workspace     *workspace.Workspace
+	brain         *brain.Catalog
+	source        *sourceState
+	memoryContext *contextpacket.Service
 }
 
 // Empty is the input type for tools that take no arguments.
@@ -44,7 +50,22 @@ func NewServer(q *query.Querier, st *store.Store, version string, reindex Reinde
 // NewServerWithOptions builds legacy, core, or combined MCP surfaces.
 func NewServerWithOptions(q *query.Querier, st *store.Store, version string, reindex ReindexFunc, doctorFn DoctorFunc, onCall func(), options ServerOptions) *sdk.Server {
 	options.normalize()
-	h := &handlers{q: q, store: st, reindex: reindex, doctor: doctorFn, onCall: onCall, beforeCall: options.BeforeCall, context: options.Context, knowledge: options.Knowledge, capabilities: options.Capabilities, root: options.Root}
+	h := &handlers{q: q, store: st, reindex: reindex, doctor: doctorFn, onCall: onCall, beforeCall: options.BeforeCall, context: options.Context, knowledge: options.Knowledge, capabilities: options.Capabilities, root: options.Root, workspace: options.Workspace, brain: options.Brain}
+	if h.workspace != nil {
+		h.root = h.workspace.Root
+	}
+	if h.root == "" && h.context != nil {
+		h.root = h.context.Root
+	}
+	if options.LoadSource != nil {
+		h.source = &sourceState{load: options.LoadSource}
+	}
+	if h.brain != nil {
+		h.memoryContext = &contextpacket.Service{Root: h.root, Brain: h.brain, MemoryOwner: h.memoryOwner()}
+		if h.context != nil {
+			h.memoryContext.IgnoreAutomatic = h.context.IgnoreAutomatic
+		}
+	}
 	var server *sdk.Server
 	if options.Surface == SurfaceLegacy || options.Surface == SurfaceAll {
 		server = newLegacyServer(h, version)
@@ -63,45 +84,45 @@ func newLegacyServer(h *handlers, version string) *sdk.Server {
 	s := sdk.NewServer(&sdk.Implementation{Name: "prowl", Version: version}, nil)
 
 	sdk.AddTool(s, &sdk.Tool{Name: "find_symbol",
-		Description: "Find symbols (functions, settings, keybinds, components, ids) by name."}, tracked(h, h.findSymbol))
+		Description: "Find symbols (functions, settings, keybinds, components, ids) by name."}, tracked(h, (*handlers).findSymbol))
 	sdk.AddTool(s, &sdk.Tool{Name: "find_references",
-		Description: "Where a symbol (id from find_symbol) is used: config/resource reference edges, or cited file:line:text call sites for code symbols, each tagged with its enclosing (calling) function when the usage sits inside one."}, tracked(h, h.findReferences))
+		Description: "Where a symbol (id from find_symbol) is used: config/resource reference edges, or cited file:line:text call sites for code symbols, each tagged with its enclosing (calling) function when the usage sits inside one."}, tracked(h, (*handlers).findReferences))
 	sdk.AddTool(s, &sdk.Tool{Name: "find_callers",
-		Description: "Configs/scripts that include, exec, or bind to a file."}, tracked(h, h.findCallers))
+		Description: "Configs/scripts that include, exec, or bind to a file."}, tracked(h, (*handlers).findCallers))
 	sdk.AddTool(s, &sdk.Tool{Name: "find_callees",
-		Description: "What a file includes, execs, or binds to."}, tracked(h, h.findCallees))
+		Description: "What a file includes, execs, or binds to."}, tracked(h, (*handlers).findCallees))
 	sdk.AddTool(s, &sdk.Tool{Name: "file_relations",
-		Description: "A file's defined symbols and include neighbors."}, tracked(h, h.fileRelations))
+		Description: "A file's defined symbols and include neighbors."}, tracked(h, (*handlers).fileRelations))
 	sdk.AddTool(s, &sdk.Tool{Name: "blast_radius",
-		Description: "Change impact of a file: total dependent count, a breakdown by subsystem (the hubs driving it), and the direct importers."}, tracked(h, h.blastRadius))
+		Description: "Change impact of a file: total dependent count, a breakdown by subsystem (the hubs driving it), and the direct importers."}, tracked(h, (*handlers).blastRadius))
 	sdk.AddTool(s, &sdk.Tool{Name: "entrypoints_for",
-		Description: "Root files from which a file is reachable (its entry points)."}, tracked(h, h.entrypointsFor))
+		Description: "Root files from which a file is reachable (its entry points)."}, tracked(h, (*handlers).entrypointsFor))
 	sdk.AddTool(s, &sdk.Tool{Name: "tests_for",
-		Description: "Test files covering a file: colocated tests or tests that import it (conventional match first). For a config/script with no tests, the configs/keybinds that launch it."}, tracked(h, h.testsFor))
+		Description: "Test files covering a file: colocated tests or tests that import it (conventional match first). For a config/script with no tests, the configs/keybinds that launch it."}, tracked(h, (*handlers).testsFor))
 	sdk.AddTool(s, &sdk.Tool{Name: "similar_code",
-		Description: "Search file content. Hybrid vector and full-text when the semantic layer is enabled, else full-text. Returns cited snippets."}, tracked(h, h.similarCode))
+		Description: "Search file content. Hybrid vector and full-text when the semantic layer is enabled, else full-text. Returns cited snippets."}, tracked(h, (*handlers).similarCode))
 	sdk.AddTool(s, &sdk.Tool{Name: "smart_search",
-		Description: "Assist-augmented search: rewrites the query, runs hybrid retrieval, and reranks. Best for fuzzy/natural-language queries. Falls back to full-text when the semantic layer is off."}, tracked(h, h.smartSearch))
+		Description: "Assist-augmented search: rewrites the query, runs hybrid retrieval, and reranks. Best for fuzzy/natural-language queries. Falls back to full-text when the semantic layer is off."}, tracked(h, (*handlers).smartSearch))
 	sdk.AddTool(s, &sdk.Tool{Name: "search_docs",
-		Description: "Search external documentation ingested via `prowl docs add` (crawled library/framework docs or a local Markdown tree): a small, cited, budget-bounded context packet. For this repo's code use search_context or similar_code."}, tracked(h, h.searchDocs))
+		Description: "Search external documentation ingested via `prowl docs add` (crawled library/framework docs or a local Markdown tree): a small, cited, budget-bounded context packet. For this repo's code use search_context or similar_code."}, tracked(h, (*handlers).searchDocs))
 	sdk.AddTool(s, &sdk.Tool{Name: "architecture_violations",
-		Description: "Dangling references, orphan scripts, and hardcoded colors."}, tracked(h, h.architectureViolations))
+		Description: "Dangling references, orphan scripts, and hardcoded colors."}, tracked(h, (*handlers).architectureViolations))
 	sdk.AddTool(s, &sdk.Tool{Name: "repo_hotspots",
-		Description: "Central files, largest files, largest functions, and most complex functions (cyclomatic)."}, tracked(h, h.repoHotspots))
+		Description: "Central files, largest files, largest functions, and most complex functions (cyclomatic)."}, tracked(h, (*handlers).repoHotspots))
 	sdk.AddTool(s, &sdk.Tool{Name: "status",
-		Description: "Index freshness, counts, languages, and AI status."}, tracked(h, h.status))
+		Description: "Index freshness, counts, languages, and AI status."}, tracked(h, (*handlers).status))
 	sdk.AddTool(s, &sdk.Tool{Name: "overview",
-		Description: "High-level map of the project: role breakdown, entrypoints, clusters, color palette, keybind count, languages, and hotspots. A good first call on a new project."}, tracked(h, h.overview))
+		Description: "High-level map of the project: role breakdown, entrypoints, clusters, color palette, keybind count, languages, and hotspots. A good first call on a new project."}, tracked(h, (*handlers).overview))
 	sdk.AddTool(s, &sdk.Tool{Name: "clusters",
-		Description: "Group related files into subsystems (connected via includes, exec chains, and shared resources)."}, tracked(h, h.clusters))
+		Description: "Group related files into subsystems (connected via includes, exec chains, and shared resources)."}, tracked(h, (*handlers).clusters))
 	sdk.AddTool(s, &sdk.Tool{Name: "reindex",
-		Description: "Re-scan the project and refresh the index incrementally."}, tracked(h, h.reindexTool))
+		Description: "Re-scan the project and refresh the index incrementally."}, tracked(h, (*handlers).reindexTool))
 	sdk.AddTool(s, &sdk.Tool{Name: "doctor",
-		Description: "Health diagnostics: cyclic includes, fan-in/out risk, oversized files, duplicate keybinds, broken commands, orphan scripts, dangling references, hardcoded colors, hardcoded secrets, forbidden crossings, churn hotspots. Returns findings and a 0-100 score."}, tracked(h, h.doctorTool))
+		Description: "Health diagnostics: cyclic includes, fan-in/out risk, oversized files, duplicate keybinds, broken commands, orphan scripts, dangling references, hardcoded colors, hardcoded secrets, forbidden crossings, churn hotspots. Returns findings and a 0-100 score."}, tracked(h, (*handlers).doctorTool))
 	sdk.AddTool(s, &sdk.Tool{Name: "investigate_wip",
-		Description: "Investigate uncommitted work in progress: touched files with git status, the unfinished-work markers (TODO, FIXME, and friends) inside them, and the blast radius of each indexed file. A good first call when resuming a task.", Annotations: readOnlyAnnotations("Investigate WIP")}, tracked(h, h.investigateWip))
+		Description: "Investigate uncommitted work in progress: touched files with git status, the unfinished-work markers (TODO, FIXME, and friends) inside them, and the blast radius of each indexed file. A good first call when resuming a task.", Annotations: readOnlyAnnotations("Investigate WIP")}, tracked(h, (*handlers).investigateWip))
 	sdk.AddTool(s, &sdk.Tool{Name: "sketch_ui",
-		Description: "Sketch how a UI looks and behaves, from source, without a screenshot: QML and React (jsx/tsx) give the element tree with visual properties and behavior (handlers, animations, conditional rendering); a Go/lipgloss TUI gives the palette and named styles; CSS/SCSS gives design tokens and rules. Argument is a component name or file path. Read-only.", Annotations: readOnlyAnnotations("Sketch UI")}, tracked(h, h.sketchUI))
+		Description: "Sketch how a UI looks and behaves, from source, without a screenshot: QML and React (jsx/tsx) give the element tree with visual properties and behavior (handlers, animations, conditional rendering); a Go/lipgloss TUI gives the palette and named styles; CSS/SCSS gives design tokens and rules. Argument is a component name or file path. Read-only.", Annotations: readOnlyAnnotations("Sketch UI")}, tracked(h, (*handlers).sketchUI))
 	return s
 }
 
@@ -258,28 +279,47 @@ func (h *handlers) doctorTool(ctx context.Context, _ *sdk.CallToolRequest, _ Emp
 
 // tracked wraps a tool handler so each successful answer updates the savings
 // counters: the bytes prowl returned, and the size of the files it pointed at.
-func tracked[In, Out any](h *handlers, fn func(context.Context, *sdk.CallToolRequest, In) (*sdk.CallToolResult, Out, error)) func(context.Context, *sdk.CallToolRequest, In) (*sdk.CallToolResult, Out, error) {
+func tracked[In, Out any](h *handlers, fn func(*handlers, context.Context, *sdk.CallToolRequest, In) (*sdk.CallToolResult, Out, error)) func(context.Context, *sdk.CallToolRequest, In) (*sdk.CallToolResult, Out, error) {
 	return func(ctx context.Context, req *sdk.CallToolRequest, in In) (*sdk.CallToolResult, Out, error) {
-		if h.beforeCall != nil {
-			if err := h.beforeCall(ctx); err != nil {
+		if memoryOnlyInput(in) {
+			return memoryTracked(h, fn)(ctx, req, in)
+		}
+		source, err := h.sourceForCall(ctx)
+		if err != nil {
+			var zero Out
+			return nil, zero, err
+		}
+		if source.onCall != nil {
+			source.onCall()
+		}
+		res, out, err := fn(source, ctx, req, in)
+		if err == nil {
+			source.recordStats(out)
+			if res == nil {
+				res = toonFallback(out)
+			}
+		}
+		return res, out, err
+	}
+}
+
+// Memory and metadata must not touch source freshness or source accounting.
+func memoryTracked[In, Out any](h *handlers, fn func(*handlers, context.Context, *sdk.CallToolRequest, In) (*sdk.CallToolResult, Out, error)) func(context.Context, *sdk.CallToolRequest, In) (*sdk.CallToolResult, Out, error) {
+	return func(ctx context.Context, req *sdk.CallToolRequest, in In) (*sdk.CallToolResult, Out, error) {
+		callHandler := h
+		if memoryOnlyInput(in) {
+			service, err := h.memoryContextForCall(ctx)
+			if err != nil {
 				var zero Out
 				return nil, zero, err
 			}
+			memory := *h
+			memory.context = service
+			callHandler = &memory
 		}
-		if h.onCall != nil {
-			h.onCall()
-		}
-		res, out, err := fn(ctx, req, in)
-		if err == nil {
-			h.recordStats(out)
-			// When the handler did not choose its own (compact) content, the SDK
-			// would serialize the output as JSON for the model to read. Emit it as
-			// TOON instead, which is cheaper for the same data.
-			if res == nil {
-				if toonRes := toonFallback(out); toonRes != nil {
-					res = toonRes
-				}
-			}
+		res, out, err := fn(callHandler, ctx, req, in)
+		if err == nil && res == nil {
+			res = toonFallback(out)
 		}
 		return res, out, err
 	}

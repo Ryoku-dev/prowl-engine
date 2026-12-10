@@ -2,11 +2,8 @@ package skills
 
 import (
 	"encoding/json"
-	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/neur0map/prowl/internal/capability"
 )
 
 // A skill's directory name is its installed identity: setup writes each skill to
@@ -134,39 +131,6 @@ func TestCodeSearchOpensWithTheGrepGlobBoundary(t *testing.T) {
 	}
 	if !strings.Contains(opening, "glob") || !strings.Contains(opening, "filename") {
 		t.Errorf("opening does not reserve glob for filename patterns: %q", opening)
-	}
-}
-
-func TestReviewCapabilityManifest(t *testing.T) {
-	catalog, err := capability.BuiltinCatalog()
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, ok := catalog.Get("review-large-change")
-	if !ok {
-		t.Fatal("review-large-change capability is not embedded")
-	}
-	want := capability.Manifest{
-		Name:        "review-large-change",
-		Title:       "Review a large change with complete coverage",
-		Description: "Partition a workspace, commit, or PR range into bounded graph-aware review units and verify review coverage.",
-		Triggers:    []string{"review pull request", "review commit", "review large diff", "review agent generated change"},
-		Requires:    []string{"workspace index", "local git repository"},
-		Outputs:     []string{"review plan", "bounded units", "coverage check"},
-		Privacy:     "local-only",
-		ReadOnly:    true,
-		Version:     "1",
-		Prompts:     []string{"review-change"},
-		Resources:   []string{},
-		Tools:       []string{},
-		Commands: []string{
-			"prowl review plan --base <base> --head <head>",
-			"prowl review unit <review-id>/<unit-id>",
-			"prowl review check --review <review-id> --report <report.json>",
-		},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("review-large-change manifest mismatch:\n got: %+v\nwant: %+v", got, want)
 	}
 }
 

@@ -35,6 +35,9 @@ type Event struct {
 	Supersedes string     `json:"supersedes,omitempty"`
 	Evidence   []Evidence `json:"evidence,omitempty"`
 	Timestamp  string     `json:"ts,omitempty"`
+	ProducerID string     `json:"producer_id,omitempty"`
+	Epoch      string     `json:"epoch,omitempty"`
+	EventID    string     `json:"event_id,omitempty"`
 }
 
 type Result struct {
@@ -61,6 +64,10 @@ type Options struct {
 	Resolve       knowledge.SymbolResolver
 	Now           func() time.Time
 	OnChange      func([]string)
+	// Scope is stable owner identity; empty retains legacy source-path identity.
+	Scope string
+	// LegacyScopes are identity-bound aliases, never arbitrary cross-owner scopes.
+	LegacyScopes []string
 }
 
 type Record struct {

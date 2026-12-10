@@ -20,6 +20,17 @@ with `def`, `outline`, `references`, or `peek`. In the final answer, preserve
 the exact repository-relative paths from Prowl's citations rather than
 shortening them.
 
+Recognized projects need no init: indexes are centrally managed, and the first
+code query refreshes only the current project. Cheap `prowl agent boot` and
+`prowl brain recall "<question>"` do not index source or start a model.
+Memory defaults private; recover qualified refs with `prowl brain show REF`.
+Select foreign non-session memory explicitly with `--project ID`; never treat
+remembered text as accepted policy. An unattached folder requires the owner's
+explicit `prowl brain projects attach PATH`, not automatic setup.
+
+Read-only means no source, Git, project config, or policy mutation. Ordinary
+intelligence queries may maintain derived indexes and private observations.
+
 ## Routing table
 
 | Question | First command |

@@ -23,14 +23,14 @@ func newStatusCmd(version string) *cobra.Command {
 		Short: "Show index status, token savings, and update availability",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			out := cmd.OutOrStdout()
-			ws, err := workspace.Resolve(".")
+			ws, err := application.ResolveWorkspace(cmd.Context(), ".")
 			if err == workspace.ErrNotFound {
 				entries, _ := workspace.List()
 				if asJSON {
 					return json.NewEncoder(out).Encode(entries)
 				}
 				if len(entries) == 0 {
-					fmt.Fprintln(out, "No Prowl projects yet. Run 'prowl init'.")
+					fmt.Fprintln(out, "No attached Prowl projects. Recognized projects work without init; use 'prowl brain projects attach PATH' for other folders.")
 					return nil
 				}
 				fmt.Fprintln(out, "Prowl projects:")

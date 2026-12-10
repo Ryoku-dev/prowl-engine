@@ -577,3 +577,113 @@ func TestManagedMalformedAndSymlinkLegacyRegistryFailClosed(t *testing.T) {
 		t.Fatal("symlink legacy registry accepted")
 	}
 }
+
+func TestManagedRelocationRejectsLiveSourceWithChangedGitMetadata(t *testing.T) {
+	for _, change := range []string{"removed", "replaced", "malformed"} {
+		t.Run(change, func(t *testing.T) {
+			isolateBrain(t)
+			old := filepath.Join(t.TempDir(), "old")
+			gitFixture(t, old)
+			w, err := Resolve(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFixture(t, filepath.Join(w.Memory, "durable.md"), "original private memory\n")
+			copy := t.TempDir()
+			gitFixture(t, copy)
+			switch change {
+			case "removed":
+				if err := os.RemoveAll(filepath.Join(old, ".git")); err != nil {
+					t.Fatal(err)
+				}
+			case "replaced":
+				if err := os.Rename(filepath.Join(old, ".git"), filepath.Join(t.TempDir(), "original-git")); err != nil {
+					t.Fatal(err)
+				}
+				gitFixture(t, old)
+			case "malformed":
+				writeFixture(t, filepath.Join(old, ".git", "HEAD"), "invalid Git HEAD\n")
+			}
+			if _, err := RelocateContext(context.Background(), w.ProjectID, w.WorktreeID, copy); !errors.Is(err, ErrIdentityConflict) {
+				t.Fatalf("live source with %s Git metadata transferred identity: %v", change, err)
+			}
+			retained, err := LookupContext(context.Background(), w.ProjectID, w.WorktreeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if retained.Root != old || retained.Memory != w.Memory {
+				t.Fatalf("refused relocation changed binding: %+v", retained)
+			}
+			if data, err := os.ReadFile(filepath.Join(retained.Memory, "durable.md")); err != nil || string(data) != "original private memory\n" {
+				t.Fatalf("refused relocation lost owner memory: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestManagedRelocationPreservesIdentityForSourceAliasesAndMoves(t *testing.T) {
+	for _, change := range []string{"alias", "move"} {
+		t.Run(change, func(t *testing.T) {
+			isolateBrain(t)
+			base := t.TempDir()
+			old := filepath.Join(base, "old")
+			gitFixture(t, old)
+			w, err := Resolve(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(base, change)
+			canonical := old
+			if change == "alias" {
+				if err := os.Symlink(old, target); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Rename(old, target); err != nil {
+					t.Fatal(err)
+				}
+				canonical = target
+			}
+			moved, err := RelocateContext(context.Background(), w.ProjectID, w.WorktreeID, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if moved.Root != canonical || moved.ProjectID != w.ProjectID || moved.WorktreeID != w.WorktreeID || moved.Memory != w.Memory {
+				t.Fatalf("%s lost source identity: %+v", change, moved)
+			}
+		})
+	}
+}
+
+func TestManagedRelocationRejectsOldPathReplacement(t *testing.T) {
+	isolateBrain(t)
+	base := t.TempDir()
+	old := filepath.Join(base, "old")
+	gitFixture(t, old)
+	w, err := Resolve(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual := filepath.Join(base, "actual-move")
+	if err := os.Rename(old, actual); err != nil {
+		t.Fatal(err)
+	}
+	gitFixture(t, old)
+	if _, err := RelocateContext(context.Background(), w.ProjectID, w.WorktreeID, old); !errors.Is(err, ErrIdentityConflict) {
+		t.Fatalf("old-path replacement adopted prior identity: %v", err)
+	}
+	moved, err := RelocateContext(context.Background(), w.ProjectID, w.WorktreeID, actual)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if moved.Root != actual || moved.WorktreeID != w.WorktreeID || moved.ProjectID != w.ProjectID || moved.Memory != w.Memory {
+		t.Fatalf("replacement prevented genuine move from retaining identity: %+v", moved)
+	}
+	replacement, err := Resolve(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replacement.ProjectID == w.ProjectID || replacement.WorktreeID == w.WorktreeID || replacement.Memory == w.Memory {
+		t.Fatalf("replacement stole moved source memory: %+v", replacement)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,17 +17,19 @@ import (
 	"github.com/neur0map/prowl/internal/learning"
 	"github.com/neur0map/prowl/internal/redact"
 	"github.com/neur0map/prowl/internal/store"
+	"github.com/neur0map/prowl/internal/workspace"
 )
 
 const MaxInputBytes = 8 << 20
 
 type Engine struct {
-	Store     *store.Store
-	Root      string
-	Now       func() time.Time
-	Retention time.Duration
-	MaxItems  int
-	MaxBytes  int
+	Store       *store.Store
+	Root        string
+	Now         func() time.Time
+	Retention   time.Duration
+	MaxItems    int
+	MaxBytes    int
+	ownerScopes []string
 }
 type View struct {
 	Artifact   store.OutputArtifact `json:"artifact"`
@@ -38,26 +41,83 @@ type View struct {
 	Recovery   string               `json:"recovery"`
 }
 
+// ForWorkspace binds retained output to a resolved managed worktree. The store
+// must be the workspace's resolved index (or the embedded host's explicit store).
+// Historical scopes authorize only aliases supplied by that workspace; a handle
+// never supplies its own owner.
+func ForWorkspace(ctx context.Context, database *store.Store, ws *workspace.Workspace) (*Engine, error) {
+	if ws == nil || !hexPart(ws.ProjectID, 32) || !hexPart(ws.WorktreeID, 32) {
+		return nil, errors.New("output artifacts require a managed project and worktree identity")
+	}
+	engine := &Engine{Store: database, Root: ws.Root, ownerScopes: make([]string, 1, len(ws.LegacyScopes)+1)}
+	engine.ownerScopes[0] = "v1/" + ws.ProjectID + "/" + ws.WorktreeID
+	for _, scope := range ws.LegacyScopes {
+		if !hexPart(scope, 32) {
+			return nil, errors.New("invalid legacy output scope")
+		}
+		if !slices.Contains(engine.ownerScopes, scope) {
+			engine.ownerScopes = append(engine.ownerScopes, scope)
+		}
+	}
+	if err := engine.validate(); err != nil {
+		return nil, err
+	}
+	if err := database.BindArtifactOwner(ctx, engine.scope()); err != nil {
+		return nil, err
+	}
+	return engine, nil
+}
+
+func hexPart(value string, length int) bool {
+	if len(value) != length {
+		return false
+	}
+	for _, c := range value {
+		if c < '0' || (c > '9' && c < 'a') || c > 'f' {
+			return false
+		}
+	}
+	return true
+}
+
 func (engine *Engine) now() time.Time {
 	if engine.Now != nil {
 		return engine.Now()
 	}
 	return time.Now()
 }
-func (engine *Engine) scope() string { return learning.Scope(engine.Root) }
+func (engine *Engine) scope() string {
+	if len(engine.ownerScopes) != 0 {
+		return engine.ownerScopes[0]
+	}
+	return learning.Scope(engine.Root)
+}
+
+func (engine *Engine) scopes() []string {
+	if len(engine.ownerScopes) != 0 {
+		return engine.ownerScopes
+	}
+	return []string{engine.scope()}
+}
 func (engine *Engine) validate() error {
 	if engine.Store == nil || engine.Root == "" {
 		return errors.New("output artifacts require a store and project root")
 	}
 	return nil
 }
-func (engine *Engine) validID(id string) bool {
-	prefix := "output:" + engine.scope() + ":"
-	if !strings.HasPrefix(id, prefix) || len(id) != len(prefix)+64 {
-		return false
+func (engine *Engine) handleScope(id string) (string, bool) {
+	if !strings.HasPrefix(id, "output:") {
+		return "", false
 	}
-	_, err := hex.DecodeString(strings.TrimPrefix(id, prefix))
-	return err == nil
+	end := strings.LastIndexByte(id, ':')
+	if end < len("output:") || !hexPart(id[end+1:], 64) {
+		return "", false
+	}
+	scope := id[len("output:"):end]
+	if scope == engine.scope() || slices.Contains(engine.ownerScopes, scope) {
+		return scope, true
+	}
+	return "", false
 }
 
 func (engine *Engine) Ingest(ctx context.Context, title string, reader io.Reader) (View, error) {
@@ -114,7 +174,7 @@ func (engine *Engine) Ingest(ctx context.Context, title string, reader io.Reader
 		lines++
 	}
 	record := store.OutputArtifact{ID: id, Scope: scope, Title: title, Body: body, Bytes: len(body), Lines: lines, Redactions: count, Generation: generation, CreatedAt: now.UnixNano(), ExpiresAt: now.Add(retention).UnixNano()}
-	if err := engine.Store.PutArtifact(ctx, record, maxItems, maxBytes); err != nil {
+	if err := engine.Store.PutArtifactScopes(ctx, engine.scopes(), record, maxItems, maxBytes); err != nil {
 		return View{}, err
 	}
 	return engine.Get(ctx, id, 0, 1024)
@@ -124,7 +184,8 @@ func (engine *Engine) Get(ctx context.Context, id string, offset, bytes int) (Vi
 	if err := engine.validate(); err != nil {
 		return View{}, err
 	}
-	if !engine.validID(id) {
+	scope, valid := engine.handleScope(id)
+	if !valid {
 		return View{}, errors.New("output handle is malformed or belongs to another project")
 	}
 	if bytes == 0 {
@@ -133,7 +194,7 @@ func (engine *Engine) Get(ctx context.Context, id string, offset, bytes int) (Vi
 	if bytes < 1 || bytes > 65536 || offset < 0 {
 		return View{}, errors.New("output window requires a nonnegative offset and 1 to 65536 bytes")
 	}
-	record, err := engine.Store.GetArtifact(ctx, engine.scope(), id, engine.now().UnixNano())
+	record, err := engine.Store.GetArtifact(ctx, scope, id, engine.now().UnixNano())
 	if err != nil {
 		return View{}, err
 	}
@@ -173,7 +234,7 @@ func (engine *Engine) Search(ctx context.Context, question string, limit int) ([
 	if limit < 1 || limit > 50 {
 		return nil, errors.New("output search limit must be 1 to 50")
 	}
-	records, err := engine.Store.SearchArtifacts(ctx, engine.scope(), question, engine.now().UnixNano(), limit)
+	records, err := engine.Store.SearchArtifactScopes(ctx, engine.scopes(), question, engine.now().UnixNano(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -197,5 +258,5 @@ func (engine *Engine) Prune(ctx context.Context, all bool) (int64, error) {
 	if err := engine.validate(); err != nil {
 		return 0, err
 	}
-	return engine.Store.PruneArtifacts(ctx, engine.scope(), engine.now().UnixNano(), all)
+	return engine.Store.PruneArtifactScopes(ctx, engine.scopes(), engine.now().UnixNano(), all)
 }

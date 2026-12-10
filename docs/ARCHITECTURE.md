@@ -1,9 +1,14 @@
 # Architecture
 
-Prowl is a local code-intelligence binary. It indexes projects into per-folder
-SQLite and answers from that index through shell commands, an MCP stdio server,
-and an LSP stdio server. Queries run in-process; no daemon is required.
-Bare invocation prints the command reference.
+Prowl is a local code-intelligence binary with centrally managed per-worktree
+SQLite source indexes and a separate global brain catalog. It answers through
+shell commands, an MCP stdio server, and an LSP stdio server. Queries run
+in-process; no daemon is required. Bare invocation prints the command reference.
+
+Git repositories, supported linked worktrees, and recognized manifest projects
+are discovered automatically, without `prowl init` or repository-local source
+cache writes. Unknown markerless folders require explicit attachment. Home,
+filesystem, mount, and brain-storage roots are never implicitly projects.
 
 Shell commands are the recommended code-intelligence path: an agent runs
 `prowl find foo` (or `overview`, `impact`, `changed`, ...) and gets a cited,
@@ -29,11 +34,12 @@ internal/mcp         MCP stdio server
 internal/lsp         Language Server (stdio) for editors (definition, references, hover, ...)
 internal/cli         indexing, read-only queries, status/doctor, review, update, hidden serve/lsp, TOON/JSON formatting
 internal/config      per-project config.toml / rules.toml and a global ~/.config/prowl-agent/config.toml that remembers the semantic tier and backend
-internal/workspace   .prowl/ workspace, global registry, gitignore wiring
+internal/workspace   automatic boundaries, stable project/worktree identity, managed paths, legacy migration
 internal/embed       in-process static embedder: bundled model2vec model + WordPiece tokenizer (semantic search, no setup)
 internal/assist      explicitly configured optional generation / rewrite / rerank helper; never replaces bundled source embeddings
-internal/learning    automatic private scoped observations, freshness, feedback, expiry, and handoffs
-internal/knowledge   canonical OKF Markdown and optional reviewed-policy proposals
+internal/learning    shared observation validation/folding, freshness, feedback, expiry, and handoffs
+internal/brain       global scoped catalog/events, replay barriers, consolidation, privacy, retention
+internal/knowledge   canonical OKF notebook, durable editable notes, optional reviewed-policy proposals
 internal/context     hybrid recall, pinned evidence, shared batches, and complete-response budgets
 internal/artifact    scoped retained output and exact bounded recovery
 internal/traverse    bounded typed relationships and structural community orientation
@@ -71,20 +77,70 @@ internal/companion   pinned optional static models, license gates, and local eva
    queries work across a Go module, a TS app or monorepo, a Rust crate, a Python
    package, a PHP project, a JVM project, a Dart/Flutter app, or an Elixir/Phoenix
    project. External and standard-library imports stay informational.
-3. **Store.** Everything lands in SQLite with an FTS5 full-text index and chunk
-   embeddings in sqlite-vec. Blast-radius loads the
-   resolved edge set once and walks it with an in-memory BFS.
+3. **Store.** Source symbols, graph edges, FTS5, and sqlite-vec chunk embeddings
+   live in each worktree's managed SQLite index. It also retains usage and
+   tool-output artifacts, so it is not wholly disposable. Blast-radius loads the
+   resolved edge set once and walks it with an in-memory BFS. The separate global
+   catalog stores registered identities, minimized observation events, scoped
+   memory metadata, and derived note search projections.
 4. **Answer.** The shell query commands (in `cli`) run a querier directly and
    print TOON or JSON; `mcp` exposes the same queries to coding agents as tools;
    `lsp` exposes the index to editors (definition, references, hover,
    document/workspace symbols, code lens, completion, and `doctor` diagnostics).
-   All three carry `file:line` provenance and share the one `.prowl/index.db`.
-   Each shell query and the MCP server freshen the index incrementally first, so
-   answers are never stale; both also record the token savings behind
-   `prowl status`.
+   All three carry `file:line` provenance and use the current worktree's managed
+   index. Code queries incrementally freshen source before answering and record
+   token savings behind `prowl status`. Bootstrap and MCP memory-only calls
+   bypass source index migration, refresh, and model/helper startup; MCP opens
+   code services lazily on the first actual source request.
 
 Indexing is incremental: only files whose content hash changed are reparsed, and
 graph resolution re-runs globally so the index stays correct as files move around.
+
+## Managed state and canonical memory
+
+The private brain home is `PROWL_BRAIN_HOME`, otherwise
+`$XDG_DATA_HOME/prowl-agent/brain`, falling back to
+`~/.local/share/prowl-agent/brain`. Managed directories/files use 0700/0600.
+
+```text
+<brain-home>/
+  brain.db                                      # registry and scoped memory catalog/events
+  indexes/<project-id>/<worktree-id>/index.db    # source, usage, retained outputs
+  projects/<project-id>/settings/               # settings when no explicit .prowl exists
+  projects/<project-id>/{knowledge,proposals}/   # optional reviewed layer
+  notes/projects/<project-id>/worktrees/<worktree-id>/
+    learned/                                   # owned automatic OKF observations
+    project-overview.md                         # durable editable overview
+```
+
+Opaque IDs persist independently of paths and Git history. Linked worktrees share
+a project ID but not worktree IDs, indexes, or locks; independent clones do not
+merge. Validated same-filesystem moves and aliases preserve identity. Explicit
+relocation handles identity-bound moves rather than merging paths.
+
+Existing explicit/nested `.prowl` settings and reviewed bundles retain precedence.
+Legacy migration snapshots committed WAL and preserves all retained tables,
+output IDs/expiry, usage, settings, notes, and proposals; it does not silently
+delete old data. Future schemas and conflicting destinations are refused.
+Restart old Prowl servers/processes after upgrading before resuming work.
+
+OKF Markdown is canonical. The global catalog/FTS/model-keyed vectors are memory
+projections, not a replacement notebook. Durable overview updates own only their
+generated block, preserving user annotations. Automatic notes expire and
+consolidate; durable notes and accepted project policy do not enter that automatic
+lifecycle. Obsidian binding is an explicit transfer of one canonical location,
+never a vault scan or a second editable mirror.
+
+Recall applies project/worktree/session/privacy predicates before rank and limit.
+The default is the current worktree plus eligible explicitly shared reusable
+observations. Named/all-project selection is explicit and never widens session
+authority. Forget installs non-content replay barriers and purges automatic
+content and descendants; edited files, legacy remnants, and busy-reader WAL
+cleanup can remain pending and are reported. Backups, exports, snapshots, and
+open reader memory are outside that erasure claim.
+
+See [the brain guide](KNOWLEDGE.md) for controls, scope, migration, and privacy.
+
 
 
 ## Native change review
@@ -151,15 +207,16 @@ query rewrite and a re-rank on top.
 
 `assist` is an explicit opt-in for generation, query rewriting, and reranking.
 An installed Ollama service or agent CLI is never selected merely because it
-exists. Normal `init` selects the static backend; `--ai-provider ollama` or
-`--ai-provider agent` selects a helper deliberately. Source embeddings remain
+exists. Automatic discovery uses the static backend; optional `init` setup also
+defaults to static. `--ai-provider ollama` or `--ai-provider agent` selects a helper
+deliberately. Source embeddings remain
 bundled Potion Code. A missing or failing helper preserves deterministic
 retrieval; an unavailable embedder leaves lexical and structural search.
 
 Optional static companion models can serve the knowledge-retrieval role without
 a daemon. Installation requires license approval and pinned content verification.
-Automatic knowledge needs no `knowledge init`: normal navigation learns private
-scoped observations lazily. Reviewed OKF policy remains a separate opt-in.
+Automatic knowledge needs neither `init` nor `knowledge init`: normal navigation
+learns private scoped observations lazily. Reviewed OKF policy is a separate opt-in.
 See [knowledge](KNOWLEDGE.md) and [agent intelligence](AGENT_INTELLIGENCE.md).
 
 ## Development

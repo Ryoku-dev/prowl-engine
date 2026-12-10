@@ -703,8 +703,18 @@ func RelocateContext(ctx context.Context, projectID, worktreeID, newRoot string)
 	if err != nil {
 		return nil, err
 	}
-	if r.Available && r.rootKey != d.rootKey {
-		return nil, ErrIdentityConflict
+	if r.rootKey != d.rootKey {
+		// Git metadata availability is not directory liveness: removing or
+		// replacing .git must not permit a live source to be treated as moved.
+		oldRootKey, err := directoryIdentity(r.Root)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if err == nil && (oldRootKey == r.rootKey || oldRootKey == d.rootKey) {
+			// The original is still live, or the requested destination is a
+			// replacement occupying its old path rather than the old identity.
+			return nil, ErrIdentityConflict
+		}
 	}
 	var conflicts int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM brain_worktrees WHERE worktree_id<>? AND (root_key=? OR (root=? AND registered=1))`, worktreeID, d.rootKey, d.root).Scan(&conflicts); err != nil {
@@ -874,8 +884,8 @@ func SetMemoryRootContext(ctx context.Context, projectID, worktreeID, oldRoot, n
 		return err
 	}
 	defer tx.Rollback()
-	var current string
-	err = tx.QueryRowContext(ctx, `SELECT memory_root FROM brain_worktrees WHERE project_id=? AND worktree_id=?`, projectID, worktreeID).Scan(&current)
+	var current, encodedPolicy string
+	err = tx.QueryRowContext(ctx, `SELECT w.memory_root,p.policy_json FROM brain_worktrees w JOIN brain_projects p ON p.project_id=w.project_id WHERE w.project_id=? AND w.worktree_id=?`, projectID, worktreeID).Scan(&current, &encodedPolicy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -887,6 +897,18 @@ func SetMemoryRootContext(ctx context.Context, projectID, worktreeID, oldRoot, n
 	}
 	if current != oldRoot {
 		return ErrIdentityConflict
+	}
+	var policy Policy
+	if err := json.Unmarshal([]byte(encodedPolicy), &policy); err != nil {
+		return err
+	}
+	policy = normalizedPolicy(policy)
+	// Read privacy in the pointer's write transaction, not from an earlier
+	// relocation preview. Revocation may not publish a new external binding;
+	// returning to this worktree's exact private root removes that exposure.
+	if canonical != defaultMemoryRoot(home, projectID, worktreeID) &&
+		(!policy.MemoryEnabled || policy.Sensitive || policy.Excluded) {
+		return ErrExcluded
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE brain_worktrees SET memory_root=? WHERE project_id=? AND worktree_id=? AND memory_root=?`, canonical, projectID, worktreeID, oldRoot)
 	if err != nil {

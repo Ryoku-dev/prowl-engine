@@ -10,6 +10,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/neur0map/prowl/internal/artifact"
+	"github.com/neur0map/prowl/internal/brain"
 	"github.com/neur0map/prowl/internal/config"
 	contextpacket "github.com/neur0map/prowl/internal/context"
 	"github.com/neur0map/prowl/internal/index"
@@ -21,11 +22,21 @@ import (
 )
 
 func TestAgentMCPToolsKeepMemoryScopedAndBoundCompleteReplies(t *testing.T) {
+	t.Setenv("PROWL_BRAIN_HOME", t.TempDir())
 	root := t.TempDir()
 	ws, err := workspace.Create(root)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ws, err = workspace.ResolveContext(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memoryCatalog, err := brain.Open(context.Background(), brain.Options{Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer memoryCatalog.Close()
 	cfg := config.Default()
 	cfg.AI.Enabled = false
 	if err := config.Save(ws.Path, cfg); err != nil {
@@ -46,8 +57,8 @@ func TestAgentMCPToolsKeepMemoryScopedAndBoundCompleteReplies(t *testing.T) {
 	if err := repository.Init(); err != nil {
 		t.Fatal(err)
 	}
-	service := &contextpacket.Service{Store: database, Knowledge: repository, Root: root}
-	server := NewServerWithOptions(query.New(database), database, "test", nil, nil, nil, ServerOptions{Surface: SurfaceCore, Context: service, Knowledge: repository, Root: root})
+	service := &contextpacket.Service{Store: database, Knowledge: repository, Root: root, Brain: memoryCatalog, MemoryOwner: brain.Owner{ProjectID: ws.ProjectID, WorktreeID: ws.WorktreeID}}
+	server := NewServerWithOptions(query.New(database), database, "test", nil, nil, nil, ServerOptions{Surface: SurfaceCore, Context: service, Knowledge: repository, Root: root, Workspace: ws, Brain: memoryCatalog})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	serverTransport, clientTransport := sdk.NewInMemoryTransports()
@@ -102,7 +113,10 @@ func TestAgentMCPToolsKeepMemoryScopedAndBoundCompleteReplies(t *testing.T) {
 	if !strings.Contains(string(raw), `"kind":"reference"`) {
 		t.Fatalf("batch did not recoverably deduplicate evidence: %s", raw)
 	}
-	outputs := artifact.Engine{Store: database, Root: root}
+	outputs, err := artifact.ForWorkspace(ctx, database, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
 	retained, err := outputs.Ingest(ctx, "compiler", strings.NewReader("undefined symbol Alpha"))
 	if err != nil {
 		t.Fatal(err)

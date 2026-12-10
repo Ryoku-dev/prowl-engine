@@ -627,6 +627,7 @@ func TestOpenProjectKeepsPartialVectorProgress(t *testing.T) {
 
 func newProjectFixture(t *testing.T, cfg config.Config) string {
 	t.Helper()
+	isolateApplicationBrain(t)
 	root := t.TempDir()
 	state, err := workspace.Create(root)
 	if err != nil {

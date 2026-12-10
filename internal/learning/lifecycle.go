@@ -55,22 +55,7 @@ func (engine *Engine) readRecords() ([]Record, error) {
 }
 
 func (engine *Engine) freshness(record Record) string {
-	if record.ExpiresAt != "" {
-		expiry, err := time.Parse(time.RFC3339, record.ExpiresAt)
-		if err != nil || !engine.options.Now().Before(expiry) {
-			return "expired"
-		}
-	}
-	if len(record.Evidence) == 0 {
-		return "unverified"
-	}
-	for _, e := range record.Evidence {
-		check := knowledge.CheckAnchorResolved(engine.options.SourceRoot, knowledge.Anchor{Path: e.Path, LineStart: e.LineStart, LineEnd: e.LineEnd, Symbol: e.Symbol, ContentHash: e.ContentHash}, engine.options.Resolve)
-		if check.Status != knowledge.AnchorCurrent && check.Status != knowledge.AnchorMoved {
-			return "stale"
-		}
-	}
-	return "current"
+	return RecordFreshness(record, engine.options.SourceRoot, engine.options.Now(), engine.options.Resolve)
 }
 
 func (engine *Engine) Recall(ctx context.Context, request RecallRequest) ([]Record, error) {

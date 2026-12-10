@@ -1,18 +1,25 @@
 name: maintain-knowledge
-title: Automatic scoped observations and reviewed project policy
-description: Recall source-backed observations and feedback, or propose and validate accepted project knowledge without conflating the two.
-triggers: [document decision, update knowledge, validate claims, stale evidence, remember lesson, task handoff, recall memory]
-requires: [workspace]
-outputs: [scoped observations, handoff, proposal diff, lint findings]
-privacy: local canonical files
+title: Private global memory and reviewed project policy
+description: Recall qualified private evidence without source startup; keep automatic observations, durable notes, and accepted policy distinct.
+triggers: [document decision, update knowledge, validate claims, stale evidence, remember lesson, task handoff, recall memory, forget memory]
+requires: [recognized or explicitly attached project]
+outputs: [qualified memory refs, bounded recovery, feedback, proposal diff, lint findings]
+privacy: project-private canonical OKF; explicit foreign-project selection and opt-in sharing
 read_only: false
 version: "1"
 prompts: [update-knowledge]
 resources: [prowl://workspace/current/knowledge/index]
 tools: [recall_knowledge, record_observation, propose_knowledge_change, validate_knowledge]
 commands:
-  - prowl knowledge validate
-  - prowl knowledge propose <file>
-  - prowl learn recall "<question>"
+  - prowl brain status
+  - prowl brain recall "<question>"
+  - prowl brain recall "<question>" --project <project-id>
+  - prowl brain show <qualified-ref>
+  - prowl brain note put notes/<slug>.md --title <title> --file -
+  - prowl brain feedback <qualified-ref> --outcome wrong
+  - prowl brain forget <qualified-ref>
+  - prowl brain forget --retry <operation>
   - prowl learn handoff
   - prowl learn ingest
+  - prowl knowledge validate
+  - prowl knowledge propose --file <file> --target decisions/<slug>.md

@@ -32,6 +32,33 @@ func modelIdentity(model assist.Embedder) string {
 	return "unversioned:" + fmt.Sprintf("%T", model)
 }
 
+type queryEmbeddingsKey struct{}
+type queryEmbeddingKey struct{ model, question string }
+type queryEmbeddingResult struct {
+	vectors [][]float32
+	err     error
+}
+type queryEmbeddings map[queryEmbeddingKey]queryEmbeddingResult
+
+// Share one caller-owned query embedding across source, reviewed knowledge and
+// brain recall. Only explicit stable model identities can share cached vectors.
+func queryEmbedding(ctx context.Context, model assist.Embedder, question string) ([][]float32, error) {
+	identity := modelIdentity(model)
+	cache, _ := ctx.Value(queryEmbeddingsKey{}).(queryEmbeddings)
+	key := queryEmbeddingKey{identity, question}
+	if strings.TrimSpace(identity) == "" || strings.HasPrefix(identity, "unversioned:") {
+		cache = nil
+	}
+	if cached, found := cache[key]; found {
+		return cached.vectors, cached.err
+	}
+	vectors, err := model.Embed(ctx, []string{question})
+	if cache != nil {
+		cache[key] = queryEmbeddingResult{vectors, err}
+	}
+	return vectors, err
+}
+
 func (service *Service) now() time.Time {
 	if service.Now != nil {
 		return service.Now()
@@ -114,10 +141,16 @@ func (service *Service) SyncKnowledge(ctx context.Context) (KnowledgeSyncStats, 
 }
 
 func (service *Service) indexedKnowledgeCandidates(question string) ([]Candidate, error) {
+	return service.indexedKnowledgeCandidatesContext(context.Background(), question)
+}
+
+func (service *Service) indexedKnowledgeCandidatesContext(ctx context.Context, question string) ([]Candidate, error) {
 	if service.Store == nil || service.Knowledge == nil || strings.TrimSpace(question) == "" {
 		return service.knowledgeCandidates(question)
 	}
-	ctx := context.Background()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !service.knowledgeIndexPinned {
 		if _, err := service.SyncKnowledge(ctx); err != nil {
 			return nil, err
@@ -133,7 +166,7 @@ func (service *Service) indexedKnowledgeCandidates(question string) ([]Candidate
 		model = service.Embedder
 	}
 	if model != nil {
-		vectors, err := model.Embed(ctx, []string{question})
+		vectors, err := queryEmbedding(ctx, model, question)
 		if err == nil && len(vectors) == 1 {
 			semantic, err = service.Store.SearchKnowledgeVectors(ctx, vectors[0], modelIdentity(model), 20)
 			if err != nil {
@@ -170,7 +203,7 @@ func (service *Service) indexedKnowledgeCandidates(question string) ([]Candidate
 		}
 		docs = append(docs, doc)
 	}
-	candidates := knowledgeCandidatesFromDocuments(docs, service.Root, "", nil)
+	candidates := knowledgeCandidatesFromDocuments(service.reviewedDocuments(docs), service.Root, "", nil)
 	positions := map[string]int{}
 	for index, id := range ids {
 		positions["concept:"+id] = index
@@ -220,6 +253,10 @@ func fusedIDs(lists ...[]string) []string {
 }
 
 func (service *Service) semanticSourceCandidates(question string, limit int) ([]Candidate, error) {
+	return service.semanticSourceCandidatesContext(context.Background(), question, limit)
+}
+
+func (service *Service) semanticSourceCandidatesContext(ctx context.Context, question string, limit int) ([]Candidate, error) {
 	if service.Store == nil || service.Embedder == nil || !service.Store.VectorsReady() {
 		return nil, nil
 	}
@@ -230,7 +267,7 @@ func (service *Service) semanticSourceCandidates(question string, limit int) ([]
 	if stored != modelIdentity(service.Embedder) {
 		return nil, nil
 	}
-	vectors, err := service.Embedder.Embed(context.Background(), []string{question})
+	vectors, err := queryEmbedding(ctx, service.Embedder, question)
 	if err != nil || len(vectors) != 1 {
 		return nil, nil
 	}

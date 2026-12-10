@@ -58,6 +58,14 @@ type NotebookNote struct {
 	Document *Document
 }
 
+// NotebookEntryInfo is manifest-owned metadata, not a claim that the canonical
+// file still exists or passes ownership/content validation. Read verifies that.
+type NotebookEntryInfo struct {
+	Path string
+	Kind NotebookKind
+	ID   string
+}
+
 type notebookEntry struct {
 	Kind NotebookKind `json:"kind"`
 	ID   string       `json:"id"`
@@ -416,7 +424,7 @@ func (n *Notebook) owned(ctx context.Context, m *notebookManifest, path string) 
 	}
 	doc, err := n.repository.Codec.Parse(path, data)
 	if err != nil {
-		return nil, nil, entry, err
+		return nil, data, entry, err
 	}
 	if doc.Prowl.Source != string(entry.Kind) || doc.Prowl.ID != entry.ID || notebookPolicy(doc) {
 		return nil, nil, entry, fmt.Errorf("%w: ownership metadata of %s", ErrNotebookConflict, path)
@@ -440,6 +448,41 @@ func (n *Notebook) Read(ctx context.Context, path string) (*Document, error) {
 	return doc, err
 }
 
+// ReadSnapshot returns the parsed document and its exact canonical bytes from
+// one owned read under the notebook lock. Unlike Read, it rejects edits to owned
+// generated content: the whole file for automatic notes, or only the generated
+// block for durable notes. Durable human frontmatter and outside annotations are
+// returned unchanged. No document or bytes are returned on a conflict.
+func (n *Notebook) ReadSnapshot(ctx context.Context, path string) (*Document, []byte, error) {
+	m, unlock, err := n.begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer unlock()
+	doc, data, entry, readErr := n.owned(ctx, m, path)
+	if data == nil {
+		return nil, nil, readErr
+	}
+	protected := data
+	if entry.Kind == NotebookDurable {
+		start, end, err := notebookBlock(data)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: generated block of %s", ErrNotebookConflict, path)
+		}
+		protected = data[start:end]
+	}
+	if notebookHash(protected) != entry.Hash {
+		return nil, nil, fmt.Errorf("%w: generated content of %s", ErrNotebookConflict, path)
+	}
+	if readErr != nil {
+		return nil, nil, readErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	return doc, data, nil
+}
+
 // List reads exactly the manifest paths; it never traverses unrelated Markdown.
 func (n *Notebook) List(ctx context.Context) ([]*Document, error) {
 	m, unlock, err := n.begin(ctx)
@@ -457,6 +500,44 @@ func (n *Notebook) List(ctx context.Context) ([]*Document, error) {
 		docs = append(docs, doc)
 	}
 	return docs, nil
+}
+
+// Entries returns sorted manifest-owned metadata without opening any note body
+// or traversing the notebook. The manifest's existing 2048-entry bound applies.
+// It intentionally does not reconcile a pending note mutation, which would read
+// its body: callers receive the last committed ownership snapshot and must Read
+// each selected path before consuming it. Files can change after enumeration.
+func (n *Notebook) Entries(ctx context.Context) ([]NotebookEntryInfo, error) {
+	unlock, err := lockRootDirectory(ctx, n.root)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	m, err := n.load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.checkBinding(ctx); err != nil {
+		return nil, err
+	}
+	if m.Retired != "" {
+		return nil, fmt.Errorf("%w: %s", ErrNotebookRetired, m.Retired)
+	}
+	if m.Transfer != nil {
+		return nil, ErrNotebookMoving
+	}
+	entries := make([]NotebookEntryInfo, 0, len(m.Notes))
+	for path, entry := range m.Notes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		entries = append(entries, NotebookEntryInfo{Path: path, Kind: entry.Kind, ID: entry.ID})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 func notebookPaths(m *notebookManifest) []string {

@@ -20,7 +20,11 @@ func withArtifactEngine(command *cobra.Command, run func(*artifact.Engine) error
 		return err
 	}
 	defer database.Close()
-	return run(&artifact.Engine{Store: database, Root: ws.Root})
+	engine, err := artifact.ForWorkspace(command.Context(), database, ws)
+	if err != nil {
+		return err
+	}
+	return run(engine)
 }
 
 func newArtifactsCmd() *cobra.Command {

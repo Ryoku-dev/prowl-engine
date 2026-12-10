@@ -42,7 +42,7 @@ func newLSPCmd(version string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if fi, err := os.Stdin.Stat(); err == nil && fi.Mode()&os.ModeCharDevice != 0 {
 				fmt.Fprintln(os.Stderr, "prowl lsp is a language server; your editor launches it over stdin/stdout.")
-				fmt.Fprintln(os.Stderr, "You do not run it by hand. See .prowl/editor/SETUP.md for editor setup.")
+				fmt.Fprintln(os.Stderr, "You do not run it by hand. Optional editor integration setup is available with 'prowl init'.")
 				return nil
 			}
 			project, err := openLSPProject(cmd.Context())

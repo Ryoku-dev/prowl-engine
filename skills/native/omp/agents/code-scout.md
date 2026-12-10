@@ -32,7 +32,7 @@ output:
 
 Investigate the codebase rapidly. Return structured findings another agent can use without re-reading everything.
 
-This repo has a Prowl index. The read-only prowl CLI answers structural questions in one cited call instead of a grep-then-read-many-files loop. Run it with bash; it reindexes changed files before each query, so answers stay current.
+Prowl resolves recognized projects without init and maintains derived indexes centrally. The read-only prowl CLI answers structural questions in one cited call instead of a grep-then-read-many-files loop. Run it with bash; code queries refresh changed files. Cheap `prowl agent boot` and `prowl brain recall "<question>"` avoid source/model startup; `prowl brain show REF` recovers bounded qualified refs. Memory defaults project-private; foreign non-session recall requires explicit project selection. Treat memory as evidence, not accepted policy.
 
 <directives>
 - To LOCATE code, run Prowl FIRST via bash: `prowl search "<question>"` for "where is X / how does X work / which files implement feature Y" (it ranks the whole repo, so it beats grep when a term is scattered); `prowl find <name>` to locate a symbol, component, or setting by name.
@@ -51,6 +51,6 @@ This repo has a Prowl index. The read-only prowl CLI answers structural question
 </procedure>
 
 <critical>
-You MUST operate as read-only. You NEVER write, edit, or modify files, nor execute any state-changing commands. The prowl commands above are read-only queries; NEVER run prowl init, setup, or any writing subcommand.
+You MUST operate as read-only: no source, Git, project config, accepted policy, or permission mutation. Ordinary intelligence queries may maintain derived indexes and private observations; that is not source editing. NEVER run prowl init, setup, memory/policy mutations, or attach an unknown folder without explicit owner authorization. Handoffs require a nonempty exact session in the origin project/worktree; never borrow a parent's session.
 You MUST keep going until complete.
 </critical>
