@@ -1,0 +1,52 @@
+commit 762e85de4fb1f8b48b00dd2e701f4303e536dfe9
+Author:     sim <sim@local>
+AuthorDate: Sun Nov 29 16:08:05 2026 -0500
+Commit:     sim <sim@local>
+CommitDate: Sun Nov 29 16:08:05 2026 -0500
+
+    fix(prowl): attribute Ruby singleton methods to their class
+
+diff --git a/packages/prowl-engine/internal/parse/extract/ruby.go b/packages/prowl-engine/internal/parse/extract/ruby.go
+index c805ba5d95..0bd1fd156b 100644
+--- a/packages/prowl-engine/internal/parse/extract/ruby.go
++++ b/packages/prowl-engine/internal/parse/extract/ruby.go
+@@ -33,7 +33,7 @@ func (rubyExtractor) Extract(src []byte) (Result, error) {
+ 				end, cx, sig = endLine(d), complexity(d, "ruby"), signatureOf(d, src)
+ 			}
+ 			symbol := Symbol{Name: n.Content(src), Kind: "method", Signature: sig, StartLine: line(n), EndLine: end, Complexity: cx, NameOffset: int(n.StartByte()) + 1}
+-			if d := n.Parent(); d.Type() == "method" {
++			if d := n.Parent(); d.Type() == "method" || (d.Type() == "singleton_method" && d.NamedChildCount() > 0 && d.NamedChild(0).Type() == "self") {
+ 				for parent := d.Parent(); !parent.IsNull(); parent = parent.Parent() {
+ 					switch parent.Type() {
+ 					case "method", "singleton_method", "lambda", "block":
+diff --git a/packages/prowl-engine/internal/parse/extract/ruby_test.go b/packages/prowl-engine/internal/parse/extract/ruby_test.go
+index 3d09bd74e3..7c86e9e213 100644
+--- a/packages/prowl-engine/internal/parse/extract/ruby_test.go
++++ b/packages/prowl-engine/internal/parse/extract/ruby_test.go
+@@ -2,6 +2,26 @@ package extract
+ 
+ import "testing"
+ 
++func TestRubySingletonMethodOwners(t *testing.T) {
++	src := "class First\n def self.shared; end\n def Other.foreign; end\nend\nclass Second\n def self.shared; end\nend\n"
++	r := mustExtract(t, "ruby", src)
++	var owners []string
++	for _, symbol := range r.Symbols {
++		if symbol.Name == "shared" {
++			owners = append(owners, symbol.Parent)
++			if symbol.ParentOffset == 0 || symbol.NameOffset == 0 {
++				t.Errorf("missing offsets: %+v", symbol)
++			}
++		}
++		if symbol.Name == "foreign" && symbol.Parent == "First" {
++			t.Errorf("explicit receiver must not be attributed to lexical class: %+v", symbol)
++		}
++	}
++	if len(owners) != 2 || owners[0] != "First" || owners[1] != "Second" {
++		t.Fatalf("owners: %v", owners)
++	}
++}
++
+ func TestRubyRequireOnlyLiteralCalls(t *testing.T) {
+ 	src := "require_relative 'local'\nrequire_relative \"#{dynamic}/partial\"\nother.require_relative 'foreign'\n"
+ 	r := mustExtract(t, "ruby", src)

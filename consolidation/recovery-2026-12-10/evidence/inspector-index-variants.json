@@ -1,0 +1,50 @@
+[
+  {
+    "source": "/home/nero/.local/share/ryoku/inspector-ops/commit-rashin-rework-20261121T203057Z/hyakki-standalone/cold-final-source-proof/source/hyakki-dev/app/internal/index",
+    "files": 24,
+    "different_vs_current_gio": [
+      "engine.go",
+      "index_test.go"
+    ]
+  },
+  {
+    "source": "/home/nero/.local/share/ryoku/inspector-ops/commit-rashin-rework-20261121T203057Z/hyakki-standalone/phase3-cold-source-proof/source/hyakki-private-yokai-phase3/app/internal/index",
+    "files": 24,
+    "different_vs_current_gio": [
+      "engine.go",
+      "index_test.go"
+    ]
+  },
+  {
+    "source": "/home/nero/.local/share/ryoku/inspector-ops/commit-rashin-rework-20261121T203057Z/hyakki-standalone/phase3-final-source-proof/source/hyakki-private-yokai-phase3/app/internal/index",
+    "files": 24,
+    "different_vs_current_gio": [
+      "engine.go",
+      "index_test.go"
+    ]
+  },
+  {
+    "source": "/home/nero/.local/share/ryoku/inspector-ops/commit-rashin-rework-20261121T203057Z/hyakki-standalone/phase4-final-source-proof/source/hyakki-private-yokai-phase4/app/internal/index",
+    "files": 24,
+    "different_vs_current_gio": [
+      "engine.go",
+      "index_test.go"
+    ]
+  },
+  {
+    "source": "/home/nero/.local/share/ryoku/inspector-ops/commit-rashin-rework-20261121T203057Z/hyakki-standalone/phase5-final-source-proof/source/hyakki-private-yokai-phase5/app/internal/index",
+    "files": 24,
+    "different_vs_current_gio": [
+      "engine.go",
+      "index_test.go"
+    ]
+  },
+  {
+    "source": "/home/nero/.local/share/ryoku/inspector-ops/commit-rashin-rework-20261121T203057Z/hyakki-standalone/phase5-final-source-proof-v2/source/hyakki-private-yokai-phase5/app/internal/index",
+    "files": 24,
+    "different_vs_current_gio": [
+      "engine.go",
+      "index_test.go"
+    ]
+  }
+]

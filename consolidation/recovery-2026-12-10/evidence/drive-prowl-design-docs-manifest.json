@@ -1,0 +1,79 @@
+{
+  "label": "drive-prowl-design-docs",
+  "source": "/run/media/nero/CRUCIAL_1TB/Work(12-2026)/prowl-agent/docs/superpowers",
+  "comparison": null,
+  "note": "Also holds docs/2026-08-08-external-source-evaluation.md from the deleted drive prowl-agent working-tree copy.",
+  "skipped": [],
+  "files": [
+    {
+      "path": "2026-08-08-external-source-evaluation.md",
+      "sha256": "39736ef73d196d64171c0b0a1ffb6b5e3be77adef94ea4eae8f7900be2098726",
+      "bytes": 8228
+    },
+    {
+      "path": "plans/2026-06-09-prowl-agent-indexed-core.md",
+      "sha256": "690096fe9afa279637ffb79aedf442ee9db25dcb7ef2b067b885ebeebd41023c",
+      "bytes": 27149
+    },
+    {
+      "path": "plans/2026-06-09-prowl-agent-m2-semantic.md",
+      "sha256": "1bb7a740f6d1836bde2c9effbaa1e191f56a11bf40191c5900df319313eded8c",
+      "bytes": 1879
+    },
+    {
+      "path": "plans/2026-06-10-cli-consolidation.md",
+      "sha256": "177b14368729b704709a7e086ef58834f57ff23d16cbf5780e2a6a6597a6359e",
+      "bytes": 22413
+    },
+    {
+      "path": "plans/2026-07-24-prowl-full-product-evolution.md",
+      "sha256": "726127b846cdc327858a845ae1c19455ee6e3dad5f6526b9de53519347514f69",
+      "bytes": 39526
+    },
+    {
+      "path": "plans/2026-08-16-agent-exploration-and-redaction.md",
+      "sha256": "212f9cd238de4c1d33c9da67e60b807f9023178182e1795d882b974135c1e1f8",
+      "bytes": 46126
+    },
+    {
+      "path": "plans/2026-08-18-cli-first-agent-adoption.md",
+      "sha256": "14105877c3f2448579df0f9ee56c5b76c3b5e1b8e9809ffe516c8a29216418b9",
+      "bytes": 33942
+    },
+    {
+      "path": "plans/2026-08-27-native-large-change-review.md",
+      "sha256": "aab343c495b3aef47192a102adee4f03fd6c04eca2ec477e87b87115d530b1e1",
+      "bytes": 64573
+    },
+    {
+      "path": "specs/2026-06-09-competitive-ideas-brainstorm.md",
+      "sha256": "7bac072cc669e5d1b54d14ccd1c01897cd301f4ad993243d94f9cd8e0f05a696",
+      "bytes": 2571
+    },
+    {
+      "path": "specs/2026-06-09-prowl-agent-indexed-core-design.md",
+      "sha256": "1e70a2a937153c224339db8c6bb09a423e226f34f01b6211b572b34e72711f10",
+      "bytes": 22385
+    },
+    {
+      "path": "specs/2026-06-10-cli-consolidation-design.md",
+      "sha256": "8c080ccd149f4702fd695c1acb12c5e34bd6ce8ff44c57dfb437174c35a43214",
+      "bytes": 13364
+    },
+    {
+      "path": "specs/2026-07-24-evidence-workbench-control-plane-design.md",
+      "sha256": "3985ef56f73bd9d9a557016d14c82e60f781edf6c1bc99c2790f697c507cde41",
+      "bytes": 13203
+    },
+    {
+      "path": "specs/2026-08-16-agent-exploration-and-redaction-design.md",
+      "sha256": "4cc095b0b83ce4683ec099ce246ce2581be6605dc4e697b3928712713916eebf",
+      "bytes": 5703
+    },
+    {
+      "path": "specs/2026-08-18-cli-first-agent-adoption-design.md",
+      "sha256": "1f5b27dea678475da5c1f2bd764ae91c10db751c3f40c349bb459f0422a4a045",
+      "bytes": 13501
+    }
+  ]
+}

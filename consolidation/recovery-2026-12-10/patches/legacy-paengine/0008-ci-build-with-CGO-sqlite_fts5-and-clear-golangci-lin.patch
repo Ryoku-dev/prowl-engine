@@ -1,0 +1,790 @@
+From d00c374e91a431e6625967eb9167cf22477e1f3a Mon Sep 17 00:00:00 2001
+From: Carlos <90535780+neur0map@users.noreply.github.com>
+Date: Sun, 13 Sep 2026 15:05:02 -0400
+Subject: [PATCH 8/9] ci: build with CGO+sqlite_fts5 and clear golangci-lint
+ findings
+
+---
+ internal/paengine/internal/agenteval/eval.go  |  2 +-
+ .../paengine/internal/agenttrial/runner.go    |  4 +--
+ internal/paengine/internal/cli/aisetup.go     | 12 +++----
+ internal/paengine/internal/cli/changed.go     |  7 ++--
+ .../paengine/internal/cli/ollama_service.go   |  2 +-
+ internal/paengine/internal/docs/crawl.go      |  8 ++---
+ internal/paengine/internal/doctor/doctor.go   |  2 +-
+ internal/paengine/internal/index/index.go     |  2 +-
+ .../knowledge/decision_transaction.go         |  2 +-
+ .../paengine/internal/knowledge/repository.go |  2 +-
+ .../internal/parse/extract/extract.go         |  2 +-
+ internal/paengine/internal/review/git.go      | 10 +++---
+ internal/paengine/internal/review/model.go    |  2 +-
+ internal/paengine/internal/review/unit.go     | 22 +++++++------
+ .../paengine/internal/revieweval/matching.go  |  2 +-
+ .../paengine/internal/revieweval/prepare.go   | 20 ++++++------
+ .../internal/revieweval/prepare_candidates.go |  6 ++--
+ .../internal/selfupdate/selfupdate.go         |  5 ++-
+ internal/paengine/internal/setup/service.go   |  4 +--
+ .../paengine/internal/setup/user_skills.go    |  6 ++--
+ internal/paengine/internal/sketch/gotui.go    |  6 ++--
+ internal/paengine/internal/sketch/qml.go      |  5 +--
+ internal/paengine/internal/store/entities.go  | 32 ++++++++++---------
+ internal/paengine/internal/store/graph.go     | 30 ++++++++---------
+ internal/paengine/internal/store/knowledge.go | 19 +++++------
+ internal/paengine/internal/store/store.go     | 22 ++++++-------
+ 26 files changed, 121 insertions(+), 115 deletions(-)
+
+diff --git a/internal/paengine/internal/agenteval/eval.go b/internal/paengine/internal/agenteval/eval.go
+index 65abd067..c73346e6 100644
+--- a/internal/paengine/internal/agenteval/eval.go
++++ b/internal/paengine/internal/agenteval/eval.go
+@@ -781,7 +781,7 @@ func clientEnvironment(root, client, condition string) ([]string, error) {
+ 		if condition == "treatment" {
+ 			plugin := filepath.Join(home, ".claude", "skills", "prowl")
+ 			if info, statErr := os.Stat(plugin); statErr != nil || !info.IsDir() {
+-				return nil, fmt.Errorf("Claude treatment package missing at %s", plugin)
++				return nil, fmt.Errorf("claude treatment package missing at %s", plugin)
+ 			}
+ 		}
+ 	case "omp":
+diff --git a/internal/paengine/internal/agenttrial/runner.go b/internal/paengine/internal/agenttrial/runner.go
+index 29d077f1..14cee060 100644
+--- a/internal/paengine/internal/agenttrial/runner.go
++++ b/internal/paengine/internal/agenttrial/runner.go
+@@ -81,7 +81,7 @@ func Run(parent context.Context, workDir, prompt string, cfg ClientConfig) (Resu
+ 		ctx, cancel = context.WithTimeout(parent, cfg.Budget.Timeout)
+ 	}
+ 	defer cancel()
+-	cmd := exec.Command(binary, args...)
++	cmd := exec.CommandContext(ctx, binary, args...)
+ 	cmd.Dir = workDir
+ 	if cfg.Environment != nil {
+ 		cmd.Env = append([]string(nil), cfg.Environment...)
+@@ -218,7 +218,7 @@ func prepareConfigDir(cfg ClientConfig) error {
+ 		return err
+ 	}
+ 	if !info.Mode().IsRegular() {
+-		return errors.New("Claude credentials are not a regular file")
++		return errors.New("claude credentials are not a regular file")
+ 	}
+ 	input, err := os.Open(source)
+ 	if err != nil {
+diff --git a/internal/paengine/internal/cli/aisetup.go b/internal/paengine/internal/cli/aisetup.go
+index f8e619d6..a7c64aa9 100644
+--- a/internal/paengine/internal/cli/aisetup.go
++++ b/internal/paengine/internal/cli/aisetup.go
+@@ -77,7 +77,7 @@ func setupAI(ctx context.Context, out io.Writer, p config.ModelPreset, interacti
+ 	if !oll.Available(ctx) {
+ 		if _, lookErr := exec.LookPath("ollama"); lookErr != nil {
+ 			if interactive && confirmAI("Ollama is not installed. Install it now? (runs the official installer; may ask for sudo)") {
+-				installOllama(out)
++				installOllama(ctx, out)
+ 			} else {
+ 				uiLog.Info("Ollama is not installed; semantic search works without it")
+ 				uiLog.Info("optional query rewrite and rerank: curl -fsSL https://ollama.com/install.sh | sh")
+@@ -97,7 +97,7 @@ func setupAI(ctx context.Context, out io.Writer, p config.ModelPreset, interacti
+ 	}
+ 	if !oll.HasModel(ctx, p.AssistModel) {
+ 		if interactive && confirmAI(fmt.Sprintf("Pull %s now?", p.AssistModel)) {
+-			if err := pullModel(p.AssistModel); err != nil {
++			if err := pullModel(ctx, p.AssistModel); err != nil {
+ 				uiLog.Warnf("pull %s failed: %v (run: ollama pull %s)", p.AssistModel, err, p.AssistModel)
+ 			}
+ 		} else {
+@@ -125,17 +125,17 @@ func confirmAI(title string) bool {
+ 	return ok
+ }
+ 
+-func installOllama(out io.Writer) {
++func installOllama(ctx context.Context, out io.Writer) {
+ 	fmt.Fprintln(out, "Installing Ollama ...")
+-	cmd := exec.Command("sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh")
++	cmd := exec.CommandContext(ctx, "sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh")
+ 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+ 	if err := cmd.Run(); err != nil {
+ 		fmt.Fprintf(out, "  installer exited with: %v\n", err)
+ 	}
+ }
+ 
+-func pullModel(model string) error {
+-	cmd := exec.Command("ollama", "pull", model)
++func pullModel(ctx context.Context, model string) error {
++	cmd := exec.CommandContext(ctx, "ollama", "pull", model)
+ 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+ 	return cmd.Run()
+ }
+diff --git a/internal/paengine/internal/cli/changed.go b/internal/paengine/internal/cli/changed.go
+index 26ee134d..1db64a63 100644
+--- a/internal/paengine/internal/cli/changed.go
++++ b/internal/paengine/internal/cli/changed.go
+@@ -1,6 +1,7 @@
+ package cli
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"os/exec"
+ 	"path/filepath"
+@@ -40,10 +41,10 @@ type ChangedImpact struct {
+ // changedFiles returns the project files that differ from base (default HEAD),
+ // as slash paths relative to the git root. With base HEAD it also includes
+ // untracked, non-ignored files, so newly added files are covered.
+-func changedFiles(root, base string) ([]string, error) {
++func changedFiles(ctx context.Context, root, base string) ([]string, error) {
+ 	set := map[string]bool{}
+ 	collect := func(args ...string) ([]byte, error) {
+-		cmd := exec.Command("git", args...)
++		cmd := exec.CommandContext(ctx, "git", args...)
+ 		cmd.Dir = root
+ 		return cmd.Output()
+ 	}
+@@ -91,7 +92,7 @@ func newChangedCmd() *cobra.Command {
+ 			}
+ 			defer closer()
+ 
+-			files, err := changedFiles(ws.Root, base)
++			files, err := changedFiles(cmd.Context(), ws.Root, base)
+ 			if err != nil {
+ 				return err
+ 			}
+diff --git a/internal/paengine/internal/cli/ollama_service.go b/internal/paengine/internal/cli/ollama_service.go
+index 76d11890..a7c4ee95 100644
+--- a/internal/paengine/internal/cli/ollama_service.go
++++ b/internal/paengine/internal/cli/ollama_service.go
+@@ -237,7 +237,7 @@ func spawnOllama(root string) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	cmd := exec.Command(ollamaPath(), "serve")
++	cmd := exec.CommandContext(context.Background(), ollamaPath(), "serve")
+ 	cmd.Stdout, cmd.Stderr = logf, logf
+ 	configureDetachedProcess(cmd)
+ 	if err := cmd.Start(); err != nil {
+diff --git a/internal/paengine/internal/docs/crawl.go b/internal/paengine/internal/docs/crawl.go
+index ff0669af..b89f7d2d 100644
+--- a/internal/paengine/internal/docs/crawl.go
++++ b/internal/paengine/internal/docs/crawl.go
+@@ -200,12 +200,12 @@ func urlToRelPath(u *url.URL) string {
+ 	if p == "" {
+ 		return "index.md"
+ 	}
+-	switch ext := path.Ext(p); {
+-	case ext == "":
++	switch ext := path.Ext(p); ext {
++	case "":
+ 		p += "/index.md"
+-	case ext == ".html" || ext == ".htm":
++	case ".html", ".htm":
+ 		p = strings.TrimSuffix(p, ext) + ".md"
+-	case ext == ".md":
++	case ".md":
+ 	default:
+ 		p += ".md"
+ 	}
+diff --git a/internal/paengine/internal/doctor/doctor.go b/internal/paengine/internal/doctor/doctor.go
+index 8dcfc178..b35176e6 100644
+--- a/internal/paengine/internal/doctor/doctor.go
++++ b/internal/paengine/internal/doctor/doctor.go
+@@ -601,7 +601,7 @@ func checkChurn(s *store.Store, opt Options) []Finding {
+ 	if opt.Root == "" {
+ 		return nil
+ 	}
+-	out, err := exec.Command("git", "-C", opt.Root, "log", "--no-merges",
++	out, err := exec.CommandContext(context.Background(), "git", "-C", opt.Root, "log", "--no-merges",
+ 		"--pretty=format:", "--name-only", "-n", strconv.Itoa(opt.ChurnCommits)).Output()
+ 	if err != nil {
+ 		return nil // not a git repo
+diff --git a/internal/paengine/internal/index/index.go b/internal/paengine/internal/index/index.go
+index 0127db40..6d8098dc 100644
+--- a/internal/paengine/internal/index/index.go
++++ b/internal/paengine/internal/index/index.go
+@@ -817,7 +817,7 @@ func stripJSONC(data []byte) []byte {
+ 			}
+ 			if data[i+1] == '*' {
+ 				i += 2
+-				for i+1 < len(data) && !(data[i] == '*' && data[i+1] == '/') {
++				for i+1 < len(data) && (data[i] != '*' || data[i+1] != '/') {
+ 					i++
+ 				}
+ 				i++ // land on the closing '/'; the loop's i++ steps past it
+diff --git a/internal/paengine/internal/knowledge/decision_transaction.go b/internal/paengine/internal/knowledge/decision_transaction.go
+index ee8aefea..326251ab 100644
+--- a/internal/paengine/internal/knowledge/decision_transaction.go
++++ b/internal/paengine/internal/knowledge/decision_transaction.go
+@@ -108,7 +108,7 @@ func (inbox *ReviewInbox) acceptResults(doc *Document, snapshots []fileSnapshot,
+ 		if title == "" {
+ 			title = strings.TrimSuffix(filepath.Base(current.Path), filepath.Ext(current.Path))
+ 		}
+-		generated.WriteString(fmt.Sprintf("- [%s](%s) \u2014 %s\n", title, current.Path, current.Type))
++		fmt.Fprintf(&generated, "- [%s](%s) \u2014 %s\n", title, current.Path, current.Type)
+ 	}
+ 	if len(documents) == 0 {
+ 		generated.WriteString("_No concepts yet._\n")
+diff --git a/internal/paengine/internal/knowledge/repository.go b/internal/paengine/internal/knowledge/repository.go
+index 2d09c6c8..26631b0d 100644
+--- a/internal/paengine/internal/knowledge/repository.go
++++ b/internal/paengine/internal/knowledge/repository.go
+@@ -326,7 +326,7 @@ func (r *Repository) GenerateIndex() error {
+ 			if title == "" {
+ 				title = strings.TrimSuffix(filepath.Base(doc.Path), filepath.Ext(doc.Path))
+ 			}
+-			generated.WriteString(fmt.Sprintf("- [%s](%s) — %s\n", title, doc.Path, doc.Type))
++			fmt.Fprintf(&generated, "- [%s](%s) — %s\n", title, doc.Path, doc.Type)
+ 		}
+ 	}
+ 	generated.WriteString(indexEnd + "\n")
+diff --git a/internal/paengine/internal/parse/extract/extract.go b/internal/paengine/internal/parse/extract/extract.go
+index 417e6c6e..976cce87 100644
+--- a/internal/paengine/internal/parse/extract/extract.go
++++ b/internal/paengine/internal/parse/extract/extract.go
+@@ -292,7 +292,7 @@ func buildAtoms(regions []symbolSpan, n, window int) []atom {
+ 			windowSplit(cursor, r.a-1)
+ 		}
+ 		if r.b-r.a+1 <= hard {
+-			atoms = append(atoms, atom{r.a, r.b})
++			atoms = append(atoms, atom(r))
+ 		} else {
+ 			windowSplit(r.a, r.b)
+ 		}
+diff --git a/internal/paengine/internal/review/git.go b/internal/paengine/internal/review/git.go
+index 3ea5938f..820a4480 100644
+--- a/internal/paengine/internal/review/git.go
++++ b/internal/paengine/internal/review/git.go
+@@ -228,7 +228,7 @@ func (g ExecGit) diffCapture(ctx context.Context, root string, limit int64, allo
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	if code != 0 && !(allowExit1 && code == 1) {
++	if code != 0 && (!allowExit1 || code != 1) {
+ 		return nil, newGitExitError(args, code, stderr)
+ 	}
+ 	return stdout.bytes(), nil
+@@ -246,7 +246,7 @@ func (g ExecGit) run(ctx context.Context, root string, config []string, stdin io
+ 		defer cancel()
+ 	}
+ 
+-	cmd := g.sanitizedCommand(root, config, args)
++	cmd := g.sanitizedCommand(ctx, root, config, args)
+ 
+ 	stderr := &boundedBuffer{limit: g.maxStderr()}
+ 	cmd.Stderr = stderr
+@@ -323,11 +323,11 @@ func (g ExecGit) run(ctx context.Context, root string, config []string, stdin io
+ // directory, allowlist-scrubbed environment, and the allowlisted -c config
+ // followed by the command arguments. It is the single source of the
+ // environment/config policy so tests never reassemble it by hand.
+-func (g ExecGit) sanitizedCommand(root string, config, args []string) *exec.Cmd {
++func (g ExecGit) sanitizedCommand(ctx context.Context, root string, config, args []string) *exec.Cmd {
+ 	argv := make([]string, 0, len(config)+len(args))
+ 	argv = append(argv, config...)
+ 	argv = append(argv, args...)
+-	cmd := exec.Command(g.binary(), argv...)
++	cmd := exec.CommandContext(ctx, g.binary(), argv...)
+ 	cmd.Dir = root
+ 	cmd.Env = scrubGitEnv(os.Environ())
+ 	cmd.WaitDelay = 10 * time.Second
+@@ -889,7 +889,7 @@ func rawStatusOIDValid(oid string) bool {
+ 		return false
+ 	}
+ 	for _, c := range oid {
+-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
++		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+ 			return false
+ 		}
+ 	}
+diff --git a/internal/paengine/internal/review/model.go b/internal/paengine/internal/review/model.go
+index 4f60de09..837f3037 100644
+--- a/internal/paengine/internal/review/model.go
++++ b/internal/paengine/internal/review/model.go
+@@ -1147,7 +1147,7 @@ func isLowerHex(s string, n int) bool {
+ 	}
+ 	for i := range len(s) {
+ 		c := s[i]
+-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
++		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+ 			return false
+ 		}
+ 	}
+diff --git a/internal/paengine/internal/review/unit.go b/internal/paengine/internal/review/unit.go
+index 77706202..eecf17cd 100644
+--- a/internal/paengine/internal/review/unit.go
++++ b/internal/paengine/internal/review/unit.go
+@@ -1017,17 +1017,19 @@ func anyPathIn(paths, members []string) bool {
+ 
+ func defaultCitationProof(capture Capture) CitationProof {
+ 	for _, r := range sortedPathRecords(capture.Paths) {
+-		for _, h := range r.Hunks {
+-			sum := sha256.Sum256(h.Payload)
+-			side, p, start, count := SideHead, r.NewPath, int(h.NewStart), int(h.NewLines)
+-			if count == 0 {
+-				side, p, start, count = SideBase, r.OldPath, int(h.OldStart), int(h.OldLines)
+-			}
+-			if count < 1 {
+-				count = 1
+-			}
+-			return CitationProof{Side: side, Path: p, ContentHash: hex.EncodeToString(sum[:]), Start: start, End: start + count - 1}
++		if len(r.Hunks) == 0 {
++			continue
++		}
++		h := r.Hunks[0]
++		sum := sha256.Sum256(h.Payload)
++		side, p, start, count := SideHead, r.NewPath, int(h.NewStart), int(h.NewLines)
++		if count == 0 {
++			side, p, start, count = SideBase, r.OldPath, int(h.OldStart), int(h.OldLines)
++		}
++		if count < 1 {
++			count = 1
+ 		}
++		return CitationProof{Side: side, Path: p, ContentHash: hex.EncodeToString(sum[:]), Start: start, End: start + count - 1}
+ 	}
+ 	return CitationProof{Side: SideHead, ContentHash: hex.EncodeToString(make([]byte, 32)), Start: 1, End: 1}
+ }
+diff --git a/internal/paengine/internal/revieweval/matching.go b/internal/paengine/internal/revieweval/matching.go
+index 46cef24e..4b01e082 100644
+--- a/internal/paengine/internal/revieweval/matching.go
++++ b/internal/paengine/internal/revieweval/matching.go
+@@ -32,7 +32,7 @@ func Match(findings []Finding, truth []GroundTruth, eligibility []EligibilityEdg
+ 	seen := map[MatchPair]bool{}
+ 	pairs := make([]MatchPair, 0, len(eligibility))
+ 	for _, edge := range eligibility {
+-		pair := MatchPair{FindingID: edge.FindingID, GroundTruthID: edge.GroundTruthID}
++		pair := MatchPair(edge)
+ 		if accepted[pair.FindingID] && truthIDs[pair.GroundTruthID] && !seen[pair] {
+ 			seen[pair] = true
+ 			pairs = append(pairs, pair)
+diff --git a/internal/paengine/internal/revieweval/prepare.go b/internal/paengine/internal/revieweval/prepare.go
+index 143e67c5..3416a608 100644
+--- a/internal/paengine/internal/revieweval/prepare.go
++++ b/internal/paengine/internal/revieweval/prepare.go
+@@ -73,7 +73,7 @@ var nonPublicDestinationPrefixes = func() []netip.Prefix {
+ 	return prefixes
+ }()
+ 
+-var ErrGitOutputLimit = errors.New("Git output limit exceeded")
++var ErrGitOutputLimit = errors.New("git output limit exceeded")
+ 
+ const (
+ 	defaultGitOutputLimit = 8 << 20
+@@ -1311,38 +1311,38 @@ func validateCandidateGitFacts(record CandidatePoolRecord) error {
+ 
+ func ValidateGitFetchSpec(spec GitFetchSpec) error {
+ 	if !fullSHA.MatchString(spec.OID) {
+-		return errors.New("Git fetch metadata requires a full lowercase OID")
++		return errors.New("git fetch metadata requires a full lowercase OID")
+ 	}
+ 	parsed, err := url.Parse(spec.RemoteURL)
+ 	if err != nil || parsed.Scheme != "https" || !strings.EqualFold(parsed.Hostname(), "github.com") ||
+ 		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+-		return errors.New("Git fetch metadata requires an unauthenticated HTTPS GitHub remote")
++		return errors.New("git fetch metadata requires an unauthenticated HTTPS GitHub remote")
+ 	}
+ 	path := strings.TrimPrefix(parsed.Path, "/")
+ 	parts := strings.Split(strings.TrimSuffix(path, ".git"), "/")
+ 	if len(parts) != 2 || !safeRepositorySegment(parts[0]) || !safeRepositorySegment(parts[1]) {
+-		return errors.New("Git fetch metadata has an unsafe repository path")
++		return errors.New("git fetch metadata has an unsafe repository path")
+ 	}
+ 	if fullSHA.MatchString(spec.Ref) {
+ 		if spec.Ref != spec.OID {
+-			return errors.New("Git fetch metadata full-SHA ref must equal its pinned OID")
++			return errors.New("git fetch metadata full-SHA ref must equal its pinned OID")
+ 		}
+ 		return nil
+ 	}
+ 	refParts := strings.Split(spec.Ref, "/")
+ 	if len(refParts) != 4 || refParts[0] != "refs" || refParts[1] != "pull" || refParts[3] != "head" {
+-		return errors.New("Git fetch metadata requires an exact OID or GitHub pull head ref")
++		return errors.New("git fetch metadata requires an exact OID or GitHub pull head ref")
+ 	}
+ 	number, err := strconv.Atoi(refParts[2])
+ 	if err != nil || number <= 0 {
+-		return errors.New("Git fetch metadata has an invalid pull request ref")
++		return errors.New("git fetch metadata has an invalid pull request ref")
+ 	}
+ 	return nil
+ }
+ 
+ func validateGitFetchBinding(repository, oid string, spec GitFetchSpec) error {
+ 	if spec.OID != oid {
+-		return errors.New("Git fetch metadata OID does not match the pinned commit")
++		return errors.New("git fetch metadata OID does not match the pinned commit")
+ 	}
+ 	if err := ValidateGitFetchSpec(spec); err != nil {
+ 		return err
+@@ -2835,7 +2835,7 @@ func runGitWithInputAndIndex(ctx context.Context, dir string, outputLimit int, i
+ 
+ func runGitCommand(ctx context.Context, dir string, outputLimit int, input []byte, extraEnvironment []string, acceptedExitCode int, args ...string) ([]byte, error) {
+ 	if ctx == nil {
+-		return nil, errors.New("Git command context is required")
++		return nil, errors.New("git command context is required")
+ 	}
+ 	if outputLimit <= 0 {
+ 		return nil, ErrGitOutputLimit
+@@ -2851,7 +2851,7 @@ func runGitCommand(ctx context.Context, dir string, outputLimit int, input []byt
+ 		"-c", "protocol.file.allow=never",
+ 		"-c", "protocol.ext.allow=never",
+ 	}, args...)
+-	command := exec.Command("git", safeArgs...)
++	command := exec.CommandContext(commandContext, "git", safeArgs...)
+ 	command.Dir = dir
+ 	command.Env = append(sanitizedGitEnvironment(), extraEnvironment...)
+ 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+diff --git a/internal/paengine/internal/revieweval/prepare_candidates.go b/internal/paengine/internal/revieweval/prepare_candidates.go
+index 0088e3d6..b4f30fde 100644
+--- a/internal/paengine/internal/revieweval/prepare_candidates.go
++++ b/internal/paengine/internal/revieweval/prepare_candidates.go
+@@ -1094,7 +1094,7 @@ func resolveMergeBase(ctx context.Context, repositoryPath, remoteURL, targetSHA,
+ 		case len(values) == 1 && fullSHA.MatchString(values[0]):
+ 			return values[0], true, nil
+ 		default:
+-			return "", false, errors.New("Git merge-base returned ambiguous or malformed output")
++			return "", false, errors.New("git merge-base returned ambiguous or malformed output")
+ 		}
+ 	}
+ 	if mergeBase, found, err := readMergeBase(); err != nil {
+@@ -1191,7 +1191,7 @@ func writeCandidateFailureMarker(ctx context.Context, repositoryPath, targetSHA,
+ 
+ func gitPathExists(ctx context.Context, repositoryPath, revision, path string) (bool, error) {
+ 	if strings.TrimSpace(path) == "" || strings.ContainsRune(path, '\x00') {
+-		return false, errors.New("Git path check requires a nonempty NUL-free literal path")
++		return false, errors.New("git path check requires a nonempty NUL-free literal path")
+ 	}
+ 	output, err := runGit(ctx, repositoryPath, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", revision, "--", path)
+ 	if err != nil {
+@@ -1203,7 +1203,7 @@ func gitPathExists(ctx context.Context, repositoryPath, revision, path string) (
+ 	suffix := append([]byte{'\t'}, []byte(path)...)
+ 	suffix = append(suffix, 0)
+ 	if bytes.Count(output, []byte{0}) != 1 || !bytes.HasSuffix(output, suffix) {
+-		return false, errors.New("Git path check returned an ambiguous or malformed tree record")
++		return false, errors.New("git path check returned an ambiguous or malformed tree record")
+ 	}
+ 	return true, nil
+ }
+diff --git a/internal/paengine/internal/selfupdate/selfupdate.go b/internal/paengine/internal/selfupdate/selfupdate.go
+index b99e2c0c..ff593e2d 100644
+--- a/internal/paengine/internal/selfupdate/selfupdate.go
++++ b/internal/paengine/internal/selfupdate/selfupdate.go
+@@ -8,6 +8,7 @@
+ package selfupdate
+ 
+ import (
++	"context"
+ 	"crypto/sha256"
+ 	"encoding/hex"
+ 	"encoding/json"
+@@ -275,7 +276,9 @@ func fetchChecksum(channel Channel, timeout time.Duration) (string, error) {
+ }
+ 
+ func download(url string, timeout time.Duration) ([]byte, error) {
+-	req, err := http.NewRequest(http.MethodGet, url, nil)
++	ctx, cancel := context.WithTimeout(context.Background(), timeout)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/paengine/internal/setup/service.go b/internal/paengine/internal/setup/service.go
+index 56a2536b..56c9250a 100644
+--- a/internal/paengine/internal/setup/service.go
++++ b/internal/paengine/internal/setup/service.go
+@@ -269,7 +269,7 @@ func (service *Service) Apply(ctx context.Context, request ApplyRequest) (ApplyO
+ 		return ApplyOutcome{}, safeError(err)
+ 	}
+ 	defer root.Close()
+-	pending, hasPending, err := loadTransactionInRoot(root)
++	_, hasPending, err := loadTransactionInRoot(root)
+ 	if err != nil {
+ 		return ApplyOutcome{}, safeError(err)
+ 	}
+@@ -328,7 +328,7 @@ func (service *Service) Apply(ctx context.Context, request ApplyRequest) (ApplyO
+ 		PlanHash: plan.Hash, ProjectConfigVersion: plan.ProjectConfigVersion,
+ 		IdempotencyKey: request.IdempotencyKey, RollbackManifest: manifest(snapshots), Verified: true,
+ 	}
+-	pending = transaction{
++	pending := transaction{
+ 		SchemaVersion: transactionSchema,
+ 		Request:       request,
+ 		Snapshots:     transactionSnapshots(snapshots),
+diff --git a/internal/paengine/internal/setup/user_skills.go b/internal/paengine/internal/setup/user_skills.go
+index 77e92c14..69e1b68c 100644
+--- a/internal/paengine/internal/setup/user_skills.go
++++ b/internal/paengine/internal/setup/user_skills.go
+@@ -532,10 +532,10 @@ func classifyUserDest(root *os.Root, candidate userCandidate, records map[string
+ 			conflict := candidate.conflict("pre-existing file without a Prowl ownership record")
+ 			return userDecision{conflict: &conflict}, nil
+ 		}
+-		switch {
+-		case current == candidate.checksum:
++		switch current {
++		case candidate.checksum:
+ 			return userDecision{kind: UserActionUnchanged, checksum: candidate.checksum}, nil
+-		case current == record.Checksum:
++		case record.Checksum:
+ 			return userDecision{kind: UserActionUpdate, checksum: candidate.checksum}, nil
+ 		default:
+ 			conflict := candidate.conflict("locally modified since Prowl installed it")
+diff --git a/internal/paengine/internal/sketch/gotui.go b/internal/paengine/internal/sketch/gotui.go
+index a750ddc7..5aab2656 100644
+--- a/internal/paengine/internal/sketch/gotui.go
++++ b/internal/paengine/internal/sketch/gotui.go
+@@ -54,10 +54,10 @@ func extractGo(path string, src []byte) (*GoUI, error) {
+ 		if len(chain) == 0 {
+ 			return
+ 		}
+-		switch ctor := chain[0]; {
+-		case ctor.name == "NewStyle":
++		switch ctor := chain[0]; ctor.name {
++		case "NewStyle":
+ 			ui.Styles = append(ui.Styles, NamedStyle{Name: name, Attrs: styleAttrs(chain[1:])})
+-		case ctor.name == "Color" || ctor.name == "AdaptiveColor" || ctor.name == "CompleteColor":
++		case "Color", "AdaptiveColor", "CompleteColor":
+ 			v := strings.Trim(ctor.args, `"`)
+ 			if hex, ok := strConst[v]; ok {
+ 				v = hex
+diff --git a/internal/paengine/internal/sketch/qml.go b/internal/paengine/internal/sketch/qml.go
+index 0c6e722b..4b8659bd 100644
+--- a/internal/paengine/internal/sketch/qml.go
++++ b/internal/paengine/internal/sketch/qml.go
+@@ -190,9 +190,10 @@ func objDefBindingLine(n sitter.Node, src []byte) string {
+ 		ch := n.NamedChild(i)
+ 		switch ch.Type() {
+ 		case "identifier", "nested_identifier":
+-			if ids == 0 {
++			switch ids {
++			case 0:
+ 				kind = ch.Content(src)
+-			} else if ids == 1 {
++			case 1:
+ 				target = ch.Content(src)
+ 			}
+ 			ids++
+diff --git a/internal/paengine/internal/store/entities.go b/internal/paengine/internal/store/entities.go
+index 27744d1e..360938a9 100644
+--- a/internal/paengine/internal/store/entities.go
++++ b/internal/paengine/internal/store/entities.go
+@@ -77,23 +77,25 @@ func (s *Store) EntityNodes() ([]EntityNodeRow, error) {
+ 
+ // EntityRelations projects physical generic relations and existing graph edges.
+ func (s *Store) EntityRelations() ([]EntityRelationRow, error) {
+-	rows, err := s.sql().Query(`SELECT id,from_node,to_node,kind,IFNULL(evidence_anchor,''),deterministic,confidence FROM relations ORDER BY id`)
+-	if err != nil {
+-		return nil, err
+-	}
+ 	var out []EntityRelationRow
+-	for rows.Next() {
+-		var row EntityRelationRow
+-		var deterministic int
+-		if err := rows.Scan(&row.ID, &row.FromID, &row.ToID, &row.Kind, &row.Evidence, &deterministic, &row.Confidence); err != nil {
+-			rows.Close()
+-			return nil, err
++	if err := func() error {
++		rows, err := s.sql().Query(`SELECT id,from_node,to_node,kind,IFNULL(evidence_anchor,''),deterministic,confidence FROM relations ORDER BY id`)
++		if err != nil {
++			return err
+ 		}
+-		row.Deterministic = deterministic != 0
+-		row.SourceSystem, row.SourceTable, row.SourceID = "generic", "relations", row.ID
+-		out = append(out, row)
+-	}
+-	if err := rows.Close(); err != nil {
++		defer rows.Close()
++		for rows.Next() {
++			var row EntityRelationRow
++			var deterministic int
++			if err := rows.Scan(&row.ID, &row.FromID, &row.ToID, &row.Kind, &row.Evidence, &deterministic, &row.Confidence); err != nil {
++				return err
++			}
++			row.Deterministic = deterministic != 0
++			row.SourceSystem, row.SourceTable, row.SourceID = "generic", "relations", row.ID
++			out = append(out, row)
++		}
++		return rows.Err()
++	}(); err != nil {
+ 		return nil, err
+ 	}
+ 	legacy, err := s.sql().Query(`SELECT id,src_type,src_id,IFNULL(dst_type,''),IFNULL(dst_id,0),kind,IFNULL(raw,''),IFNULL(file_id,0),IFNULL(line,0) FROM edges ORDER BY id`)
+diff --git a/internal/paengine/internal/store/graph.go b/internal/paengine/internal/store/graph.go
+index c8dfdf3c..69efaa5c 100644
+--- a/internal/paengine/internal/store/graph.go
++++ b/internal/paengine/internal/store/graph.go
+@@ -58,26 +58,26 @@ func (s *Store) ReplaceFileGraph(fileID int64, syms []Symbol, res []Resource, ed
+ 
+ 		nameToID := make(map[string]int64, len(syms))
+ 		if len(syms) > 0 {
+-			rows, err := tx.Query(`SELECT id, name FROM symbols WHERE file_id=? ORDER BY id`, fileID)
+-			if err != nil {
+-				return err
+-			}
+-			for rows.Next() {
+-				var id int64
+-				var name string
+-				if err := rows.Scan(&id, &name); err != nil {
+-					rows.Close()
++			if err := func() error {
++				rows, err := tx.Query(`SELECT id, name FROM symbols WHERE file_id=? ORDER BY id`, fileID)
++				if err != nil {
+ 					return err
+ 				}
+-				if _, dup := nameToID[name]; !dup {
+-					nameToID[name] = id
++				defer rows.Close()
++				for rows.Next() {
++					var id int64
++					var name string
++					if err := rows.Scan(&id, &name); err != nil {
++						return err
++					}
++					if _, dup := nameToID[name]; !dup {
++						nameToID[name] = id
++					}
+ 				}
+-			}
+-			if err := rows.Err(); err != nil {
+-				rows.Close()
++				return rows.Err()
++			}(); err != nil {
+ 				return err
+ 			}
+-			rows.Close() // must fully close before further writes on the same tx
+ 		}
+ 
+ 		for _, sym := range syms {
+diff --git a/internal/paengine/internal/store/knowledge.go b/internal/paengine/internal/store/knowledge.go
+index 0f78f409..086e6d7b 100644
+--- a/internal/paengine/internal/store/knowledge.go
++++ b/internal/paengine/internal/store/knowledge.go
+@@ -1,6 +1,9 @@
+ package store
+ 
+-import "database/sql"
++import (
++	"context"
++	"database/sql"
++)
+ 
+ // KnowledgeDocument is rebuildable metadata projected from canonical Markdown.
+ type KnowledgeDocument struct {
+@@ -45,30 +48,24 @@ func (s *Store) ReplaceKnowledge(documents []KnowledgeDocument, anchors []Source
+ 		if err != nil {
+ 			return err
+ 		}
++		defer stmt.Close()
+ 		for _, doc := range documents {
+-			if _, err := stmt.Exec(doc.ID, doc.ConceptID, doc.Path, doc.Type, doc.Title, doc.Description, doc.Resource, doc.TagsJSON, doc.Timestamp, doc.ReviewState, doc.ContentHash, doc.MetadataJSON); err != nil {
+-				stmt.Close()
++			if _, err := stmt.ExecContext(context.Background(), doc.ID, doc.ConceptID, doc.Path, doc.Type, doc.Title, doc.Description, doc.Resource, doc.TagsJSON, doc.Timestamp, doc.ReviewState, doc.ContentHash, doc.MetadataJSON); err != nil {
+ 				return err
+ 			}
+ 		}
+-		if err := stmt.Close(); err != nil {
+-			return err
+-		}
+ 		anchorStmt, err := tx.Prepare(`INSERT INTO source_anchors(
+ 		id,knowledge_id,uri,line_start,line_end,content_hash,region_hash,status,checked_at,metadata_json
+ 	) VALUES(?,?,?,?,?,?,?,?,?,?)`)
+ 		if err != nil {
+ 			return err
+ 		}
++		defer anchorStmt.Close()
+ 		for _, anchor := range anchors {
+-			if _, err := anchorStmt.Exec(anchor.ID, anchor.KnowledgeID, anchor.URI, nullableInt(anchor.LineStart), nullableInt(anchor.LineEnd), anchor.ContentHash, anchor.RegionHash, anchor.Status, anchor.CheckedAt, anchor.MetadataJSON); err != nil {
+-				anchorStmt.Close()
++			if _, err := anchorStmt.ExecContext(context.Background(), anchor.ID, anchor.KnowledgeID, anchor.URI, nullableInt(anchor.LineStart), nullableInt(anchor.LineEnd), anchor.ContentHash, anchor.RegionHash, anchor.Status, anchor.CheckedAt, anchor.MetadataJSON); err != nil {
+ 				return err
+ 			}
+ 		}
+-		if err := anchorStmt.Close(); err != nil {
+-			return err
+-		}
+ 		return nil
+ 	})
+ }
+diff --git a/internal/paengine/internal/store/store.go b/internal/paengine/internal/store/store.go
+index 52a9a111..5ff2d204 100644
+--- a/internal/paengine/internal/store/store.go
++++ b/internal/paengine/internal/store/store.go
+@@ -66,7 +66,7 @@ func (s *Store) writeTransaction(fn func(writeRunner) error) error {
+ 	if s.tx != nil {
+ 		return fn(s.tx)
+ 	}
+-	tx, err := s.db.Begin()
++	tx, err := s.db.BeginTx(context.Background(), nil)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -138,7 +138,7 @@ func Open(path string) (*Store, error) {
+ 		}
+ 	}
+ 
+-	tx, err := db.Begin()
++	tx, err := db.BeginTx(context.Background(), nil)
+ 	if err != nil {
+ 		db.Close()
+ 		return nil, err
+@@ -149,13 +149,13 @@ func Open(path string) (*Store, error) {
+ 	// fts_docs permanently empty. Gated on the same condition as the backup so a
+ 	// steady-state open performs no schema write.
+ 	if existed && current < SchemaVersion {
+-		if _, err := tx.Exec(`DROP TRIGGER IF EXISTS symbols_ai; DROP TRIGGER IF EXISTS symbols_ad`); err != nil {
++		if _, err := tx.ExecContext(context.Background(), `DROP TRIGGER IF EXISTS symbols_ai; DROP TRIGGER IF EXISTS symbols_ad`); err != nil {
+ 			_ = tx.Rollback()
+ 			db.Close()
+ 			return nil, fmt.Errorf("drop legacy symbol triggers: %w", err)
+ 		}
+ 	}
+-	if _, err := tx.Exec(schemaSQL); err != nil {
++	if _, err := tx.ExecContext(context.Background(), schemaSQL); err != nil {
+ 		_ = tx.Rollback()
+ 		db.Close()
+ 		return nil, fmt.Errorf("apply schema: %w", err)
+@@ -163,22 +163,22 @@ func Open(path string) (*Store, error) {
+ 	// Additive migration for indexes created before the symbols.complexity column
+ 	// existed. CREATE TABLE IF NOT EXISTS above does not alter an existing table,
+ 	// so add the column here; the duplicate-column error on fresh DBs is ignored.
+-	if _, err := tx.Exec(`ALTER TABLE symbols ADD COLUMN complexity INTEGER NOT NULL DEFAULT 1`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
++	if _, err := tx.ExecContext(context.Background(), `ALTER TABLE symbols ADD COLUMN complexity INTEGER NOT NULL DEFAULT 1`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+ 		_ = tx.Rollback()
+ 		db.Close()
+ 		return nil, fmt.Errorf("migrate symbols complexity: %w", err)
+ 	}
+-	if _, err := tx.Exec(`ALTER TABLE files ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
++	if _, err := tx.ExecContext(context.Background(), `ALTER TABLE files ADD COLUMN redacted INTEGER NOT NULL DEFAULT 0`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+ 		_ = tx.Rollback()
+ 		db.Close()
+ 		return nil, fmt.Errorf("migrate files redacted: %w", err)
+ 	}
+-	if _, err := tx.Exec(`ALTER TABLE symbols ADD COLUMN doc TEXT`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
++	if _, err := tx.ExecContext(context.Background(), `ALTER TABLE symbols ADD COLUMN doc TEXT`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+ 		_ = tx.Rollback()
+ 		db.Close()
+ 		return nil, fmt.Errorf("migrate symbols doc: %w", err)
+ 	}
+-	if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('schema_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, SchemaVersion); err != nil {
++	if _, err := tx.ExecContext(context.Background(), `INSERT INTO meta(key,value) VALUES('schema_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, SchemaVersion); err != nil {
+ 		_ = tx.Rollback()
+ 		db.Close()
+ 		return nil, fmt.Errorf("set schema_version: %w", err)
+@@ -314,11 +314,11 @@ func backupDatabaseContext(ctx context.Context, db *sql.DB, path string, version
+ 
+ func currentSchemaVersion(db *sql.DB) int {
+ 	var exists int
+-	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='meta'`).Scan(&exists); err != nil || exists == 0 {
++	if err := db.QueryRowContext(context.Background(), `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='meta'`).Scan(&exists); err != nil || exists == 0 {
+ 		return 0
+ 	}
+ 	var value string
+-	if err := db.QueryRow(`SELECT value FROM meta WHERE key='schema_version'`).Scan(&value); err != nil {
++	if err := db.QueryRowContext(context.Background(), `SELECT value FROM meta WHERE key='schema_version'`).Scan(&value); err != nil {
+ 		return 0
+ 	}
+ 	version, _ := strconv.Atoi(value)
+@@ -334,7 +334,7 @@ func backupDatabase(db *sql.DB, path string, version int) (string, error) {
+ 	// VACUUM INTO captures committed WAL contents and produces a self-contained,
+ 	// verified SQLite file rather than a potentially inconsistent byte copy.
+ 	quoted := strings.ReplaceAll(backup, "'", "''")
+-	if _, err := db.Exec(`VACUUM INTO '` + quoted + `'`); err != nil {
++	if _, err := db.ExecContext(context.Background(), `VACUUM INTO '`+quoted+`'`); err != nil {
+ 		return "", err
+ 	}
+ 	return backup, nil
+-- 
+2.56.1
+

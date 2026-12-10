@@ -1,0 +1,431 @@
+// Package query implements the 12 structural queries Prowl Agent exposes to
+// agents. All results are deterministic and carry file:line provenance.
+package query
+
+import (
+	"context"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/prowl-agent/prowl-agent/internal/assist"
+	"github.com/prowl-agent/prowl-agent/internal/store"
+)
+
+// Querier answers structural queries against an index.
+type Querier struct {
+	s   *store.Store
+	inf assist.Inferencer // optional; when set, SimilarCode is hybrid semantic
+}
+
+// New wraps a store for structural (FTS-only) queries.
+func New(s *store.Store) *Querier { return &Querier{s: s} }
+
+// NewWithAssist wraps a store with a local inferencer for hybrid semantic search.
+func NewWithAssist(s *store.Store, inf assist.Inferencer) *Querier {
+	return &Querier{s: s, inf: inf}
+}
+
+// DefaultLimit bounds result sizes.
+const DefaultLimit = 50
+
+func (q *Querier) fileID(path string) (int64, bool, error) {
+	f, ok, err := q.s.GetFileByPath(path)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	return f.ID, true, nil
+}
+
+// FindSymbol returns exact-name matches first, then FTS matches.
+func (q *Querier) FindSymbol(name string) ([]store.SymbolHit, error) {
+	exact, err := q.s.SymbolsByName(name, DefaultLimit)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[int64]bool, len(exact))
+	out := make([]store.SymbolHit, 0, len(exact))
+	for _, h := range exact {
+		seen[h.ID] = true
+		out = append(out, h)
+	}
+	if fts, err := q.s.SearchSymbols(name, DefaultLimit); err == nil {
+		for _, h := range fts {
+			if !seen[h.ID] {
+				out = append(out, h)
+			}
+		}
+	}
+	return out, nil
+}
+
+// FindReferences returns edges pointing at a symbol.
+func (q *Querier) FindReferences(symbolID int64) ([]store.EdgeRow, error) {
+	return q.s.IncomingEdges("symbol", symbolID)
+}
+
+// callerKinds / calleeKinds are the dependency edges used for caller/callee and impact queries.
+var depKinds = []string{"includes", "execs", "binds", "autostarts", "references"}
+
+// FindCallers returns configs/scripts that include, exec, or bind to a file.
+func (q *Querier) FindCallers(path string) ([]store.EdgeRow, error) {
+	id, ok, err := q.fileID(path)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return q.s.IncomingEdges("file", id, depKinds...)
+}
+
+// FindCallees returns what a file includes, execs, or binds to.
+func (q *Querier) FindCallees(path string) ([]store.EdgeRow, error) {
+	id, ok, err := q.fileID(path)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return q.s.EdgesFromFile(id, depKinds...)
+}
+
+// Relations is the neighborhood of a file.
+type Relations struct {
+	File       string            `json:"file"`
+	Exists     bool              `json:"exists"`
+	Symbols    []store.SymbolHit `json:"symbols"`
+	Includes   []store.EdgeRow   `json:"includes"`
+	IncludedBy []store.EdgeRow   `json:"included_by"`
+}
+
+// FileRelations returns a file's symbols and include neighbors.
+func (q *Querier) FileRelations(path string) (Relations, error) {
+	r := Relations{File: path}
+	id, ok, err := q.fileID(path)
+	if err != nil || !ok {
+		return r, err
+	}
+	r.Exists = true
+	r.Symbols, _ = q.s.SymbolsInFile(id)
+	r.Includes, _ = q.s.EdgesFromFile(id, "includes")
+	r.IncludedBy, _ = q.s.IncomingEdges("file", id, "includes")
+	return r, nil
+}
+
+// BlastRadius returns files that transitively depend on a file.
+func (q *Querier) BlastRadius(path string) ([]store.Dep, error) {
+	id, ok, err := q.fileID(path)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return q.s.TransitiveDependents(id)
+}
+
+// EntrypointsFor returns the root configs (no incoming dependency edges) from
+// which path is reachable.
+func (q *Querier) EntrypointsFor(path string) ([]string, error) {
+	id, ok, err := q.fileID(path)
+	if err != nil || !ok {
+		return nil, err
+	}
+	deps, err := q.s.TransitiveDependents(id)
+	if err != nil {
+		return nil, err
+	}
+	if len(deps) == 0 {
+		return []string{path}, nil // nothing depends on it -> it is the entrypoint
+	}
+	var roots []string
+	for _, d := range deps {
+		did, err := q.s.FileID(d.File)
+		if err != nil {
+			continue
+		}
+		in, _ := q.s.IncomingEdges("file", did, depKinds...)
+		if len(in) == 0 {
+			roots = append(roots, d.File)
+		}
+	}
+	sort.Strings(roots)
+	return roots, nil
+}
+
+// TestsResult is the (deliberately limited) analogue of tests_for.
+type TestsResult struct {
+	Limited bool            `json:"limited"`
+	Note    string          `json:"note"`
+	Runners []store.EdgeRow `json:"runners"`
+}
+
+// TestsFor returns configs/keybinds that launch or reload a file. Configs rarely
+// have formal tests, so this is best-effort and marked limited.
+func (q *Querier) TestsFor(path string) (TestsResult, error) {
+	res := TestsResult{
+		Limited: true,
+		Note:    "no formal tests detected; showing configs/keybinds that launch or reload this file",
+	}
+	if id, ok, err := q.fileID(path); err == nil && ok {
+		res.Runners, _ = q.s.IncomingEdges("file", id, "execs", "binds", "autostarts")
+	}
+	return res, nil
+}
+
+// SimilarCode returns ranked snippets. With an inferencer and a vector index it
+// fuses semantic (vector KNN) and lexical (FTS) results via reciprocal rank
+// fusion; otherwise it falls back to FTS only.
+func (q *Querier) SimilarCode(ctx context.Context, text string) ([]store.ChunkHit, error) {
+	if q.inf == nil || !q.s.VectorsReady() {
+		return q.s.SearchChunks(text, DefaultLimit)
+	}
+	return q.hybrid(ctx, text, DefaultLimit)
+}
+
+// hybrid embeds the query, runs vector KNN and FTS, and fuses by RRF, falling
+// back to FTS alone if embedding fails.
+func (q *Querier) hybrid(ctx context.Context, text string, k int) ([]store.ChunkHit, error) {
+	fts, err := q.s.SearchChunks(text, k)
+	if err != nil {
+		return nil, err
+	}
+	vecs, err := q.inf.Embed(ctx, []string{text})
+	if err != nil || len(vecs) == 0 {
+		return fts, nil
+	}
+	vhits, err := q.s.VectorSearch(vecs[0], k)
+	if err != nil {
+		return fts, nil
+	}
+	return fuseRRF(vhits, fts, k), nil
+}
+
+// fuseRRF merges two ranked lists by reciprocal rank fusion, deduped by file:line.
+func fuseRRF(a, b []store.ChunkHit, limit int) []store.ChunkHit {
+	const k0 = 60.0
+	type agg struct {
+		hit   store.ChunkHit
+		score float64
+	}
+	m := map[string]*agg{}
+	var order []string
+	add := func(list []store.ChunkHit) {
+		for rank, h := range list {
+			key := h.File + ":" + strconv.Itoa(h.StartLine)
+			e, ok := m[key]
+			if !ok {
+				e = &agg{hit: h}
+				m[key] = e
+				order = append(order, key)
+			}
+			e.score += 1.0 / (k0 + float64(rank+1))
+		}
+	}
+	add(a)
+	add(b)
+	sort.SliceStable(order, func(i, j int) bool { return m[order[i]].score > m[order[j]].score })
+	out := make([]store.ChunkHit, 0, limit)
+	for _, k := range order {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, m[k].hit)
+	}
+	return out
+}
+
+// SmartResult is the assist-augmented search result.
+type SmartResult struct {
+	Query     string           `json:"query"`
+	Rewritten string           `json:"rewritten,omitempty"`
+	Matches   []store.ChunkHit `json:"matches"`
+}
+
+// SmartSearch runs the full assist pipeline: an optional query rewrite, hybrid
+// vector+FTS retrieval, then a rerank. It falls back to plain FTS when the
+// assist layer is unavailable. Every model output is constrained (a query
+// string, an index ordering); the model never invents or edits results.
+func (q *Querier) SmartSearch(ctx context.Context, text string) (SmartResult, error) {
+	res := SmartResult{Query: text}
+	if q.inf == nil || !q.s.VectorsReady() {
+		hits, err := q.s.SearchChunks(text, DefaultLimit)
+		res.Matches = hits
+		return res, err
+	}
+	search := text
+	if rw, err := q.inf.Generate(ctx, rewritePrompt(text)); err == nil {
+		if c := cleanRewrite(rw); c != "" {
+			search, res.Rewritten = c, c
+		}
+	}
+	cand, err := q.hybrid(ctx, search, 20)
+	if err != nil {
+		return res, err
+	}
+	if len(cand) > 1 {
+		docs := make([]string, len(cand))
+		for i, c := range cand {
+			docs[i] = c.Snippet
+		}
+		if order, err := q.inf.Rerank(ctx, text, docs); err == nil && len(order) == len(cand) {
+			reordered := make([]store.ChunkHit, 0, len(cand))
+			for _, idx := range order {
+				reordered = append(reordered, cand[idx])
+			}
+			cand = reordered
+		}
+	}
+	if len(cand) > DefaultLimit {
+		cand = cand[:DefaultLimit]
+	}
+	res.Matches = cand
+	return res, nil
+}
+
+func rewritePrompt(q string) string {
+	return "Rewrite this into a short keyword search query for a dotfiles/config index. " +
+		"Reply with only the keywords, no punctuation or explanation.\nQuery: " + q
+}
+
+func cleanRewrite(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.TrimSpace(s)
+	if len(s) == 0 || len(s) > 120 {
+		return ""
+	}
+	return s
+}
+
+// Violation is a deterministic architecture/health finding.
+type Violation struct {
+	Kind   string `json:"kind"`
+	File   string `json:"file"`
+	Line   int    `json:"line,omitempty"`
+	Detail string `json:"detail"`
+}
+
+// ArchitectureViolations returns dangling references, orphan scripts, and
+// hardcoded colors that duplicate a declared variable.
+func (q *Querier) ArchitectureViolations() ([]Violation, error) {
+	var v []Violation
+	dang, err := q.s.UnresolvedEdges("includes", "references", "uses_resource")
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range dang {
+		if e.Kind == "uses_resource" || looksPathy(e.Raw) {
+			v = append(v, Violation{Kind: "dangling_" + e.Kind, File: e.File, Line: e.Line, Detail: e.Raw})
+		}
+	}
+	orphans, err := q.s.OrphanFiles("script")
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range orphans {
+		v = append(v, Violation{Kind: "orphan_script", File: f.RelPath, Detail: "script not referenced by any config or keybind"})
+	}
+	res, err := q.s.AllResources()
+	if err != nil {
+		return nil, err
+	}
+	declByValue := make(map[string]string)
+	for _, r := range res {
+		if r.Name != "" && r.Value != "" {
+			declByValue[r.Value] = r.Name
+		}
+	}
+	for _, r := range res {
+		if r.Name == "" && r.Value != "" {
+			if name, ok := declByValue[r.Value]; ok {
+				v = append(v, Violation{Kind: "hardcoded_color", File: r.File, Line: r.Line, Detail: r.Value + " (use " + name + ")"})
+			}
+		}
+	}
+	return v, nil
+}
+
+func looksPathy(s string) bool {
+	return strings.ContainsAny(s, "/") || strings.HasPrefix(s, "$") || strings.HasPrefix(s, "@")
+}
+
+// Hotspots ranks structurally central and large files.
+type Hotspots struct {
+	FanIn   []store.FanRow `json:"fan_in"`
+	Largest []FileSize     `json:"largest"`
+}
+
+// FileSize pairs a file with its byte size.
+type FileSize struct {
+	File string `json:"file"`
+	Size int64  `json:"size"`
+}
+
+// RepoHotspots returns fan-in and size rankings (git churn arrives in M3).
+func (q *Querier) RepoHotspots() (Hotspots, error) {
+	var h Hotspots
+	fan, err := q.s.FanIn(10)
+	if err != nil {
+		return h, err
+	}
+	h.FanIn = fan
+	files, err := q.s.AllFiles()
+	if err != nil {
+		return h, err
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Size > files[j].Size })
+	for i, f := range files {
+		if i >= 10 {
+			break
+		}
+		h.Largest = append(h.Largest, FileSize{File: f.RelPath, Size: f.Size})
+	}
+	return h, nil
+}
+
+// Status summarizes index freshness and coverage.
+type Status struct {
+	Counts    store.Counts `json:"counts"`
+	LastIndex string       `json:"last_index"`
+	AIEnabled bool         `json:"ai_enabled"`
+	Savings   Savings      `json:"savings"`
+}
+
+// Savings estimates tokens saved versus reading the files each answer pointed at.
+// Tokens are bytes/4 (the usual rough rule). The figure is deliberately
+// conservative: it reports only a fraction (savingsMargin) of the measured byte
+// difference, so it under-counts rather than over-claims.
+type Savings struct {
+	Queries      int64 `json:"queries"`
+	AnswerTokens int64 `json:"answer_tokens"`
+	SavedTokens  int64 `json:"saved_tokens"`
+}
+
+// savingsMargin is the fraction of the raw byte difference we report, leaving
+// headroom for files an agent would only partly read, result overlap, and
+// tokenizer variance.
+const savingsMargin = 0.7
+
+// ComputeSavings turns raw usage counters into a conservative savings estimate.
+func ComputeSavings(s store.Stats) Savings {
+	raw := s.BaselineBytes - s.AnswerBytes
+	if raw < 0 {
+		raw = 0
+	}
+	return Savings{
+		Queries:      s.Queries,
+		AnswerTokens: s.AnswerBytes / 4,
+		SavedTokens:  int64(float64(raw) * savingsMargin / 4),
+	}
+}
+
+// Status returns the index summary.
+func (q *Querier) Status() (Status, error) {
+	c, err := q.s.Counts()
+	if err != nil {
+		return Status{}, err
+	}
+	last, _ := q.s.GetMeta("last_index")
+	ai, _ := q.s.GetMeta("ai_enabled")
+	stats, _ := q.s.Stats()
+	return Status{
+		Counts: c, LastIndex: last, AIEnabled: ai == "true",
+		Savings: ComputeSavings(stats),
+	}, nil
+}

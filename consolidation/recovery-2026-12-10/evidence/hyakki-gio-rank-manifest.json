@@ -1,0 +1,33 @@
+{
+  "label": "hyakki-gio-rank",
+  "source": "/home/nero/Work/hyakki(GIO)/app/internal/rank",
+  "comparison": null,
+  "skipped": [],
+  "files": [
+    {
+      "path": "bm25.go",
+      "sha256": "2aacf7a56dc637b91bb0927f178487f27bef76187af778ab5cc5fe7fbc6cf64c",
+      "bytes": 1480
+    },
+    {
+      "path": "fuse.go",
+      "sha256": "bf4c1dd765370f71a02ef37216be782b8fd29b9e053b0f94001a225137fc2bc0",
+      "bytes": 806
+    },
+    {
+      "path": "rerank.go",
+      "sha256": "b692c946498aafd1be5fee8f5181fb54d8d137dc095131b2c5cf1b4265b040de",
+      "bytes": 3589
+    },
+    {
+      "path": "tokens.go",
+      "sha256": "2e556e4f69ac747f7313d68b3d496129a0e9796467f6f32615165d3cde381465",
+      "bytes": 2802
+    },
+    {
+      "path": "vector.go",
+      "sha256": "0abab324d218218444744e0df910c6e005ecf8fe6493205a8b35472307a7b839",
+      "bytes": 1732
+    }
+  ]
+}

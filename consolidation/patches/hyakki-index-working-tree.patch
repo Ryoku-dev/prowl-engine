@@ -1,0 +1,173 @@
+diff --git a/app/internal/index/engine.go b/app/internal/index/engine.go
+index 1b611fd..0e19aee 100644
+--- a/app/internal/index/engine.go
++++ b/app/internal/index/engine.go
+@@ -55,7 +55,7 @@ type Engine struct {
+ 	embedTexts      func(context.Context, []string) ([][]float32, error)
+ 	readSource      func(context.Context, string) ([]byte, error)
+ 	stopping        bool
+-	closed          bool
++	closed          bool // Read under mu or jobsMu; writes hold jobsMu then mu.
+ }
+ 
+ var _ core.Indexer = (*Engine)(nil)
+@@ -760,7 +760,9 @@ func (e *Engine) Release() {
+ }
+ func (e *Engine) Close() error {
+ 	e.jobsMu.Lock()
++	e.mu.Lock()
+ 	e.closed = true
++	e.mu.Unlock()
+ 	e.jobsMu.Unlock()
+ 	e.Release()
+ 	return nil
+diff --git a/app/internal/index/index_test.go b/app/internal/index/index_test.go
+index b44cf26..e530e6c 100644
+--- a/app/internal/index/index_test.go
++++ b/app/internal/index/index_test.go
+@@ -961,6 +961,145 @@ func TestExistingSearchReturnsCurrentDataAndRefreshesInBackground(t *testing.T)
+ 	}
+ }
+ 
++func TestLifecycleJoinsQueuedRefreshBeforeClosingStore(t *testing.T) {
++	for _, closing := range []bool{false, true} {
++		name := "release"
++		if closing {
++			name = "close"
++		}
++		t.Run(name, func(t *testing.T) {
++			setTestXDG(t)
++			engine, err := Open(nil, func() protocol.Settings {
++				return protocol.Settings{Index: protocol.IndexSettings{Semantic: false}}
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer engine.Close()
++			root := t.TempDir()
++			file := filepath.Join(root, "sample.go")
++			writeTestFile(t, file, "package sample\nconst CurrentNeedle = \"old\"\n")
++			info, err := engine.Add(context.Background(), protocol.IndexAddParams{Path: root})
++			if err != nil {
++				t.Fatal(err)
++			}
++			ref := protocol.IndexRef{ID: info.ID}
++			store, err := engine.storeFor(info.ID)
++			if err != nil {
++				t.Fatal(err)
++			}
++			writeTestFile(t, file, "package sample\nconst CurrentNeedle = \"updated\"\n")
++			started := make(chan struct{})
++			cancelled := make(chan struct{})
++			finishRead := make(chan struct{})
++			var finishOnce sync.Once
++			finish := func() { finishOnce.Do(func() { close(finishRead) }) }
++			defer finish()
++			engine.readSource = func(ctx context.Context, path string) ([]byte, error) {
++				if path != file {
++					return readIndexSource(ctx, path)
++				}
++				close(started)
++				<-ctx.Done()
++				close(cancelled)
++				<-finishRead
++				return nil, ctx.Err()
++			}
++			await := func(done <-chan struct{}, phase string) {
++				t.Helper()
++				select {
++				case <-done:
++				case <-time.After(2 * time.Second):
++					t.Fatalf("timed out waiting for %s", phase)
++				}
++			}
++			result, err := engine.Search(context.Background(), protocol.SearchParams{IndexRef: ref, Query: "CurrentNeedle", Mode: protocol.SearchLexical, Existing: true})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if len(result.Hits) == 0 || !strings.Contains(result.Hits[0].Snippet, "old") {
++				t.Fatalf("existing result = %#v", result.Hits)
++			}
++			await(started, "queued refresh read")
++
++			// Neither consumer is ordered before the other. Keep the refresh
++			// alive so shutdown cannot close the store before Status looks it up.
++			begin := make(chan struct{})
++			statusDone := make(chan struct{})
++			go func() {
++				<-begin
++				_, _ = engine.Status(context.Background(), ref)
++				close(statusDone)
++			}()
++			lifecycleDone := make(chan struct{})
++			var closeErr error
++			go func() {
++				<-begin
++				if closing {
++					closeErr = engine.Close()
++				} else {
++					engine.Release()
++				}
++				close(lifecycleDone)
++			}()
++			close(begin)
++			await(cancelled, "queued refresh cancellation")
++			await(statusDone, "concurrent status")
++			select {
++			case <-lifecycleDone:
++				t.Fatal("shutdown returned before its queued refresh exited")
++			default:
++			}
++			if _, err = store.meta("state"); err != nil {
++				t.Fatalf("shutdown closed the queued refresh's store early: %v", err)
++			}
++			_, err = engine.Status(context.Background(), ref)
++			if closing && err == nil {
++				t.Fatal("Close still admits store lookups while joining refreshes")
++			}
++			if !closing && err != nil {
++				t.Fatalf("Release blocked an ordinary status read: %v", err)
++			}
++			finish()
++			await(lifecycleDone, "lifecycle completion")
++			if closeErr != nil {
++				t.Fatal(closeErr)
++			}
++			if engine.Busy() {
++				t.Fatal("queued refresh remained busy after shutdown returned")
++			}
++			if _, err = store.meta("state"); !errors.Is(err, bbolt.ErrDatabaseNotOpen) {
++				t.Fatalf("old store remains usable after shutdown: %v", err)
++			}
++			engine.readSource = readIndexSource
++			if closing {
++				engine.Release()
++				if err = engine.Close(); err != nil {
++					t.Fatal(err)
++				}
++				if _, err = engine.Status(context.Background(), ref); err == nil {
++					t.Fatal("repeated Release/Close reopened a closed engine")
++				}
++				if _, err = engine.Refresh(context.Background(), ref); !errors.Is(err, context.Canceled) {
++					t.Fatalf("closed engine refresh = %v", err)
++				}
++				return
++			}
++			engine.Release()
++			if _, err = engine.Refresh(context.Background(), ref); err != nil {
++				t.Fatalf("refresh after repeated Release: %v", err)
++			}
++			result, err = engine.Search(context.Background(), protocol.SearchParams{IndexRef: ref, Query: "CurrentNeedle", Mode: protocol.SearchLexical, Existing: true})
++			if err != nil {
++				t.Fatal(err)
++			}
++			if len(result.Hits) == 0 || !strings.Contains(result.Hits[0].Snippet, "updated") {
++				t.Fatalf("rebuilt result after Release = %#v", result.Hits)
++			}
++		})
++	}
++}
++
+ func TestInfoReadsStoredCounts(t *testing.T) {
+ 	setTestXDG(t)
+ 	store, err := openStore("stored-counts")

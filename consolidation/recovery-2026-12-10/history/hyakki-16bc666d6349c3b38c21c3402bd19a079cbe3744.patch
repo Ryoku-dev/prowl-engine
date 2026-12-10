@@ -1,0 +1,258 @@
+commit 16bc666d6349c3b38c21c3402bd19a079cbe3744
+Author:     sim <sim@local>
+AuthorDate: Mon Nov 30 14:54:31 2026 -0500
+Commit:     sim <sim@local>
+CommitDate: Mon Nov 30 14:54:31 2026 -0500
+
+    feat: dashboard, Yokai teams with a shared room, isolated Yokai and workflow threads
+    
+    Workflow steps share one conversation, the Runs in picker uses the app's
+    Select, saving names what blocks it, and scheduled workflows show on the
+    Schedule page. Marketplace agents come fully configured and open a review
+    dialog before they are added. Prowl answers within ten seconds instead of
+    timing out on large projects, and its savings show on the Usage page.
+
+diff --git a/packages/prowl-engine/cmd/hyakki-engine/main.go b/packages/prowl-engine/cmd/hyakki-engine/main.go
+index cf730bbc3d..d65278aca3 100644
+--- a/packages/prowl-engine/cmd/hyakki-engine/main.go
++++ b/packages/prowl-engine/cmd/hyakki-engine/main.go
+@@ -112,6 +112,32 @@ func serve(ctx context.Context, input io.Reader, output io.Writer) error {
+ type worker struct {
+ 	projects map[string]*application.Project
+ 	recent   []string
++	// drain embeds the vector backlog left by a request's bounded pass while the
++	// worker waits for the next request, which cancels it first.
++	cancelDrain context.CancelFunc
++	drained     chan struct{}
++}
++
++func (w *worker) stopDrain() {
++	if w.cancelDrain == nil {
++		return
++	}
++	w.cancelDrain()
++	<-w.drained
++	w.cancelDrain, w.drained = nil, nil
++}
++
++func (w *worker) startDrain(project *application.Project) {
++	if project.Store.VectorsComplete() {
++		return
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	w.cancelDrain, w.drained = cancel, done
++	go func() {
++		defer close(done)
++		_, _ = project.BuildSemanticIndex(ctx, nil)
++	}()
+ }
+ 
+ const maxOpenProjects = 2
+@@ -579,6 +605,7 @@ func projectHealth(ctx context.Context, project *application.Project) (doctor.Re
+ }
+ 
+ func (w *worker) close() {
++	w.stopDrain()
+ 	for key, project := range w.projects {
+ 		_ = project.Close()
+ 		delete(w.projects, key)
+@@ -590,6 +617,7 @@ func (w *worker) query(ctx context.Context, req request) (response, error) {
+ 	if req.Root == "" || req.State == "" {
+ 		return response{}, fmt.Errorf("root and state are required")
+ 	}
++	w.stopDrain()
+ 	key := req.Root + "\x00" + req.State
+ 	project := w.projects[key]
+ 	if project == nil {
+@@ -615,7 +643,11 @@ func (w *worker) query(ctx context.Context, req request) (response, error) {
+ 		}
+ 	}
+ 	w.recent = append(w.recent, key)
+-	return queryProject(ctx, project, req)
++	result, err := queryProject(ctx, project, req)
++	if err == nil {
++		w.startDrain(project)
++	}
++	return result, err
+ }
+ 
+ func run(ctx context.Context, req request) (response, error) {
+diff --git a/packages/prowl-engine/cmd/hyakki-engine/vector_drain_test.go b/packages/prowl-engine/cmd/hyakki-engine/vector_drain_test.go
+new file mode 100644
+index 0000000000..fff658c71b
+--- /dev/null
++++ b/packages/prowl-engine/cmd/hyakki-engine/vector_drain_test.go
+@@ -0,0 +1,37 @@
++package main
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestWorkerDrainsVectorBacklogBetweenRequests(t *testing.T) {
++	root, state := t.TempDir(), t.TempDir()
++	if err := os.WriteFile(filepath.Join(root, "lantern.go"), []byte("package demo\nfunc Lantern() int { return 42 }\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	w := newWorker()
++	defer w.close()
++	req := request{Root: root, State: state, Operation: "find", Query: "Lantern"}
++	if _, err := w.query(context.Background(), req); err != nil {
++		t.Fatal(err)
++	}
++	project := w.projects[root+"\x00"+state]
++	if err := project.Store.ResetVectors(); err != nil {
++		t.Fatal(err)
++	}
++	w.startDrain(project)
++	drained := w.drained
++	if drained == nil {
++		t.Fatal("an incomplete vector backlog did not start a drain")
++	}
++	<-drained
++	if remaining, err := project.Store.CountChunksWithoutVectors(); err != nil || remaining != 0 || !project.Store.VectorsComplete() {
++		t.Fatalf("drain left %d chunks, %v", remaining, err)
++	}
++	if _, err := w.query(context.Background(), req); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/packages/prowl-engine/internal/application/managed_project.go b/packages/prowl-engine/internal/application/managed_project.go
+index 19e2ffbe58..4e3e6d7083 100644
+--- a/packages/prowl-engine/internal/application/managed_project.go
++++ b/packages/prowl-engine/internal/application/managed_project.go
+@@ -6,10 +6,12 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"time"
+ 
+ 	"github.com/neur0map/prowl/internal/assist"
+ 	"github.com/neur0map/prowl/internal/config"
+ 	"github.com/neur0map/prowl/internal/embed"
++	"github.com/neur0map/prowl/internal/index"
+ 	"github.com/neur0map/prowl/internal/knowledge"
+ 	"github.com/neur0map/prowl/internal/knowledge/okfv01"
+ 	"github.com/neur0map/prowl/internal/store"
+@@ -54,6 +56,12 @@ func (p *Project) refreshExistingKnowledge(ctx context.Context) error {
+ 	return nil
+ }
+ 
++// managedVectorBudget keeps each host request well inside its timeout. Embedding
++// a large repository takes tens of minutes on some machines, and a request that
++// tries to drain it is killed before it answers; the worker drains the rest
++// between requests, and lexical ranking covers chunks without a vector.
++var managedVectorBudget = index.VectorBudget{MaxDuration: 10 * time.Second}
++
+ // OpenManagedProject keeps index and knowledge state under the host's state directory.
+ func OpenManagedProject(ctx context.Context, root, state string) (*Project, error) {
+ 	root, err := filepath.Abs(root)
+@@ -81,7 +89,7 @@ func OpenManagedProject(ctx context.Context, root, state string) (*Project, erro
+ 	w := &workspace.Workspace{Root: root, Path: state, Derived: state,
+ 		DB: filepath.Join(state, "index.db"), Knowledge: filepath.Join(state, "knowledge"),
+ 		Proposals: filepath.Join(state, "proposals"), Cache: filepath.Join(state, "cache"), Logs: filepath.Join(state, "logs")}
+-	project, err := assembleProject(ctx, root, Options{EnableAI: true, ReviewStateRoot: filepath.Join(state, "review"), InferencerProvider: func(context.Context, config.Config) assist.Inferencer {
++	project, err := assembleProject(ctx, root, Options{EnableAI: true, VectorBudget: managedVectorBudget, ReviewStateRoot: filepath.Join(state, "review"), InferencerProvider: func(context.Context, config.Config) assist.Inferencer {
+ 		return assist.Composite{Emb: model}
+ 	}}, func(context.Context, string) (*workspace.Workspace, error) { return w, nil },
+ 		func(context.Context, string) (config.Config, error) { return config.Default(), nil },
+diff --git a/packages/prowl-engine/internal/application/managed_project_test.go b/packages/prowl-engine/internal/application/managed_project_test.go
+index ccdc8c8a3c..6acc31086f 100644
+--- a/packages/prowl-engine/internal/application/managed_project_test.go
++++ b/packages/prowl-engine/internal/application/managed_project_test.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	contextpacket "github.com/neur0map/prowl/internal/context"
+ 	"github.com/neur0map/prowl/internal/embed"
++	"github.com/neur0map/prowl/internal/index"
+ )
+ 
+ func TestManagedProjectIndexesOutsideWorkspace(t *testing.T) {
+@@ -89,3 +90,37 @@ func TestManagedProjectReadsExistingKnowledgeWithoutChangingIt(t *testing.T) {
+ 		t.Fatalf("existing knowledge changed: %v", err)
+ 	}
+ }
++
++func TestManagedProjectAnswersBeforeDrainingVectors(t *testing.T) {
++	previous := managedVectorBudget
++	managedVectorBudget = index.VectorBudget{MaxChunks: 1}
++	t.Cleanup(func() { managedVectorBudget = previous })
++	root, state := t.TempDir(), t.TempDir()
++	for _, name := range []string{"alpha", "beta", "gamma"} {
++		source := "package sample\nfunc " + strings.ToUpper(name[:1]) + name[1:] + "Lantern() int { return 42 }\n"
++		if err := os.WriteFile(filepath.Join(root, name+".go"), []byte(source), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	project, err := OpenManagedProject(context.Background(), root, state)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer project.Close()
++	if results, err := project.Query.FindSymbol("BetaLantern"); err != nil || len(results) != 1 {
++		t.Fatalf("find symbol: %#v, %v", results, err)
++	}
++	remaining, err := project.Store.CountChunksWithoutVectors()
++	if err != nil || remaining == 0 {
++		t.Fatalf("opening a managed project drained the embedding backlog: remaining = %d, %v", remaining, err)
++	}
++	if _, err := project.BuildSemanticIndex(context.Background(), nil); err != nil {
++		t.Fatal(err)
++	}
++	if remaining, err := project.Store.CountChunksWithoutVectors(); err != nil || remaining != 0 {
++		t.Fatalf("background drain left %d chunks, %v", remaining, err)
++	}
++	if !project.Store.VectorsComplete() {
++		t.Fatal("drained backlog is not marked complete")
++	}
++}
+diff --git a/packages/prowl-engine/internal/application/project.go b/packages/prowl-engine/internal/application/project.go
+index 5c30dea3e8..3e0a0bf0cc 100644
+--- a/packages/prowl-engine/internal/application/project.go
++++ b/packages/prowl-engine/internal/application/project.go
+@@ -40,6 +40,7 @@ type Options struct {
+ 	// upgrade re-chunks the repository and so invalidates every vector; rebuilding
+ 	// them is fast but not instant, and a transport that can report it should.
+ 	VectorProgress func(index.VectorPass)
++	VectorBudget   index.VectorBudget
+ }
+ 
+ // inferencerEmbeds reports whether an inferencer can produce embeddings. A
+@@ -96,6 +97,7 @@ type Project struct {
+ 
+ 	refreshGate    chan struct{}
+ 	vectorProgress func(index.VectorPass)
++	vectorBudget   index.VectorBudget
+ 	closeOnce      sync.Once
+ 	closeErr       error
+ 	closed         atomic.Bool
+@@ -237,6 +239,7 @@ func assembleProject(
+ 		ReadGuard:      readGuard,
+ 		refreshGate:    make(chan struct{}, 1),
+ 		vectorProgress: opts.VectorProgress,
++		vectorBudget:   opts.VectorBudget,
+ 	}
+ 	project.Review = review.NewService(review.ServiceOptions{
+ 		Root:            state.Root,
+@@ -325,7 +328,7 @@ func (p *Project) refreshWithProgress(ctx context.Context, report index.Progress
+ 	err := p.withRefreshLock(ctx, func() error {
+ 		var err error
+ 		for range 2 {
+-			result, err = p.refresh(ctx, reporter, index.VectorBudget{})
++			result, err = p.refresh(ctx, reporter, p.vectorBudget)
+ 			if !errors.Is(err, errSourcesChanged) {
+ 				break
+ 			}
+@@ -494,7 +497,7 @@ func (p *Project) ensureFresh(ctx context.Context) (RefreshResult, error) {
+ 	indexState, _ := p.Store.GetMeta("index_state")
+ 	if sigErr == nil && indexState == "complete" && oldVersion == index.Version() && oldSig == strconv.FormatUint(sig, 16) {
+ 		p.setRootIdentity(snapshot.RootIdentity)
+-		return p.refreshVectors(ctx, index.VectorBudget{})
++		return p.refreshVectors(ctx, p.vectorBudget)
+ 	}
+ 	return p.Refresh(ctx)
+ }

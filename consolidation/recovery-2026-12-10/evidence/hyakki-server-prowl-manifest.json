@@ -1,0 +1,113 @@
+{
+  "label": "hyakki-server-prowl",
+  "source": "/home/nero/Work/hyakki-app/apps/server/src/prowl",
+  "comparison": null,
+  "skipped": [],
+  "files": [
+    {
+      "path": "ProwlBinary.test.ts",
+      "sha256": "07bca9015362e18ecd099c2cfa6be51f1576f2649a5ba7976feeb7d3934cc7fe",
+      "bytes": 4197
+    },
+    {
+      "path": "ProwlBinary.ts",
+      "sha256": "d81446b041b7efa686fc33d989548257f2d09dbdc41921327d6ba013539cbd21",
+      "bytes": 3226
+    },
+    {
+      "path": "ProwlEngine.test.ts",
+      "sha256": "828def87b94ef95592c6e637b99686fa878866c34eab4e5a634e464c4753e924",
+      "bytes": 7789
+    },
+    {
+      "path": "ProwlEngine.ts",
+      "sha256": "629551d5e3e64f535639d10ca82d969920a053bc6890e087df77cf4b794bbfd9",
+      "bytes": 6610
+    },
+    {
+      "path": "ProwlEnvironment.ts",
+      "sha256": "e3a1597c5d0df976971968a248be671e9276ef4d667d3cfa391656957dae9a1f",
+      "bytes": 436
+    },
+    {
+      "path": "ProwlRunCapabilities.test.ts",
+      "sha256": "6c530bf6ce64a96e85c5c4caf42bc692d209a954b35d4dbbf8366f7387e13fb0",
+      "bytes": 2865
+    },
+    {
+      "path": "ProwlRunCapabilities.ts",
+      "sha256": "fc276169f2dab6410834076b75d90946cc29cfdc67cb20d22b114719a7207e5d",
+      "bytes": 2680
+    },
+    {
+      "path": "ProwlSavings.test.ts",
+      "sha256": "5ad270fe3584d7748b91c9bf9c716a9c4114d1bfb79a4bf967d6577ec89926b4",
+      "bytes": 8047
+    },
+    {
+      "path": "ProwlSavings.ts",
+      "sha256": "89c2b6d45007c5c13784c5066d74cce23f03b7fc74fee445be56e831310032bb",
+      "bytes": 4926
+    },
+    {
+      "path": "ProwlService.test.ts",
+      "sha256": "bc326efb9b9ce0d62671279fd34c47e85ed68013c6b4a58ccd0bb93f8a9569c9",
+      "bytes": 12321
+    },
+    {
+      "path": "ProwlService.ts",
+      "sha256": "f525bcf9d52c6c9c313ad3db50ffbe96ec26feb199fd858dad0b3c47ab595d9e",
+      "bytes": 5559
+    },
+    {
+      "path": "ProwlWorker.test.ts",
+      "sha256": "9e142cf875a8a3f51acb35d5e045c8315138710903b7b2932cfde2f540771458",
+      "bytes": 13791
+    },
+    {
+      "path": "ProwlWorker.ts",
+      "sha256": "b681bf72beae49e2327f4986653255df1f7b27285aa6a78d1470c31395d53b7d",
+      "bytes": 6114
+    },
+    {
+      "path": "ProwlWorkspace.ts",
+      "sha256": "c0fcfa4038d47a1544efa428279e1b37ae93b915796631cea4531289edb1afb4",
+      "bytes": 3351
+    },
+    {
+      "path": "capability_integration.test.ts",
+      "sha256": "a3974090b57bb9f512588c341d846a23657f5f7f6c2afbd6e60e49139b3aa8f2",
+      "bytes": 8675
+    },
+    {
+      "path": "http.test.ts",
+      "sha256": "fc132ac4897ff16de0cb7882ec164c2d0bb0954bb891ca19fc01abb95d248b80",
+      "bytes": 14283
+    },
+    {
+      "path": "http.ts",
+      "sha256": "7a514ee5ae1e640bb8d55734eea980daf10e18bfe0072d3fbf8ce2638a9e6023",
+      "bytes": 7758
+    },
+    {
+      "path": "legacy-migrations/121_ProwlSavings.ts",
+      "sha256": "9dbb559704a5276648c91d1b0bf46c62c77eed92089fbdd5756f32934f3ee390",
+      "bytes": 413
+    },
+    {
+      "path": "legacy-migrations/123_ProwlSavingsAttribution.ts",
+      "sha256": "fc4873f03b86963598f1477c340fa975e9c208978408e3e17dc69fba543667ab",
+      "bytes": 453
+    },
+    {
+      "path": "legacy-migrations/124_ProwlSavingsProvider.ts",
+      "sha256": "256f3e806cc385769ec2d16cf7cdd654a2192ee92b3cee5ae332a9eaea23ffe0",
+      "bytes": 251
+    },
+    {
+      "path": "production_composition.test.ts",
+      "sha256": "15e5819d10e781080ec18ee87084bd95bc6c6bb4f395068c9f05d6dc8ec5d560",
+      "bytes": 5322
+    }
+  ]
+}

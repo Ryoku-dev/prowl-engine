@@ -1,0 +1,74 @@
+[
+  {
+    "name": "authentication identifier",
+    "question": "Authenticate",
+    "expected_sources": ["auth/main.go", "policy/policy.go"],
+    "expected_concepts": ["concept:authentication"],
+    "distractors": ["noise/auth_notes.go"],
+    "budget_tokens": 800,
+    "required_terms": ["Authenticate", "policy rule"]
+  },
+  {
+    "name": "authentication natural language",
+    "question": "where are suspended users denied",
+    "expected_sources": ["auth/main.go", "policy/policy.go"],
+    "expected_concepts": ["concept:authentication"],
+    "distractors": ["noise/auth_notes.go"],
+    "budget_tokens": 800,
+    "required_terms": ["suspended users", "policy rule"]
+  },
+  {
+    "name": "migration identifier",
+    "question": "ApplyMigration",
+    "expected_sources": ["migration/run.go", "schema/schema.go"],
+    "expected_concepts": ["concept:migrations"],
+    "distractors": ["noise/migration_notes.go"],
+    "budget_tokens": 800,
+    "required_terms": ["ApplyMigration", "schema version"]
+  },
+  {
+    "name": "migration natural language",
+    "question": "what checks schema before stored data writes",
+    "expected_sources": ["migration/run.go", "schema/schema.go"],
+    "expected_concepts": ["concept:migrations"],
+    "distractors": ["noise/migration_notes.go"],
+    "budget_tokens": 800,
+    "required_terms": ["schema version", "before writes"]
+  },
+  {
+    "name": "cache identifier",
+    "question": "InvalidateCache",
+    "expected_sources": ["cache/invalidate.go", "storage/storage.go"],
+    "expected_concepts": ["concept:cache-invalidation"],
+    "distractors": ["noise/cache_notes.go"],
+    "budget_tokens": 800,
+    "required_terms": ["InvalidateCache", "storage epoch"]
+  },
+  {
+    "name": "cache natural language",
+    "question": "how are stale cache reads prevented",
+    "expected_sources": ["cache/invalidate.go", "storage/storage.go"],
+    "expected_concepts": ["concept:cache-invalidation"],
+    "distractors": ["noise/cache_notes.go"],
+    "budget_tokens": 800,
+    "required_terms": ["storage epoch", "stale cache reads"]
+  },
+  {
+    "name": "battery display low-signal",
+    "question": "how does the status bar display the battery charge level",
+    "expected_sources": ["bar/battery.go"],
+    "expected_concepts": [],
+    "distractors": ["i18n/catalog_gen.go"],
+    "budget_tokens": 120,
+    "required_terms": ["BatteryIndicator", "charge level"]
+  },
+  {
+    "name": "frame authority ranking",
+    "question": "how is a frame computed in the render loop",
+    "expected_sources": ["render/pipeline.go"],
+    "expected_concepts": [],
+    "distractors": ["guide/frame_notes.go"],
+    "budget_tokens": 120,
+    "required_terms": ["ComputeFrame"]
+  }
+]

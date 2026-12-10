@@ -1,0 +1,644 @@
+diff --git a/ryoku/rashin/cmd/rashin/mcp_code.go b/ryoku/rashin/cmd/rashin/mcp_code.go
+deleted file mode 100644
+index 3d8bb6f2f..000000000
+--- a/ryoku/rashin/cmd/rashin/mcp_code.go
++++ /dev/null
+@@ -1,97 +0,0 @@
+-package main
+-
+-import (
+-	"context"
+-	"encoding/json"
+-
+-	"ryoku-rashin/internal/mcp"
+-	"ryoku-rashin/internal/protocol"
+-)
+-
+-// codeTools are the code search commands as tools over the index of the
+-// session folder
+-func codeTools(session mcpSession) []mcp.Tool {
+-	ref := protocol.IndexRef{Cwd: session.cwd}
+-	limit := integerProperty("Most results to return.")
+-	return []mcp.Tool{
+-		{
+-			Name:        "search",
+-			Description: "Search Rashin's index of the session folder by words or meaning. Returns ranked passages with file and lines. Use it before grep to find where something is done.",
+-			Input:       schema([]string{"query"}, map[string]any{"query": stringProperty("What you are looking for, in words or code."), "limit": limit}),
+-			ReadOnly:    true,
+-			Call: func(ctx context.Context, raw json.RawMessage) mcp.Result {
+-				var args struct {
+-					Query string `json:"query"`
+-					Limit int    `json:"limit"`
+-				}
+-				if err := toolArguments(raw, &args, "query"); err != nil {
+-					return mcp.Failure(err)
+-				}
+-				return toolCall(ctx, protocol.MIndexSearch, protocol.SearchParams{IndexRef: ref, Query: args.Query, Limit: args.Limit}, &protocol.SearchResult{})
+-			},
+-		},
+-		nameTool("find", "Find symbols by name: functions, types, methods, classes, constants. Class::method and Type.method both work.", protocol.MIndexFind, ref, &protocol.SymbolsResult{}),
+-		nameTool("def", "Read the source of one symbol, with the other places a symbol of that name is declared.", protocol.MIndexDef, ref, &protocol.DefResult{}),
+-		nameTool("references", "Find where a symbol is used.", protocol.MIndexReferences, ref, &protocol.ReferencesResult{}),
+-		pathTool("outline", "List what a file defines, with lines.", protocol.MIndexOutline, session, &protocol.SymbolsResult{}),
+-		pathTool("impact", "List the files that depend on a file.", protocol.MIndexImpact, session, &protocol.Impact{}),
+-		{
+-			Name:        "peek",
+-			Description: "Read lines of an indexed file.",
+-			Input: schema([]string{"path", "start"}, map[string]any{
+-				"path":  stringProperty("File path relative to the session folder."),
+-				"start": integerProperty("First line."),
+-				"end":   integerProperty("Last line; one screen after start when left out."),
+-			}),
+-			ReadOnly: true,
+-			Call: func(ctx context.Context, raw json.RawMessage) mcp.Result {
+-				var args struct {
+-					Path  string `json:"path"`
+-					Start int    `json:"start"`
+-					End   int    `json:"end"`
+-				}
+-				if err := toolArguments(raw, &args, "path", "start"); err != nil {
+-					return mcp.Failure(err)
+-				}
+-				return toolCall(ctx, protocol.MIndexPeek, protocol.PeekParams{IndexRef: ref, Path: session.path(args.Path), Start: args.Start, End: args.End}, &protocol.PeekResult{})
+-			},
+-		},
+-	}
+-}
+-
+-func nameTool(name, description, method string, ref protocol.IndexRef, result any) mcp.Tool {
+-	return mcp.Tool{
+-		Name:        name,
+-		Description: description,
+-		Input:       schema([]string{"name"}, map[string]any{"name": stringProperty("The symbol name."), "limit": integerProperty("Most results to return.")}),
+-		ReadOnly:    true,
+-		Call: func(ctx context.Context, raw json.RawMessage) mcp.Result {
+-			var args struct {
+-				Name  string `json:"name"`
+-				Limit int    `json:"limit"`
+-			}
+-			if err := toolArguments(raw, &args, "name"); err != nil {
+-				return mcp.Failure(err)
+-			}
+-			return toolCall(ctx, method, protocol.NameParams{IndexRef: ref, Name: args.Name, Limit: args.Limit}, result)
+-		},
+-	}
+-}
+-
+-func pathTool(name, description, method string, session mcpSession, result any) mcp.Tool {
+-	return mcp.Tool{
+-		Name:        name,
+-		Description: description,
+-		Input:       schema([]string{"path"}, map[string]any{"path": stringProperty("File path relative to the session folder.")}),
+-		ReadOnly:    true,
+-		Call: func(ctx context.Context, raw json.RawMessage) mcp.Result {
+-			var args struct {
+-				Path string `json:"path"`
+-			}
+-			if err := toolArguments(raw, &args, "path"); err != nil {
+-				return mcp.Failure(err)
+-			}
+-			return toolCall(ctx, method, protocol.PathParams{IndexRef: protocol.IndexRef{Cwd: session.cwd}, Path: session.path(args.Path)}, result)
+-		},
+-	}
+-}
+diff --git a/ryoku/rashin/internal/app/pages/index/collections.go b/ryoku/rashin/internal/app/pages/index/collections.go
+index d9017c945..a2d13297c 100644
+--- a/ryoku/rashin/internal/app/pages/index/collections.go
++++ b/ryoku/rashin/internal/app/pages/index/collections.go
+@@ -15,23 +15,25 @@ import (
+ )
+ 
+ type collectionsPanel struct {
+-	loaded, loading         bool
+-	selected                string
+-	list                    []protocol.Collection
+-	items                   []protocol.CollectionItem
+-	next                    string
+-	total                   int
+-	paging                  bool
+-	more                    kit.Plaque
+-	rows                    map[string]*collectionRow
+-	header                  look.PaneHeader
+-	scroll                  look.Scroller
+-	chat, new, rename, back kit.Plaque
+-	picker                  look.Select
+-	dialog                  kit.Dialog
+-	name                    kit.TextField
+-	editing                 string
+-	save, cancel            kit.Plaque
++	loaded, loading bool
++	selected        string
++	list            []protocol.Collection
++	items           []protocol.CollectionItem
++	next            string
++	total           int
++	paging          bool
++	more            kit.Plaque
++	rows            map[string]*collectionRow
++	header          look.PaneHeader
++	scroll          look.Scroller
++	reveal          look.Reveal
++	sheet           look.Sheet
++	chat            kit.Plaque
++	picker          look.Select
++	dialog          kit.Dialog
++	name            kit.TextField
++	editing         string
++	save, cancel    kit.Plaque
+ }
+ 
+ type collectionRow struct {
+@@ -182,88 +184,29 @@ func (p *collectionsPanel) layout(gtx layout.Context, e *env.Env) layout.Dimensi
+ 		}),
+ 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+ 			return look.ReadingColumn(gtx, e.Class, func(gtx layout.Context) layout.Dimensions {
+-				labels, selected := make([]string, len(p.list)), 0
+-				for i, item := range p.list {
+-					labels[i] = item.Name
+-					if item.ID == p.selected {
+-						selected = i
+-					}
+-				}
++				return p.controls(gtx, e, name)
++			})
++		}),
++		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
++			if len(p.items) == 0 {
+ 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+-						if len(labels) == 0 {
+-							return layout.Dimensions{}
+-						}
+-						d := look.Named(gtx, i18n.T("Choose collection"), func(gtx layout.Context) layout.Dimensions {
+-							return p.picker.Layout(gtx, th, e.Overlays, labels, selected)
+-						})
+-						if at, changed := p.picker.Changed(); changed && at >= 0 && at < len(p.list) {
+-							p.selected = p.list[at].ID
+-							p.load(e)
+-						}
+-						return d
++					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
++						return kit.Empty{Icon: look.Icon.Index, Title: i18n.T("Keep what matters"), Body: i18n.T("Save an answer or excerpt from Theia to find it here.")}.Layout(gtx, th.Theme)
+ 					}),
+-					layout.Rigid(layout.Spacer{Height: th.Sp.S2}.Layout),
+ 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+-						p.chat.Kind, p.chat.Label = kit.PlaqueGold, i18n.T("Chat with this collection")
+-						p.new.Kind, p.new.Label = kit.PlaqueTonal, i18n.T("New collection")
+-						p.rename.Kind, p.rename.Label = kit.PlaqueTonal, i18n.T("Rename")
+-						p.back.Kind, p.back.Label = kit.PlaqueQuiet, i18n.T("Folders")
+-						if p.new.Clicked(gtx) {
+-							p.edit("", "")
+-						}
+-						if p.rename.Clicked(gtx) {
+-							p.edit(p.selected, name)
+-						}
+-						if p.back.Clicked(gtx) {
+-							p.selected = ""
+-							e.Navigate(protocol.TabIndex, "")
+-						}
+-						if p.chat.Clicked(gtx) && len(p.items) > 0 && !p.chat.Busy {
+-							p.chat.Busy = true
+-							var result protocol.AskResult
+-							e.Call(protocol.MCollectionsChat, protocol.CollectionChatParams{Collection: p.selected}, &result, func(err error) {
+-								p.chat.Busy = false
+-								if err != nil {
+-									e.Notify(err.Error())
+-									return
+-								}
+-								e.Attach(result.Session.ID, func(err error) {
+-									if err != nil {
+-										e.Notify(err.Error())
+-										return
+-									}
+-									e.Navigate(protocol.TabAsk, result.Session.ID)
+-								})
+-							})
+-						}
+-						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+-								if len(p.items) == 0 {
+-									gtx = gtx.Disabled()
+-								}
+-								return p.chat.Layout(gtx, th.Theme)
+-							}),
+-							layout.Rigid(layout.Spacer{Height: th.Sp.S2}.Layout),
+-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+-								return layout.Flex{}.Layout(gtx, layout.Rigid(func(gtx layout.Context) layout.Dimensions { return p.new.Layout(gtx, th.Theme) }), layout.Rigid(layout.Spacer{Width: th.Sp.S2}.Layout), layout.Rigid(func(gtx layout.Context) layout.Dimensions { return p.rename.Layout(gtx, th.Theme) }), layout.Rigid(layout.Spacer{Width: th.Sp.S2}.Layout), layout.Rigid(func(gtx layout.Context) layout.Dimensions { return p.back.Layout(gtx, th.Theme) }))
+-							}),
+-						)
++						return p.sheet.Colophon(gtx, th, look.PageFor(protocol.TabIndex))
+ 					}),
+-					layout.Rigid(layout.Spacer{Height: th.Sp.S3}.Layout),
+ 				)
+-			})
+-		}),
+-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+-			if len(p.items) == 0 {
+-				return kit.Empty{Icon: look.Icon.Index, Title: i18n.T("Keep what matters"), Body: i18n.T("Save an answer or excerpt from Theia to find it here.")}.Layout(gtx, th.Theme)
+ 			}
+-			count := len(p.items)
++			count := len(p.items) + 1
+ 			if p.next != "" {
+ 				count++
+ 			}
+ 			return p.scroll.Layout(gtx, th, count, func(gtx layout.Context, index int) layout.Dimensions {
+ 				return look.ReadingColumn(gtx, e.Class, func(gtx layout.Context) layout.Dimensions {
++					if index == count-1 {
++						return p.sheet.Colophon(gtx, th, look.PageFor(protocol.TabIndex))
++					}
+ 					if index == len(p.items) {
+ 						p.more.Kind, p.more.Label, p.more.Busy = kit.PlaqueTonal, i18n.Tf("Load more, %d of %d items shown", len(p.items), p.total), p.paging
+ 						if p.more.Clicked(gtx) {
+@@ -278,6 +221,88 @@ func (p *collectionsPanel) layout(gtx layout.Context, e *env.Env) layout.Dimensi
+ 	)
+ }
+ 
++func (p *collectionsPanel) controls(gtx layout.Context, e *env.Env, name string) layout.Dimensions {
++	th := e.Theme
++	labels, selected := make([]string, len(p.list)), 0
++	for i, item := range p.list {
++		labels[i] = item.Name
++		if item.ID == p.selected {
++			selected = i
++		}
++	}
++	p.chat.Kind, p.chat.Label = kit.PlaqueGold, i18n.T("Chat with this collection")
++	if p.chat.Clicked(gtx) && len(p.items) > 0 && !p.chat.Busy {
++		p.chat.Busy = true
++		var result protocol.AskResult
++		e.Call(protocol.MCollectionsChat, protocol.CollectionChatParams{Collection: p.selected}, &result, func(err error) {
++			p.chat.Busy = false
++			if err != nil {
++				e.Notify(err.Error())
++				return
++			}
++			e.Attach(result.Session.ID, func(err error) {
++				if err != nil {
++					e.Notify(err.Error())
++					return
++				}
++				e.Navigate(protocol.TabAsk, result.Session.ID)
++			})
++		})
++	}
++	selectRow := look.Setting{
++		Title: i18n.T("Collection"), Detail: i18n.T("Choose the items you want to find or ask about."),
++		Control: func(gtx layout.Context) layout.Dimensions {
++			return look.Named(gtx, i18n.T("Choose collection"), func(gtx layout.Context) layout.Dimensions {
++				return p.picker.Layout(gtx, th, e.Overlays, labels, selected)
++			})
++		},
++	}
++	chatRow := look.Setting{
++		Title: i18n.T("Ask about these items"), Detail: i18n.T("Start a conversation with this collection as context."),
++		Control: func(gtx layout.Context) layout.Dimensions {
++			if len(p.items) == 0 {
++				gtx = gtx.Disabled()
++			}
++			return p.chat.Layout(gtx, th.Theme)
++		},
++	}
++	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
++		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
++			return layout.Inset{Top: th.Sp.S3, Bottom: th.Sp.S4}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
++				return look.SpecStrip(gtx, th, []look.Spec{
++					{Label: i18n.T("Collections"), Value: kit.Pad2(len(p.list))},
++					{Label: i18n.T("Items"), Value: kit.Pad2(p.total)},
++				})
++			})
++		}),
++		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
++			return p.reveal.Group(gtx, th, 0, func(gtx layout.Context) layout.Dimensions {
++				return look.SettingsSection(gtx, th, look.Head{Title: i18n.T("Saved items"), Number: 1, Of: 2}, []look.Setting{selectRow, chatRow})
++			})
++		}),
++		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
++			return p.reveal.Group(gtx, th, 1, func(gtx layout.Context) layout.Dimensions {
++				return look.SettingsSection(gtx, th, look.Head{Title: i18n.T("Organize"), Number: 2, Of: 2}, []look.Setting{
++					{Title: i18n.T("New collection"), Detail: i18n.T("Make a new place to keep related items."), Activate: func() { p.edit("", "") }},
++					{Title: i18n.T("Rename"), Detail: i18n.T("Change this collection's name."), Activate: func() { p.edit(p.selected, name) }},
++					{Title: i18n.T("Folders"), Detail: i18n.T("Return to indexed folders."), Activate: func() {
++						p.selected = ""
++						e.Navigate(protocol.TabIndex, "")
++					}},
++				})
++			})
++		}),
++		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
++			if at, changed := p.picker.Changed(); changed && at >= 0 && at < len(p.list) {
++				p.selected = p.list[at].ID
++				p.load(e)
++				e.Navigate(protocol.TabIndex, "collections/"+p.selected)
++			}
++			return layout.Dimensions{}
++		}),
++	)
++}
++
+ func (p *collectionsPanel) item(gtx layout.Context, e *env.Env, item protocol.CollectionItem) layout.Dimensions {
+ 	th := e.Theme
+ 	row := p.rows[item.ID]
+diff --git a/ryoku/rashin/internal/app/pages/index/page.go b/ryoku/rashin/internal/app/pages/index/page.go
+index 20511c93d..29ce61ab4 100644
+--- a/ryoku/rashin/internal/app/pages/index/page.go
++++ b/ryoku/rashin/internal/app/pages/index/page.go
+@@ -29,6 +29,7 @@ import (
+ 
+ type Page struct {
+ 	selected string
++	sheet    look.Sheet
+ 
+ 	list    look.SideList
+ 	rowMenu kit.Menu
+@@ -50,19 +51,37 @@ type Page struct {
+ 	add         addDialog
+ 	remove      removeDialog
+ 	start       kit.Plaque
++	near        [2]kit.Plaque
+ 	collections collectionsPanel
+ }
+ 
+ type hitRow struct {
+ 	click  kit.Click
+ 	hover  look.Hover
+-	unfold look.Unfold
++	unfold kit.Disclosure
+ 	file   kit.Plaque
+ }
+ 
+ var searchModes = [...]string{protocol.SearchHybrid, protocol.SearchLexical, protocol.SearchSemantic}
+ 
+ func New() *Page { return &Page{open: -1} }
++func (p *Page) Sheet(e *env.Env) look.SheetPage {
++	head := look.PageFor(protocol.TabIndex)
++	if p.collections.selected != "" {
++		head.Where = look.Where(head.Where, i18n.T("Collections"))
++	} else if info, ok := p.selectedIndex(e); ok {
++		head.Where = look.Where(head.Where, info.Name)
++		head.Facts = []string{i18n.Tf("%s files", grouped(info.Files))}
++	}
++	return head
++}
++
++func (p *Page) SheetProgress() float32 {
++	if p.asked == "" || p.collections.selected != "" {
++		return -1
++	}
++	return p.scroll.Progress(len(p.hits) + 1)
++}
+ 
+ func (p *Page) New(e *env.Env) { p.add.ask(e, p) }
+ 
+@@ -218,21 +237,31 @@ func (p *Page) Content(gtx layout.Context, e *env.Env) layout.Dimensions {
+ 	if e.Feature("collections") {
+ 		p.collections.ensure(e)
+ 		if p.collections.selected != "" {
+-			return p.collections.layout(gtx, e)
++			return p.sheet.Layout(gtx, e.Theme, p.Sheet(e), func(gtx layout.Context) layout.Dimensions {
++				return p.collections.layout(gtx, e)
++			})
+ 		}
+ 	}
+ 	info, ok := p.selectedIndex(e)
+ 	if !ok {
+-		return p.layoutEmpty(gtx, e)
++		return p.sheet.Layout(gtx, e.Theme, p.Sheet(e), func(gtx layout.Context) layout.Dimensions {
++			return p.layoutEmpty(gtx, e)
++		})
+ 	}
+-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return p.layoutHeader(gtx, e, info) }),
+-		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+-			return p.rise.Layout(gtx, e.Theme, info.ID, 8, func(gtx layout.Context) layout.Dimensions {
+-				return p.layoutBody(gtx, e, info)
+-			})
+-		}),
+-	)
++	body := func(gtx layout.Context) layout.Dimensions {
++		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
++			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return p.layoutHeader(gtx, e, info) }),
++			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
++				return p.rise.Layout(gtx, e.Theme, info.ID, 8, func(gtx layout.Context) layout.Dimensions {
++					return p.layoutBody(gtx, e, info)
++				})
++			}),
++		)
++	}
++	if p.asked == "" {
++		return p.sheet.Layout(gtx, e.Theme, p.Sheet(e), body)
++	}
++	return body(gtx)
+ }
+ 
+ func (p *Page) layoutEmpty(gtx layout.Context, e *env.Env) layout.Dimensions {
+@@ -261,6 +290,9 @@ func (p *Page) layoutEmpty(gtx layout.Context, e *env.Env) layout.Dimensions {
+ 				Actions: []*kit.Plaque{&p.start},
+ 			}.Layout(gtx, e.Theme.Theme)
+ 		}),
++		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
++			return p.sheet.Colophon(gtx, e.Theme, p.Sheet(e))
++		}),
+ 	)
+ }
+ 
+@@ -339,8 +371,8 @@ func (p *Page) layoutBody(gtx layout.Context, e *env.Env, info protocol.IndexInf
+ 	search := p.layoutSearch(block, e, info)
+ 	searchCall := record.Stop()
+ 
+-	top := gtx.Dp(21)
+-	lead := gtx.Sp(th.T.Sentence.Line) + gtx.Dp(8) + gtx.Sp(th.T.Proof.Line) + gtx.Dp(21)
++	top := gtx.Dp(th.Sp.S4)
++	lead := gtx.Sp(th.T.Sentence.Line) + gtx.Dp(th.Sp.S2) + gtx.Sp(th.T.Proof.Line) + gtx.Dp(th.Sp.S4) + gtx.Sp(th.T.MonoSm.Line) + gtx.Dp(th.Sp.S4)
+ 	centre := min(max(size.Y*42/100, lead+top), max(lead, size.Y-search.Size.Y-top))
+ 	y := centre + int(float32(top-centre)*lift+.5)
+ 	x := (size.X - width) / 2
+@@ -349,25 +381,37 @@ func (p *Page) layoutBody(gtx layout.Context, e *env.Env, info protocol.IndexInf
+ 		p.layoutResults(gtx, e, info, image.Rect(0, y+search.Size.Y, size.X, size.Y), lift)
+ 	}
+ 	if lift < 1 {
+-		p.layoutHome(gtx, e, image.Rect(x, y, x+width, y+search.Size.Y), 1-lift)
++		p.layoutHome(gtx, e, info, image.Rect(x, y, x+width, y+search.Size.Y), 1-lift)
+ 	}
+ 	offset := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
+ 	searchCall.Add(gtx.Ops)
+ 	offset.Pop()
++	if p.asked == "" && size.Y > gtx.Dp(600) {
++		look.Place(gtx, image.Rect(0, size.Y-gtx.Dp(look.ColophonHeight), size.X, size.Y), func(gtx layout.Context) layout.Dimensions {
++			return p.sheet.Colophon(gtx, th, p.Sheet(e))
++		})
++	}
+ 	return layout.Dimensions{Size: size}
+ }
+ 
+-func (p *Page) layoutHome(gtx layout.Context, e *env.Env, field image.Rectangle, alpha float32) {
++func (p *Page) layoutHome(gtx layout.Context, e *env.Env, info protocol.IndexInfo, field image.Rectangle, alpha float32) {
+ 	th := e.Theme
+ 	opacity := paint.PushOpacity(gtx.Ops, alpha)
+ 	defer opacity.Pop()
+ 	proof, sentence := gtx.Sp(th.T.Proof.Line), gtx.Sp(th.T.Sentence.Line)
+-	proofTop := field.Min.Y - gtx.Dp(21) - proof
+-	sentenceTop := proofTop - gtx.Dp(8) - sentence
++	proofTop := field.Min.Y - gtx.Dp(th.Sp.S4) - gtx.Sp(th.T.MonoSm.Line) - gtx.Dp(th.Sp.S4) - proof
++	sentenceTop := proofTop - gtx.Dp(th.Sp.S2) - sentence
+ 	look.Place(gtx, image.Rect(field.Min.X, sentenceTop, field.Max.X, sentenceTop+sentence),
+ 		kit.Text(th.Theme, th.T.Sentence, th.R.Fg, i18n.T("Search what Rashin has read")))
+ 	look.Place(gtx, image.Rect(field.Min.X, proofTop, field.Max.X, proofTop+proof),
+ 		kit.Text(th.Theme, th.T.Proof, th.R.Fg2, i18n.T("By a name, by the words in a file, or by what the code does.")))
++	look.Place(gtx, image.Rect(field.Min.X, proofTop+proof+gtx.Dp(th.Sp.S4), field.Max.X, field.Min.Y-gtx.Dp(th.Sp.S4)), func(gtx layout.Context) layout.Dimensions {
++		return look.SpecStrip(gtx, th, []look.Spec{
++			{Label: i18n.T("Folders"), Value: kit.Pad2(len(e.Snapshot().Indexes))},
++			{Label: i18n.T("Files"), Value: grouped(info.Files)},
++			{Label: i18n.T("Symbols"), Value: grouped(info.Symbols)},
++		})
++	})
+ }
+ 
+ func (p *Page) layoutResults(gtx layout.Context, e *env.Env, info protocol.IndexInfo, area image.Rectangle, alpha float32) {
+@@ -377,16 +421,18 @@ func (p *Page) layoutResults(gtx layout.Context, e *env.Env, info protocol.Index
+ 	look.Place(gtx, area, func(gtx layout.Context) layout.Dimensions {
+ 		if len(p.hits) == 0 {
+ 			return look.ReadingColumn(gtx, e.Class, func(gtx layout.Context) layout.Dimensions {
+-				return p.layoutNoHits(gtx, e, info)
++				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
++					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions { return p.layoutNoHits(gtx, e, info) }),
++					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return p.sheet.Colophon(gtx, th, p.Sheet(e)) }),
++				)
+ 			})
+ 		}
+-		return p.scroll.Layout(gtx, th, len(p.hits), func(gtx layout.Context, index int) layout.Dimensions {
++		return p.scroll.Layout(gtx, th, len(p.hits)+1, func(gtx layout.Context, index int) layout.Dimensions {
+ 			return look.ReadingColumn(gtx, e.Class, func(gtx layout.Context) layout.Dimensions {
+-				bottom := th.Sp.S1
+-				if index == len(p.hits)-1 {
+-					bottom = th.Sp.S5
++				if index == len(p.hits) {
++					return p.sheet.Colophon(gtx, th, p.Sheet(e))
+ 				}
+-				return layout.Inset{Bottom: bottom}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
++				return layout.Inset{Bottom: th.Sp.S1}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+ 					return p.layoutHit(gtx, e, info, index)
+ 				})
+ 			})
+@@ -396,7 +442,7 @@ func (p *Page) layoutResults(gtx layout.Context, e *env.Env, info protocol.Index
+ 
+ func (p *Page) layoutSearch(gtx layout.Context, e *env.Env, info protocol.IndexInfo) layout.Dimensions {
+ 	th := e.Theme
+-	p.search.Placeholder, p.search.Hint = i18n.Tf("Search %s", info.Name), "Enter"
++	p.search.Placeholder, p.search.Hint = i18n.Tf("Search %s", info.Name), i18n.T("Enter")
+ 	p.search.Editor.Submit = true
+ 	if p.focus {
+ 		p.focus = false
+@@ -459,11 +505,41 @@ func (p *Page) layoutNoHits(gtx layout.Context, e *env.Env, info protocol.IndexI
+ 	}
+ 	body := i18n.Tf("Nothing in %s matches “%s”.", info.Name, p.asked)
+ 	if p.modes.Selected != 0 {
+-		body += " " + i18n.T("Words and meaning looks wider.")
++		body += " " + i18n.T("Try words and meaning for a wider search.")
++	}
++	var nearby []protocol.IndexInfo
++	for _, index := range e.Snapshot().Indexes {
++		if index.ID != info.ID {
++			nearby = append(nearby, index)
++			if len(nearby) == len(p.near) {
++				break
++			}
++		}
+ 	}
+-	gtx.Constraints.Max.Y = min(gtx.Constraints.Max.Y, gtx.Dp(260))
+-	gtx.Constraints.Min.Y = gtx.Constraints.Max.Y
+-	return kit.Empty{Icon: look.Icon.Search, Title: i18n.T("No results"), Body: body}.Layout(gtx, th.Theme)
++	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
++		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
++			gtx.Constraints.Max.Y = min(gtx.Constraints.Max.Y, gtx.Dp(260))
++			gtx.Constraints.Min.Y = gtx.Constraints.Max.Y
++			return kit.Empty{Icon: look.Icon.Search, Title: i18n.T("No results"), Body: body}.Layout(gtx, th.Theme)
++		}),
++		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
++			if len(nearby) == 0 {
++				return layout.Dimensions{}
++			}
++			return look.Section(gtx, th, look.Head{Title: i18n.T("Search another folder"), Number: 1, Of: 1}, func(gtx layout.Context) layout.Dimensions {
++				return look.Flow{Gap: th.Sp.S2, LineGap: th.Sp.S2}.Layout(gtx, len(nearby), func(gtx layout.Context, i int) layout.Dimensions {
++					plaque := &p.near[i]
++					plaque.Kind, plaque.Small, plaque.Label = kit.PlaqueTonal, true, nearby[i].Name
++					if plaque.Clicked(gtx) {
++						p.selected, p.hits, p.asked, p.open = nearby[i].ID, nil, "", -1
++						p.runSearch(e)
++						e.Navigate(protocol.TabIndex, "")
++					}
++					return plaque.Layout(gtx, th.Theme)
++				})
++			})
++		}),
++	)
+ }
+ 
+ func (p *Page) layoutHit(gtx layout.Context, e *env.Env, info protocol.IndexInfo, index int) layout.Dimensions {
+@@ -492,22 +568,21 @@ func (p *Page) layoutHit(gtx layout.Context, e *env.Env, info protocol.IndexInfo
+ 		dimensions, hover := row.hover.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+ 			return row.click.Layout(gtx, func(gtx layout.Context) layout.Dimensions { return layout.Dimensions{Size: size} })
+ 		})
+-		if fill := max(hover, boolFloat(p.open == index)); fill > 0 {
+-			kit.FillCut(gtx.Ops, image.Rectangle{Max: size}, gtx.Dp(th.Cut.Small), palette.WithAlpha(th.R.Stone3, fill))
+-		}
+-		inset := gtx.Dp(13)
++		look.RowWash(gtx, th, image.Rectangle{Max: size}, hover, 0, p.open == index)
++		title, quiet := look.RowInk(th, p.open == index)
++		inset := gtx.Dp(th.Sp.S3)
+ 		text := gtx
+ 		text.Constraints = layout.Constraints{Max: image.Pt(size.X-2*inset, size.Y)}
+ 		look.MiddleLeft(text, inset, size.Y, func(gtx layout.Context) layout.Dimensions {
+ 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+ 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+ 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Baseline}.Layout(gtx,
+-						layout.Rigid(kit.RawText(th.Theme, th.T.Mono, th.R.Fg, fmt.Sprintf("%s:%d", hit.Path, hit.Start))),
++						layout.Rigid(kit.RawText(th.Theme, th.T.Mono, title, fmt.Sprintf("%s:%d", hit.Path, hit.Start))),
+ 						layout.Rigid(layout.Spacer{Width: th.Sp.S3}.Layout),
+-						layout.Flexed(1, kit.RawText(th.Theme, th.T.Label, th.R.Fg2, hit.Symbol)),
++						layout.Flexed(1, kit.RawText(th.Theme, th.T.Label, quiet, hit.Symbol)),
+ 					)
+ 				}),
+-				layout.Rigid(kit.RawText(th.Theme, th.T.Detail, th.R.Fg2, firstLine(hit.Snippet))),
++				layout.Rigid(kit.RawText(th.Theme, th.T.Detail, quiet, firstLine(hit.Snippet))),
+ 			)
+ 		})
+ 		return dimensions
+@@ -515,7 +590,8 @@ func (p *Page) layoutHit(gtx layout.Context, e *env.Env, info protocol.IndexInfo
+ 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+ 		layout.Rigid(head),
+ 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+-			return row.unfold.Layout(gtx, th, p.open == index, func(gtx layout.Context) layout.Dimensions {
++			row.unfold.Open = p.open == index
++			return row.unfold.Layout(gtx, th.Theme, func(gtx layout.Context) layout.Dimensions {
+ 				return layout.Inset{Top: th.Sp.S1, Bottom: th.Sp.S2}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+ 					return kit.SlabContent(gtx, th.Theme, func(gtx layout.Context) layout.Dimensions {
+ 						gtx.Constraints.Min.X = gtx.Constraints.Max.X
+@@ -531,13 +607,6 @@ func (p *Page) layoutHit(gtx layout.Context, e *env.Env, info protocol.IndexInfo
+ 	)
+ }
+ 
+-func boolFloat(value bool) float32 {
+-	if value {
+-		return 1
+-	}
+-	return 0
+-}
+-
+ func firstLine(text string) string {
+ 	for _, line := range strings.Split(text, "\n") {
+ 		if line = strings.TrimSpace(line); line != "" {
+diff --git a/ryoku/rashin/internal/daemon/indexscope.go b/ryoku/rashin/internal/daemon/indexscope.go
+index abd8edcbf..f832354aa 100644
+--- a/ryoku/rashin/internal/daemon/indexscope.go
++++ b/ryoku/rashin/internal/daemon/indexscope.go
+@@ -12,8 +12,8 @@ import (
+ 	"ryoku-rashin/internal/sandbox"
+ )
+ 
+-// agentIndexCall serves an index read that arrived on a team session's own
+-// socket. The agent reads only the indexes whose every root lies inside
++// agentIndexCall serves an index read of a team session, from its tools or
++// its own socket. The agent reads only the indexes whose every root lies inside
+ // its team's folder or a folder the team may change, never the system
+ // index: the rest cover what its sandbox hides, and peek and def would hand
+ // it their files' text. index.list names only those indexes, and any other

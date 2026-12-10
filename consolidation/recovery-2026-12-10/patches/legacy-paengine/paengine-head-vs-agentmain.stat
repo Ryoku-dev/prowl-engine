@@ -1,0 +1,95 @@
++7 -3 internal/agenteval/eval.go
++5 -2 internal/agenttrial/runner.go
++53 -65 internal/application/project.go
++2 -2 internal/capability/builtin/maintain-knowledge.yaml
++6 -6 internal/cli/aisetup.go
++1 -1 internal/cli/bench.go
++2 -2 internal/cli/capabilities.go
++4 -3 internal/cli/changed.go
++6 -29 internal/cli/cli.go
++17 -44 internal/cli/context.go
++1 -1 internal/cli/docs.go
++1 -1 internal/cli/explore.go
++160 -185 internal/cli/init.go
++1 -1 internal/cli/lsp.go
++2 -2 internal/cli/ollama_service.go
++10 -116 internal/cli/query.go
++6 -4 internal/cli/restart.go
++39 -3 internal/cli/savings.go
++90 -3 internal/cli/serve.go
++0 -6 internal/cli/setup.go
++21 -31 internal/cli/skills.go
++2 -2 internal/cli/status.go
++2 -9 internal/cli/update.go
++5 -1 internal/context/lowsignal.go
++1 -0 internal/context/model.go
++79 -7 internal/context/pack.go
+ONLY-PAENGINE internal/context/pack_test.go
++6 -5 internal/context/rank.go
++112 -38 internal/context/retrieve.go
++43 -5 internal/context/service.go
+ONLY-PAENGINE internal/context/symbol.go
++4 -4 internal/docs/crawl.go
++16 -4 internal/docs/ingest.go
+ONLY-PAENGINE internal/docs/semantic_test.go
++45 -23 internal/doctor/doctor.go
++1 -1 internal/embed/bundle.go
+ONLY-PAENGINE internal/embed/bundle_docs.go
++4 -2 internal/embed/embed.go
++23 -29 internal/index/index.go
++66 -25 internal/index/version_test.go
++18 -23 internal/knowledge/anchor.go
++1 -0 internal/knowledge/decision.go
++16 -11 internal/knowledge/decision_transaction.go
+ONLY-PAENGINE internal/knowledge/decision_transaction_test.go
++3 -1 internal/knowledge/proposal.go
++35 -203 internal/knowledge/proposal_test.go
++1 -1 internal/knowledge/repository.go
++1 -1 internal/lsp/protocol.go
+ONLY-PAENGINE internal/mcp/context_budget_test.go
++23 -14 internal/mcp/core_tools.go
++88 -45 internal/mcp/server.go
++1 -1 internal/parse/extract/extract.go
++3 -0 internal/query/definition.go
++8 -4 internal/query/overview.go
++6 -4 internal/query/query.go
++9 -0 internal/review/cohorts.go
++5 -5 internal/review/git.go
++1 -1 internal/review/model.go
++3 -0 internal/review/plan.go
++149 -13 internal/review/unit.go
++6 -0 internal/revieweval/manifest.go
++1 -1 internal/revieweval/matching.go
++28 -16 internal/revieweval/prepare.go
++4 -3 internal/revieweval/prepare_candidates.go
++2 -0 internal/revieweval/run.go
++1 -0 internal/revieweval/score.go
++9 -40 internal/selfupdate/selfupdate.go
++3 -24 internal/setup/harness.go
++67 -228 internal/setup/service.go
++18 -316 internal/setup/user_skills.go
++3 -3 internal/sketch/gotui.go
++3 -2 internal/sketch/qml.go
++17 -15 internal/store/entities.go
++15 -15 internal/store/graph.go
++8 -11 internal/store/knowledge.go
++12 -12 internal/store/store.go
++15 -192 internal/workspace/registry.go
++57 -1 internal/workspace/workspace.go
++38 -51 pkg/embedded/embedded.go
+ONLY-PAENGINE pkg/embedded/index.go
+ONLY-PAENGINE skills/code-search/SKILL.md
+ONLY-PAENGINE skills/issue-resolution/SKILL.md
+ONLY-PAENGINE skills/legacy/prowl-repo-exploration/SKILL.md
+ONLY-PAENGINE skills/native/claude/.claude-plugin/plugin.json
+ONLY-PAENGINE skills/native/claude/agents/code-scout.md
+ONLY-PAENGINE skills/native/claude/commands/review.md
+ONLY-PAENGINE skills/native/claude/commands/search.md
+ONLY-PAENGINE skills/native/claude/hooks/hooks.json
+ONLY-PAENGINE skills/native/omp/agents/code-scout.md
+ONLY-PAENGINE skills/native/omp/extensions/prowl-routing.ts
+ONLY-PAENGINE skills/native/prowl/SKILL.md
+ONLY-PAENGINE skills/prowl-change-safety/SKILL.md
+ONLY-PAENGINE skills/prowl-durable-knowledge/SKILL.md
+ONLY-PAENGINE skills/prowl-pr-review/SKILL.md
+ONLY-PAENGINE skills/skills.go

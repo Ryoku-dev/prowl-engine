@@ -1,0 +1,123 @@
+{
+  "label": "drive-prowl-sdd-reports",
+  "source": "/run/media/nero/CRUCIAL_1TB/Work(12-2026)/prowl-agent/.superpowers/sdd",
+  "comparison": null,
+  "skipped": [],
+  "files": [
+    {
+      "path": ".gitignore",
+      "sha256": "cdbcae15105d6b781e620813c79c7e868740d4e9cc53ce6f5fcbbc12387adf4b",
+      "bytes": 2
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/progress.md",
+      "sha256": "eb203026af0d96abb6f9d7693a56a527c19dbd6dfc981f3da0f8cbcede20dca1",
+      "bytes": 36570
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-1-brief.md",
+      "sha256": "009854a21fccc00fb2337bd7cd7c38bb5af78ac532f23fdb51e5acf94fc3d9e5",
+      "bytes": 6733
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-1-report.md",
+      "sha256": "658ac4f0b97f216949c7c5ab4145d910ba71d27ab417b01674f1cb4ec3bbedff",
+      "bytes": 27493
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-2-brief.md",
+      "sha256": "04b616ab18f516bbace2e8fb33ca8ebb8ba084de652642e277c0f44736ba954e",
+      "bytes": 4183
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-23-report.md",
+      "sha256": "8fd7c1433477f9e2adaa3939ad1eee32387b2d99e34d9ecc8c4a4a1dc05b30e2",
+      "bytes": 22273
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-3-brief.md",
+      "sha256": "50171cc7906c8494e2183f6ba2be15b7875b25475ce1deb180eb507cff6b285d",
+      "bytes": 3156
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-4-brief.md",
+      "sha256": "154cffcf072e8ed9abd819c51eb1286f6d9f62f10154e4f63a7628852bbdb58e",
+      "bytes": 4537
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-45-report.md",
+      "sha256": "1c19c8c583e62c1970e93a8850ad5004793fb294e37534708f0bae3b7b6ea147",
+      "bytes": 13303
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-5-brief.md",
+      "sha256": "5d223ac05306089fb42a25b7a240997ef1fc88653c311284852785672a18ad16",
+      "bytes": 3472
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-6-brief.md",
+      "sha256": "4a617bc9e6901a3158283e7f26a7a25e0ef59a861102459817858489bcd76472",
+      "bytes": 4653
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-6-report.md",
+      "sha256": "a062f88f3e3b5f5e59c8da7e632a71103f0a2a7fbf556596da0b5183ad243cf1",
+      "bytes": 11989
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-7-brief.md",
+      "sha256": "777609e76d39086d75cbe68c276284da0199ae0b963942ad24c5aadc887a570e",
+      "bytes": 3276
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-7-report.md",
+      "sha256": "2b9d9c1944ee0d1830d7c2e59d5aedc2113f0f4d1d765619c1e978bee5edfab0",
+      "bytes": 16584
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-8-brief.md",
+      "sha256": "652d690566483591d335fba1e9690b4691cf8a6468fe6e236dfa56dd0e49f3a9",
+      "bytes": 4077
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-8-report.md",
+      "sha256": "7091dd9601b2ab5bdc5c252de2f459ef66571b3524d62c3b6bdc4931e0761a70",
+      "bytes": 17666
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-9-brief.md",
+      "sha256": "1ad7dc7656b49ca02842474f4720719bd8b335ec3994e44564f789289a556084",
+      "bytes": 8226
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-9-report.md",
+      "sha256": "33c9619354731fedffe162582a91793efebbb41e82ef42b2db74e83a2a9d733a",
+      "bytes": 16597
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-fix-doctorscope.md",
+      "sha256": "166785c7d0528f8fdb787d81d1d4d91636ed3e12ad6585a7947a7d6c67a02486",
+      "bytes": 11220
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-fix-histctx.md",
+      "sha256": "8a4538e1e23b398555b6f0f9e4f4c30de6a77274f8605ef9f84acc8b4b9ba831",
+      "bytes": 7899
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-fix-redact.md",
+      "sha256": "f24fcb99b267618ff9c01d49cb6166b0879b8d99429bbde00899ddeafed72a8e",
+      "bytes": 14565
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-fix-releasedocs.md",
+      "sha256": "0d59f28edc2f4688c15798a9e2a2d266ca9c859b616be89ffb5bdf8986f79a7f",
+      "bytes": 10662
+    },
+    {
+      "path": "2026-08-16-agent-exploration-and-redaction/task-fix-searchtest.md",
+      "sha256": "acfe862b25819f7fdf4cafb07d0209c8faa7df24c20a17686993e8a6c2c88c69",
+      "bytes": 13667
+    }
+  ]
+}

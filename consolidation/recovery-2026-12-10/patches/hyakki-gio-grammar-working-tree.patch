@@ -1,0 +1,63 @@
+diff --git a/app/internal/grammar/grammar_test.go b/app/internal/grammar/grammar_test.go
+index e7acd06..ca37679 100644
+--- a/app/internal/grammar/grammar_test.go
++++ b/app/internal/grammar/grammar_test.go
+@@ -119,12 +119,27 @@ func TestRulesMetadataAndCopy(t *testing.T) {
+ 	}
+ }
+ func TestConcurrentCheck(t *testing.T) {
++	sources := []string{
++		"She has always lived as though she were to the manor born.",
++		"They was running late, and she have a book.",
++		"I recieved teh package yesterday.",
++	}
++	want := make(map[string][]Issue, len(sources))
++	for _, source := range sources {
++		issues, err := Check(context.Background(), source, Options{})
++		if err != nil {
++			t.Fatal(err)
++		}
++		want[source] = issues
++	}
+ 	var wg sync.WaitGroup
+ 	for range 6 {
+ 		wg.Go(func() {
+-			issues, err := Check(context.Background(), "She has always lived as though she were to the manor born.", Options{})
+-			if err != nil || len(issues) == 0 {
+-				t.Errorf("%v, %v", issues, err)
++			for _, source := range sources {
++				issues, err := Check(context.Background(), source, Options{})
++				if err != nil || !reflect.DeepEqual(issues, want[source]) {
++					t.Errorf("%q: concurrent issues %v, %v; want %v", source, issues, err, want[source])
++				}
+ 			}
+ 		})
+ 	}
+diff --git a/app/internal/grammar/lint/group.go b/app/internal/grammar/lint/group.go
+index b007d6d..9fb9bb4 100644
+--- a/app/internal/grammar/lint/group.go
++++ b/app/internal/grammar/lint/group.go
+@@ -234,11 +234,14 @@ type unitCacheEntry struct {
+ 	values map[string][]Lint
+ }
+ type unitCache struct {
++	mu      sync.Mutex
+ 	entries map[unitCacheKey]*list.Element
+ 	order   list.List
+ }
+ 
+ func (c *unitCache) get(key unitCacheKey) (map[string][]Lint, bool) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
+ 	element, ok := c.entries[key]
+ 	if !ok {
+ 		return nil, false
+@@ -247,6 +250,8 @@ func (c *unitCache) get(key unitCacheKey) (map[string][]Lint, bool) {
+ 	return element.Value.(unitCacheEntry).values, true
+ }
+ func (c *unitCache) put(key unitCacheKey, values map[string][]Lint) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
+ 	if c.entries == nil {
+ 		c.entries = make(map[unitCacheKey]*list.Element)
+ 	}

@@ -1,0 +1,102 @@
+commit 886a336fac99732e1dd30ccfaf775fbb98406ad6
+Author:     sim <sim@local>
+AuthorDate: Sun Nov 29 17:13:58 2026 -0500
+Commit:     sim <sim@local>
+CommitDate: Sun Nov 29 17:13:58 2026 -0500
+
+    fix(prowl): index Python assignment expressions
+
+diff --git a/packages/prowl-engine/internal/parse/extract/python.go b/packages/prowl-engine/internal/parse/extract/python.go
+index 5cab356309..26f3f36cc6 100644
+--- a/packages/prowl-engine/internal/parse/extract/python.go
++++ b/packages/prowl-engine/internal/parse/extract/python.go
+@@ -14,6 +14,7 @@ func (pythonExtractor) Lang() string { return "python" }
+ 
+ const pythonSCM = `
+ (assignment) @value.def
++(named_expression name: (identifier) @named.name) @named.def
+ (for_statement left: (_) @loop.pattern) @loop.def
+ (with_item value: (as_pattern alias: (as_pattern_target (_) @with.pattern))) @with.def
+ (function_definition name: (identifier) @func.name) @func.def
+@@ -51,6 +52,11 @@ func (pythonExtractor) Extract(src []byte) (Result, error) {
+ 				appendPythonValue(&r, n, d, src)
+ 			}
+ 		}
++		if d, ok := capNode(caps, "named.def"); ok {
++			if n, ok := capNode(caps, "named.name"); ok {
++				appendPythonNamedValue(&r, n, d, src)
++			}
++		}
+ 		if _, ok := capNode(caps, "loop.def"); ok {
+ 			if n, ok := capNode(caps, "loop.pattern"); ok {
+ 				appendPythonValue(&r, n, n, src)
+@@ -135,10 +141,22 @@ func pythonDocstring(def sitter.Node, src []byte) string {
+ }
+ 
+ func appendPythonValue(r *Result, node, definition sitter.Node, src []byte) {
++	appendPythonScopedValue(r, node, definition, src, false)
++}
++
++func appendPythonNamedValue(r *Result, node, definition sitter.Node, src []byte) {
++	appendPythonScopedValue(r, node, definition, src, true)
++}
++
++func appendPythonScopedValue(r *Result, node, definition sitter.Node, src []byte, named bool) {
+ 	for parent := node.Parent(); !parent.IsNull(); parent = parent.Parent() {
+ 		switch parent.Type() {
+-		case "function_definition", "lambda", "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression":
++		case "function_definition", "lambda":
+ 			return
++		case "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression":
++			if !named {
++				return
++			}
+ 		case "class_definition":
+ 			name := parent.ChildByFieldName("name")
+ 			if name.IsNull() {
+diff --git a/packages/prowl-engine/internal/parse/extract/python_named_expression_test.go b/packages/prowl-engine/internal/parse/extract/python_named_expression_test.go
+new file mode 100644
+index 0000000000..b8028900d6
+--- /dev/null
++++ b/packages/prowl-engine/internal/parse/extract/python_named_expression_test.go
+@@ -0,0 +1,40 @@
++package extract
++
++import "testing"
++
++func TestPythonNamedExpressionsRespectScope(t *testing.T) {
++	source := `if (match := find()):
++    pass
++values = [x for x in items if (last := x)]
++class Outer:
++    if (field := find()):
++        pass
++    def method(self):
++        if (local := find()):
++            pass
++def helper():
++    if (other_local := find()):
++        pass
++`
++	result := mustExtract(t, "python", source)
++	found := map[string]Symbol{}
++	for _, symbol := range result.Symbols {
++		if symbol.Kind == "variable" {
++			found[symbol.Name] = symbol
++		}
++	}
++	if v, ok := found["match"]; !ok || v.Parent != "" || v.NameOffset == 0 {
++		t.Errorf("module assignment: %+v", v)
++	}
++	if v, ok := found["last"]; !ok || v.Parent != "" || v.NameOffset == 0 {
++		t.Errorf("comprehension assignment: %+v", v)
++	}
++	if v, ok := found["field"]; !ok || v.Parent != "Outer" || v.ParentOffset == 0 {
++		t.Errorf("class assignment: %+v", v)
++	}
++	for _, name := range []string{"local", "other_local"} {
++		if _, ok := found[name]; ok {
++			t.Errorf("indexed function local %s", name)
++		}
++	}
++}

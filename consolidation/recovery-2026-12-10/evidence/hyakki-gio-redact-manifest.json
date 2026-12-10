@@ -1,0 +1,23 @@
+{
+  "label": "hyakki-gio-redact",
+  "source": "/home/nero/Work/hyakki(GIO)/app/internal/redact",
+  "comparison": null,
+  "skipped": [],
+  "files": [
+    {
+      "path": "learn.go",
+      "sha256": "ae25adbba0388054962ba2fbab2675c3a4d447ed617eb511eb6b13f942f28c64",
+      "bytes": 2978
+    },
+    {
+      "path": "redact.go",
+      "sha256": "88b846e4fe85e77c766b4803654e822b60190f02b2e3e28e38b8f404c4ed6bd3",
+      "bytes": 8347
+    },
+    {
+      "path": "redact_test.go",
+      "sha256": "293c0a1a8e65e07cb7d63899a4cc72a9e69f91f0f8eda5575d642a495ad6e35a",
+      "bytes": 8784
+    }
+  ]
+}

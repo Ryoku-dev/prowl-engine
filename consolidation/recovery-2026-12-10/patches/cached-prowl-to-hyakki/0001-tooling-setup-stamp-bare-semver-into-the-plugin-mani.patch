@@ -1,0 +1,68 @@
+From 3091a0e0974613887b85b5cbadaa8f176360a453 Mon Sep 17 00:00:00 2001
+From: LangerSword <lakshayasharma695@gmail.com>
+Date: Sun, 29 Nov 2026 18:42:03 -0500
+Subject: [PATCH 1/3] [tooling] setup: stamp bare semver into the plugin
+ manifest
+
+The release build stamps the version from a v-prefixed tag, and the
+Claude plugin manifest received it verbatim. The plugin schema rejects
+a non-semver version and with it the whole plugin. The v is trimmed at
+the manifest stamp only; status, plan and update surfaces keep it.
+
+Fixes #5
+Note: Fixed: the Claude plugin's skills and commands load again on a fresh install
+---
+ internal/setup/user_skills.go      |  3 ++-
+ internal/setup/user_skills_test.go | 22 ++++++++++++++++++++++
+ 2 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/internal/setup/user_skills.go b/internal/setup/user_skills.go
+index 61e0ff9..ccb1fc4 100644
+--- a/internal/setup/user_skills.go
++++ b/internal/setup/user_skills.go
+@@ -438,7 +438,8 @@ func buildUserCandidates(opts UserInstallOptions) []userCandidate {
+ 	for _, client := range normalizeUserClients(opts.Clients) {
+ 		root := userClientRoot(client)
+ 		for _, asset := range skills.Native(nativeAssetClient(client)) {
+-			content := strings.ReplaceAll(asset.Content, userVersionToken, opts.Version)
++			// The plugin schema rejects the whole manifest on a v-prefixed version.
++			content := strings.ReplaceAll(asset.Content, userVersionToken, strings.TrimPrefix(opts.Version, "v"))
+ 			out = append(out, userCandidate{
+ 				client:   client,
+ 				assetID:  client + ":" + asset.Path,
+diff --git a/internal/setup/user_skills_test.go b/internal/setup/user_skills_test.go
+index 7457579..1952ac1 100644
+--- a/internal/setup/user_skills_test.go
++++ b/internal/setup/user_skills_test.go
+@@ -291,6 +291,28 @@ func TestUserSkillPlanFirstInstallChecksums(t *testing.T) {
+ 	}
+ }
+ 
++// TestUserSkillManifestVersionIsBareSemver proves a v-prefixed build version
++// reaches the Claude plugin manifest as bare semver, which its schema requires.
++func TestUserSkillManifestVersionIsBareSemver(t *testing.T) {
++	opts := newUserOpts(t)
++	opts.Version = "v9.9.9"
++	mustApply(t, opts)
++	manifest := filepath.Join(opts.Home, userClientRoot("claude"), ".claude-plugin", "plugin.json")
++	raw, err := os.ReadFile(manifest)
++	if err != nil {
++		t.Fatalf("read %s: %v", manifest, err)
++	}
++	var decoded struct {
++		Version string `json:"version"`
++	}
++	if err := json.Unmarshal(raw, &decoded); err != nil {
++		t.Fatalf("decode %s: %v", manifest, err)
++	}
++	if decoded.Version != "9.9.9" {
++		t.Errorf("manifest version %q, want bare semver \"9.9.9\"", decoded.Version)
++	}
++}
++
+ // TestUserSkillPlanAllCurrentIsNoOp proves a re-plan after a successful install
+ // reports every asset as unchanged.
+ func TestUserSkillPlanAllCurrentIsNoOp(t *testing.T) {
+-- 
+2.56.1
+

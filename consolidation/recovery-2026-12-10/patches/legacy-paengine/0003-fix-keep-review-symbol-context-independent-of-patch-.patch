@@ -1,0 +1,32 @@
+From ceff884cdf5679e98d82811435300ac33e708161 Mon Sep 17 00:00:00 2001
+From: Carlos <90535780+neur0map@users.noreply.github.com>
+Date: Sun, 13 Sep 2026 02:02:32 -0400
+Subject: [PATCH 3/9] fix: keep review symbol context independent of patch size
+
+---
+ internal/paengine/internal/review/unit.go | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/internal/paengine/internal/review/unit.go b/internal/paengine/internal/review/unit.go
+index bb2674f6..b5231702 100644
+--- a/internal/paengine/internal/review/unit.go
++++ b/internal/paengine/internal/review/unit.go
+@@ -949,7 +949,14 @@ func (s *Service) buildUnitCandidates(ctx context.Context, plan Plan, capture Ca
+ 				data, _ := json.Marshal(v)
+ 				out[unit.UnitID] = append(out[unit.UnitID], evidenceCandidate(unit.UnitID+":"+kind+":"+p, kind, p, data, false, citation))
+ 			}
+-			addJSONCandidate("symbols_signatures", rp.mappings)
++			// Mandatory units already own the complete patch. Repeating each
++			// original hunk in every unit's optional symbol metadata makes
++			// large, partitioned changes grow quadratically.
++			mappings := append([]HunkSymbolMapping(nil), rp.mappings...)
++			for i := range mappings {
++				mappings[i].Hunk.Payload = nil
++			}
++			addJSONCandidate("symbols_signatures", mappings)
+ 			addJSONCandidate("relations", rp.facts.Relations)
+ 			addJSONCandidate("callers_references", rp.facts.Relations.IncludedBy)
+ 			addJSONCandidate("blast", rp.facts.Blast)
+-- 
+2.56.1
+

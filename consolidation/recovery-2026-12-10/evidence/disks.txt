@@ -1,0 +1,10 @@
+NAME        TYPE   SIZE FSTYPE LABEL       MOUNTPOINTS
+sda         disk 931.5G                    
+└─sda1      part 931.5G exfat  CRUCIAL_1TB /run/media/nero/CRUCIAL_1TB
+nvme0n1     disk 238.5G                    
+├─nvme0n1p1 part     2G vfat   BOOT        /boot
+└─nvme0n1p2 part 236.5G btrfs  ryoku       /var/log
+                                           /var/cache/pacman/pkg
+                                           /home
+                                           /.snapshots
+                                           /

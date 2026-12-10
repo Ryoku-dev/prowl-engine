@@ -1,0 +1,1506 @@
+--- base_e8/internal/workspace/workspace.go	2026-12-10 03:30:23.089163409 -0500
++++ pa0/internal/paengine/internal/workspace/workspace.go	2026-12-10 03:30:22.916347314 -0500
+@@ -10,7 +10,7 @@
+ 	"path/filepath"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/boundedio"
++	"github.com/neur0map/prowl/internal/boundedio"
+ )
+ 
+ // Dir is the per-project workspace directory name.
+--- base_e8/internal/wip/wip.go	2026-12-10 03:30:23.089391602 -0500
++++ pa0/internal/paengine/internal/wip/wip.go	2026-12-10 03:30:22.916653161 -0500
+@@ -18,7 +18,7 @@
+ 	"time"
+ 	"unicode/utf8"
+ 
+-	"github.com/prowl/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/query"
+ )
+ 
+ // DefaultMarkers are the unfinished-work tags scanned inside uncommitted files.
+--- base_e8/internal/sketch/css.go	2026-12-10 03:30:23.091383002 -0500
++++ pa0/internal/paengine/internal/sketch/css.go	2026-12-10 03:30:22.919734181 -0500
+@@ -6,7 +6,7 @@
+ 
+ 	sitter "github.com/alexaandru/go-tree-sitter-bare"
+ 
+-	"github.com/prowl/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse"
+ )
+ 
+ // maxCSSRules bounds how many rules a sheet lists, keeping large stylesheets
+--- base_e8/internal/sketch/gotui.go	2026-12-10 03:30:23.091287095 -0500
++++ pa0/internal/paengine/internal/sketch/gotui.go	2026-12-10 03:30:22.919577541 -0500
+@@ -6,7 +6,7 @@
+ 
+ 	sitter "github.com/alexaandru/go-tree-sitter-bare"
+ 
+-	"github.com/prowl/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse"
+ )
+ 
+ // GoUI is the visual sketch of a Go terminal UI built with lipgloss: the color
+--- base_e8/internal/sketch/jsx.go	2026-12-10 03:30:23.091233094 -0500
++++ pa0/internal/paengine/internal/sketch/jsx.go	2026-12-10 03:30:22.919436950 -0500
+@@ -6,7 +6,7 @@
+ 
+ 	sitter "github.com/alexaandru/go-tree-sitter-bare"
+ 
+-	"github.com/prowl/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse"
+ )
+ 
+ // maxJSXRoots bounds how many top-level render trees a React file contributes,
+--- base_e8/internal/sketch/qml.go	2026-12-10 03:30:23.091094047 -0500
++++ pa0/internal/paengine/internal/sketch/qml.go	2026-12-10 03:30:22.919219066 -0500
+@@ -7,7 +7,7 @@
+ 
+ 	sitter "github.com/alexaandru/go-tree-sitter-bare"
+ 
+-	"github.com/prowl/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse"
+ )
+ 
+ // extractQML parses a QML file into its structured visual sketch.
+--- base_e8/internal/sketch/sketch.go	2026-12-10 03:30:23.090929111 -0500
++++ pa0/internal/paengine/internal/sketch/sketch.go	2026-12-10 03:30:22.918961589 -0500
+@@ -22,7 +22,7 @@
+ 	"fmt"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse"
+ )
+ 
+ // Model is a renderable visual sketch. Each supported dialect produces its own
+--- base_e8/internal/sketch/swiftui.go	2026-12-10 03:30:23.090804630 -0500
++++ pa0/internal/paengine/internal/sketch/swiftui.go	2026-12-10 03:30:22.918774192 -0500
+@@ -5,7 +5,7 @@
+ 	"strings"
+ 
+ 	sitter "github.com/alexaandru/go-tree-sitter-bare"
+-	"github.com/prowl/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse"
+ )
+ 
+ // extractSwiftUI derives the visual sketch of a SwiftUI View from Swift source.
+--- base_e8/internal/setup/harness.go	2026-12-10 03:30:23.092243577 -0500
++++ pa0/internal/paengine/internal/setup/harness.go	2026-12-10 03:30:22.921422400 -0500
+@@ -18,9 +18,10 @@
+ // .mcp.json are always written regardless; this adds the harness-native layer on
+ // top so every agent -- not only MCP-aware ones -- knows prowl out of the box.
+ //
+-// Scope is deliberately limited to omp, claude, and hermes (the harnesses with a
+-// native skill system prowl targets); other clients stay project-directory
+-// detected so a bare init does not scatter unused tool configs into every repo.
++// Scope is deliberately limited to omp, claude, hermes, and prowl (the
++// harnesses with a native skill system prowl targets); other clients stay
++// project-directory detected so a bare init does not scatter unused tool
++// configs into every repo.
+ func DetectInstalledHarnesses() []string {
+ 	home, _ := os.UserHomeDir()
+ 	var out []string
+@@ -33,6 +34,9 @@
+ 	if harnessPresent(home, ".hermes", "hermes") {
+ 		out = append(out, IntegrationHermes)
+ 	}
++	if harnessPresent(home, ".config/prowl", "prowl") {
++		out = append(out, IntegrationProwl)
++	}
+ 	return out
+ }
+ 
+--- base_e8/internal/setup/service.go	2026-12-10 03:30:23.091943501 -0500
++++ pa0/internal/paengine/internal/setup/service.go	2026-12-10 03:30:22.920470375 -0500
+@@ -17,7 +17,7 @@
+ 	"sync"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/skills"
++	"github.com/neur0map/prowl/internal/paengine/skills"
+ )
+ 
+ const (
+@@ -39,6 +39,11 @@
+ 	// skills, so it needs no project integration). Its user assets mirror
+ 	// Claude's, installed under ~/.hermes/skills/prowl.
+ 	IntegrationHermes = "hermes"
++	// IntegrationProwl is a user-level-only client (Prowl reads user-level
++	// skills, so it needs no project integration). Unlike Hermes, which mirrors
++	// Claude's assets, Prowl ships its own native skill tree, installed under
++	// ~/.config/prowl/skills/prowl.
++	IntegrationProwl = "prowl"
+ 
+ 	// integrationSkill marks an Action that installs one embedded agent skill.
+ 	integrationSkill = "skill"
+@@ -75,6 +80,16 @@
+ 	return append([]string(nil), allIntegrations...)
+ }
+ 
++// knownIntegrations is every name NormalizeIntegrations may receive: the
++// project-level integrations plus user-level-only harnesses that init folds in
++// from DetectInstalledHarnesses. Hermes and Prowl have no project-level action
++// (their assets are user-level, installed by `prowl skills`), but they
++// must survive normalization so a detected ~/.hermes or ~/.config/prowl does
++// not fail `init`.
++func knownIntegrations() []string {
++	return append(append([]string(nil), allIntegrations...), IntegrationHermes, IntegrationProwl)
++}
++
+ var (
+ 	ErrApprovalRequired = errors.New("setup approval is required")
+ 	ErrPlanConflict     = errors.New("setup plan conflicts with current project state")
+@@ -1135,8 +1150,9 @@
+ }
+ 
+ func NormalizeIntegrations(values []string) ([]string, error) {
+-	known := make(map[string]bool, len(allIntegrations))
+-	for _, name := range allIntegrations {
++	names := knownIntegrations()
++	known := make(map[string]bool, len(names))
++	for _, name := range names {
+ 		known[name] = true
+ 	}
+ 	set := map[string]bool{}
+--- base_e8/internal/setup/user_skills.go	2026-12-10 03:30:23.091651620 -0500
++++ pa0/internal/paengine/internal/setup/user_skills.go	2026-12-10 03:30:22.919872317 -0500
+@@ -12,7 +12,7 @@
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/skills"
++	"github.com/neur0map/prowl/internal/paengine/skills"
+ )
+ 
+ // This file owns Prowl's user-level agent-asset installer: the ownership-safe
+@@ -254,7 +254,7 @@
+ 	var out []string
+ 	for _, client := range clients {
+ 		switch client {
+-		case IntegrationClaude, IntegrationOMP, IntegrationHermes:
++		case IntegrationClaude, IntegrationOMP, IntegrationHermes, IntegrationProwl:
+ 			if !seen[client] {
+ 				seen[client] = true
+ 				out = append(out, client)
+@@ -274,6 +274,8 @@
+ 		return ".omp/agent"
+ 	case IntegrationHermes:
+ 		return ".hermes/skills/prowl"
++	case IntegrationProwl:
++		return ".config/prowl/skills/prowl"
+ 	}
+ 	return ""
+ }
+@@ -977,7 +979,7 @@
+ 		}
+ 		flags[asset.Client] = f
+ 	}
+-	for _, client := range []string{IntegrationClaude, IntegrationOMP} {
++	for _, client := range []string{IntegrationClaude, IntegrationOMP, IntegrationProwl} {
+ 		health := UserClientHealth{Client: client}
+ 		if !detected[client] {
+ 			health.Status = UserIntegrationAbsent
+--- base_e8/internal/revieweval/model.go	2026-12-10 03:30:23.093925023 -0500
++++ pa0/internal/paengine/internal/revieweval/model.go	2026-12-10 03:30:22.925341854 -0500
+@@ -6,7 +6,7 @@
+ 	"encoding/json"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/agenttrial"
++	"github.com/neur0map/prowl/internal/agenttrial"
+ )
+ 
+ const (
+--- base_e8/internal/revieweval/prepare.go	2026-12-10 03:30:23.093449993 -0500
++++ pa0/internal/paengine/internal/revieweval/prepare.go	2026-12-10 03:30:22.924298343 -0500
+@@ -24,7 +24,7 @@
+ 	"syscall"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/review"
++	"github.com/neur0map/prowl/internal/review"
+ )
+ 
+ const (
+--- base_e8/internal/revieweval/run.go	2026-12-10 03:30:23.092740719 -0500
++++ pa0/internal/paengine/internal/revieweval/run.go	2026-12-10 03:30:22.922298388 -0500
+@@ -20,9 +20,9 @@
+ 	"sync"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/agenttrial"
+-	"github.com/prowl/prowl/internal/boundedio"
+-	"github.com/prowl/prowl/internal/review"
++	"github.com/neur0map/prowl/internal/agenttrial"
++	"github.com/neur0map/prowl/internal/boundedio"
++	"github.com/neur0map/prowl/internal/review"
+ )
+ 
+ func BuildOrder(cases []Case, clients []string, repetitions int, seed uint64) ([]TrialSpec, error) {
+--- base_e8/internal/review/capture.go	2026-12-10 03:30:23.097773035 -0500
++++ pa0/internal/paengine/internal/review/capture.go	2026-12-10 03:30:22.932561514 -0500
+@@ -15,7 +15,7 @@
+ 	"strings"
+ 	"unicode/utf8"
+ 
+-	"github.com/prowl/prowl/internal/boundedio"
++	"github.com/neur0map/prowl/internal/boundedio"
+ )
+ 
+ // captureGitOutputLimit bounds every capture Git subprocess whose stdout is not
+--- base_e8/internal/review/cohorts.go	2026-12-10 03:30:23.097100789 -0500
++++ pa0/internal/paengine/internal/review/cohorts.go	2026-12-10 03:30:22.931377650 -0500
+@@ -11,7 +11,7 @@
+ 	"sort"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/query"
+ )
+ 
+ // GraphQueries is the complete graph surface used by planning. Keeping it this
+--- base_e8/internal/review/diff.go	2026-12-10 03:30:23.096936845 -0500
++++ pa0/internal/paengine/internal/review/diff.go	2026-12-10 03:30:22.931219948 -0500
+@@ -7,7 +7,7 @@
+ 	"fmt"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse"
+ )
+ 
+ // thresholdTextPrefixV1 is the NUL-scan prefix ThresholdTextV1 inspects on each
+--- base_e8/internal/review/persist.go	2026-12-10 03:30:23.095801020 -0500
++++ pa0/internal/paengine/internal/review/persist.go	2026-12-10 03:30:22.929298231 -0500
+@@ -42,8 +42,8 @@
+ 
+ 	"github.com/gofrs/flock"
+ 
+-	"github.com/prowl/prowl/internal/boundedio"
+-	contextpacket "github.com/prowl/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/boundedio"
++	contextpacket "github.com/neur0map/prowl/internal/context"
+ )
+ 
+ const (
+--- base_e8/internal/review/service.go	2026-12-10 03:30:23.094935536 -0500
++++ pa0/internal/paengine/internal/review/service.go	2026-12-10 03:30:22.927545478 -0500
+@@ -10,11 +10,11 @@
+ 	"path/filepath"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/config"
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/knowledge"
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/config"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // RefreshIndex publishes a complete workspace index and returns its content
+--- base_e8/internal/review/snapshot.go	2026-12-10 03:30:23.094697495 -0500
++++ pa0/internal/paengine/internal/review/snapshot.go	2026-12-10 03:30:22.926935347 -0500
+@@ -29,12 +29,12 @@
+ 	"strings"
+ 	"unicode/utf8"
+ 
+-	"github.com/prowl/prowl/internal/boundedio"
+-	"github.com/prowl/prowl/internal/config"
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/index"
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/boundedio"
++	"github.com/neur0map/prowl/internal/config"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/index"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // snapshotGitOutputLimit bounds every snapshot Git subprocess whose stdout is
+--- base_e8/internal/review/symbols.go	2026-12-10 03:30:23.094497394 -0500
++++ pa0/internal/paengine/internal/review/symbols.go	2026-12-10 03:30:22.926713386 -0500
+@@ -9,8 +9,8 @@
+ 	"sort"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/parse"
+-	"github.com/prowl/prowl/internal/parse/extract"
++	"github.com/neur0map/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse/extract"
+ )
+ 
+ // HunkMappingKind describes how an indivisible unified hunk mapped to symbols.
+--- base_e8/internal/review/unit.go	2026-12-10 03:30:23.094308183 -0500
++++ pa0/internal/paengine/internal/review/unit.go	2026-12-10 03:30:22.926298298 -0500
+@@ -14,8 +14,8 @@
+ 	"sort"
+ 	"strings"
+ 
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/query"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/query"
+ )
+ 
+ const (
+--- base_e8/internal/query/brief.go	2026-12-10 03:30:23.099509684 -0500
++++ pa0/internal/paengine/internal/query/brief.go	2026-12-10 03:30:22.935165931 -0500
+@@ -7,7 +7,7 @@
+ 	"sort"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // LangCount pairs a language with how many scoped files use it.
+--- base_e8/internal/query/centrality.go	2026-12-10 03:30:23.099416361 -0500
++++ pa0/internal/paengine/internal/query/centrality.go	2026-12-10 03:30:22.935058682 -0500
+@@ -3,7 +3,7 @@
+ import (
+ 	"sort"
+ 
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // fileCentrality computes a PageRank-style importance score per file from
+--- base_e8/internal/query/definition.go	2026-12-10 03:30:23.099327205 -0500
++++ pa0/internal/paengine/internal/query/definition.go	2026-12-10 03:30:22.934964137 -0500
+@@ -8,8 +8,8 @@
+ 	"strconv"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/parse/extract"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/parse/extract"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // Definition is a symbol's cited source: its location, signature, and body,
+--- base_e8/internal/query/outline.go	2026-12-10 03:30:23.099030886 -0500
++++ pa0/internal/paengine/internal/query/outline.go	2026-12-10 03:30:22.934755911 -0500
+@@ -6,8 +6,8 @@
+ 	"path/filepath"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/parse/extract"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/parse/extract"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // OutlineSymbol is one entry in a file's structural skeleton: a symbol's kind,
+--- base_e8/internal/query/overview.go	2026-12-10 03:30:23.098879035 -0500
++++ pa0/internal/paengine/internal/query/overview.go	2026-12-10 03:30:22.934403588 -0500
+@@ -10,7 +10,7 @@
+ 	"unicode"
+ 	"unicode/utf8"
+ 
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // Cluster is a subsystem: either a connected group of files (via includes,
+--- base_e8/internal/query/query.go	2026-12-10 03:30:23.098568279 -0500
++++ pa0/internal/paengine/internal/query/query.go	2026-12-10 03:30:22.933591613 -0500
+@@ -9,8 +9,8 @@
+ 	"strconv"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/assist"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/assist"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // Querier answers structural queries against an index.
+--- base_e8/internal/query/search_fuse.go	2026-12-10 03:30:23.098288300 -0500
++++ pa0/internal/paengine/internal/query/search_fuse.go	2026-12-10 03:30:22.933455782 -0500
+@@ -4,7 +4,7 @@
+ 	"sort"
+ 	"strconv"
+ 
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // docChunks returns doc-comment chunk matches for the recall pass, swallowing any
+--- base_e8/internal/query/span.go	2026-12-10 03:30:23.098168227 -0500
++++ pa0/internal/paengine/internal/query/span.go	2026-12-10 03:30:22.933338154 -0500
+@@ -10,7 +10,7 @@
+ 	"strconv"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // SymbolSpan is a symbol's current, exact location plus a digest of the bytes
+--- base_e8/internal/parse/extract/extract.go	2026-12-10 03:30:23.101212079 -0500
++++ pa0/internal/paengine/internal/parse/extract/extract.go	2026-12-10 03:30:22.936962791 -0500
+@@ -10,7 +10,7 @@
+ 	"sync"
+ 
+ 	sitter "github.com/alexaandru/go-tree-sitter-bare"
+-	"github.com/prowl/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse"
+ )
+ 
+ // Symbol is a definition found in a file.
+--- base_e8/internal/mcp/core_tools.go	2026-12-10 03:30:23.103181238 -0500
++++ pa0/internal/paengine/internal/mcp/core_tools.go	2026-12-10 03:30:22.938882669 -0500
+@@ -11,14 +11,14 @@
+ 	"time"
+ 
+ 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+-	"github.com/prowl/prowl/internal/capability"
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/docs"
+-	"github.com/prowl/prowl/internal/knowledge"
+-	"github.com/prowl/prowl/internal/knowledge/okfv01"
+-	"github.com/prowl/prowl/internal/parse/extract"
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/sketch"
++	"github.com/neur0map/prowl/internal/capability"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/docs"
++	"github.com/neur0map/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/knowledge/okfv01"
++	"github.com/neur0map/prowl/internal/parse/extract"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/sketch"
+ )
+ 
+ var falseHint = false
+--- base_e8/internal/mcp/rerank.go	2026-12-10 03:30:23.102754888 -0500
++++ pa0/internal/paengine/internal/mcp/rerank.go	2026-12-10 03:30:22.938499719 -0500
+@@ -7,7 +7,7 @@
+ 	"strings"
+ 
+ 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+-	contextpacket "github.com/prowl/prowl/internal/context"
++	contextpacket "github.com/neur0map/prowl/internal/context"
+ )
+ 
+ // samplingReranker orders context candidates using the connected MCP host model
+--- base_e8/internal/mcp/resources.go	2026-12-10 03:30:23.102636128 -0500
++++ pa0/internal/paengine/internal/mcp/resources.go	2026-12-10 03:30:22.938320858 -0500
+@@ -17,7 +17,7 @@
+ 
+ 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+ 
+-	"github.com/prowl/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/query"
+ )
+ 
+ const (
+--- base_e8/internal/mcp/server.go	2026-12-10 03:30:23.102401914 -0500
++++ pa0/internal/paengine/internal/mcp/server.go	2026-12-10 03:30:22.938126638 -0500
+@@ -6,12 +6,12 @@
+ 	"context"
+ 
+ 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+-	"github.com/prowl/prowl/internal/capability"
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/doctor"
+-	"github.com/prowl/prowl/internal/knowledge"
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/capability"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/doctor"
++	"github.com/neur0map/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // ReindexFunc refreshes the index and returns a human-readable summary.
+--- base_e8/internal/mcp/server_options.go	2026-12-10 03:30:23.102358804 -0500
++++ pa0/internal/paengine/internal/mcp/server_options.go	2026-12-10 03:30:22.938060365 -0500
+@@ -5,9 +5,9 @@
+ 	"fmt"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/capability"
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/capability"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/knowledge"
+ )
+ 
+ // Surface selects MCP tool registration without changing legacy schemas.
+--- base_e8/internal/mcp/wip_tool.go	2026-12-10 03:30:23.102091258 -0500
++++ pa0/internal/paengine/internal/mcp/wip_tool.go	2026-12-10 03:30:22.937943960 -0500
+@@ -5,7 +5,7 @@
+ 
+ 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+ 
+-	"github.com/prowl/prowl/internal/wip"
++	"github.com/neur0map/prowl/internal/wip"
+ )
+ 
+ type wipIn struct {
+--- base_e8/internal/lsp/handlers.go	2026-12-10 03:30:23.103717953 -0500
++++ pa0/internal/paengine/internal/lsp/handlers.go	2026-12-10 03:30:22.939816991 -0500
+@@ -8,8 +8,8 @@
+ 	"sort"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/doctor"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/doctor"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // entity is the thing the cursor denotes: a target file, a shared resource, or
+--- base_e8/internal/lsp/server.go	2026-12-10 03:30:23.103396327 -0500
++++ pa0/internal/paengine/internal/lsp/server.go	2026-12-10 03:30:22.939161937 -0500
+@@ -11,8 +11,8 @@
+ 	"strings"
+ 	"sync"
+ 
+-	"github.com/prowl/prowl/internal/config"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/config"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // Server is a Language Server backed by the prowl index. It is safe for the
+--- base_e8/internal/knowledge/repository.go	2026-12-10 03:30:23.104025483 -0500
++++ pa0/internal/paengine/internal/knowledge/repository.go	2026-12-10 03:30:22.940250745 -0500
+@@ -16,7 +16,7 @@
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/boundedio"
++	"github.com/neur0map/prowl/internal/boundedio"
+ )
+ 
+ const (
+--- base_e8/internal/knowledge/store.go	2026-12-10 03:30:23.103857421 -0500
++++ pa0/internal/paengine/internal/knowledge/store.go	2026-12-10 03:30:22.940096008 -0500
+@@ -9,7 +9,7 @@
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // SyncStore rebuilds SQLite knowledge metadata from canonical Markdown.
+--- base_e8/internal/knowledge/okfv01/build.go	2026-12-10 03:30:23.104586122 -0500
++++ pa0/internal/paengine/internal/knowledge/okfv01/build.go	2026-12-10 03:30:22.940982030 -0500
+@@ -4,7 +4,7 @@
+ 	"fmt"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/knowledge"
+ )
+ 
+ // CaptureInput is a structured knowledge candidate. It lets a caller record a
+--- base_e8/internal/knowledge/okfv01/codec.go	2026-12-10 03:30:23.104459087 -0500
++++ pa0/internal/paengine/internal/knowledge/okfv01/codec.go	2026-12-10 03:30:22.940760990 -0500
+@@ -10,7 +10,7 @@
+ 	"strconv"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/knowledge"
+ 	"gopkg.in/yaml.v3"
+ )
+ 
+--- base_e8/internal/index/embed.go	2026-12-10 03:30:23.106228265 -0500
++++ pa0/internal/paengine/internal/index/embed.go	2026-12-10 03:30:22.943053239 -0500
+@@ -5,8 +5,8 @@
+ 	"fmt"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/assist"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/assist"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ const (
+--- base_e8/internal/index/index.go	2026-12-10 03:30:23.106035999 -0500
++++ pa0/internal/paengine/internal/index/index.go	2026-12-10 03:30:22.942570554 -0500
+@@ -15,11 +15,11 @@
+ 	"time"
+ 
+ 	"github.com/cespare/xxhash/v2"
+-	"github.com/prowl/prowl/internal/graph"
+-	"github.com/prowl/prowl/internal/parse"
+-	"github.com/prowl/prowl/internal/parse/extract"
+-	"github.com/prowl/prowl/internal/redact"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/graph"
++	"github.com/neur0map/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/parse/extract"
++	"github.com/neur0map/prowl/internal/redact"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // ErrSourcesChanged marks a transient source-tree read inconsistency. Project
+--- base_e8/internal/index/walk.go	2026-12-10 03:30:23.105564345 -0500
++++ pa0/internal/paengine/internal/index/walk.go	2026-12-10 03:30:22.942297939 -0500
+@@ -15,7 +15,7 @@
+ 
+ 	"github.com/cespare/xxhash/v2"
+ 
+-	"github.com/prowl/prowl/internal/boundedio"
++	"github.com/neur0map/prowl/internal/boundedio"
+ )
+ 
+ // alwaysSkipDirs are never walked.
+--- base_e8/internal/graph/resolve.go	2026-12-10 03:30:23.107128413 -0500
++++ pa0/internal/paengine/internal/graph/resolve.go	2026-12-10 03:30:22.943297916 -0500
+@@ -9,7 +9,7 @@
+ 	"path"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // Resolve clears prior resolution and re-links every edge it can.
+--- base_e8/internal/embed/bundle.go	2026-12-10 03:30:23.107637757 -0500
++++ pa0/internal/paengine/internal/embed/bundle.go	2026-12-10 03:30:22.944319335 -0500
+@@ -26,7 +26,7 @@
+ // It is safe for concurrent callers; the model parses at most once.
+ func Load() (*Model, error) {
+ 	loadOnce.Do(func() {
+-		loaded, loadErr = loadModel(bundledMatrix, bundledTokenizer)
++		loaded, loadErr = loadModel(bundledMatrix, bundledTokenizer, ModelName)
+ 	})
+ 	return loaded, loadErr
+ }
+--- base_e8/internal/embed/embed.go	2026-12-10 03:30:23.107581182 -0500
++++ pa0/internal/paengine/internal/embed/embed.go	2026-12-10 03:30:22.944133090 -0500
+@@ -40,13 +40,14 @@
+ 	dim      int
+ 	unkID    int
+ 	maxChars int
++	name     string
+ }
+ 
+ // Dim returns the embedding dimensionality.
+ func (m *Model) Dim() int { return m.dim }
+ 
+ // EmbedModelID reports the stable identity used to key stored vectors.
+-func (m *Model) EmbedModelID() string { return ModelName }
++func (m *Model) EmbedModelID() string { return m.name }
+ 
+ // Embed returns one L2-normalized vector per input text.
+ func (m *Model) Embed(_ context.Context, texts []string) ([][]float32, error) {
+@@ -117,7 +118,7 @@
+ 
+ // loadModel builds a Model from safetensors bytes and HuggingFace tokenizer.json
+ // bytes.
+-func loadModel(matrixBytes, tokenizerBytes []byte) (*Model, error) {
++func loadModel(matrixBytes, tokenizerBytes []byte, name string) (*Model, error) {
+ 	st, err := loadSafetensors(matrixBytes)
+ 	if err != nil {
+ 		return nil, err
+@@ -130,6 +131,7 @@
+ 		return nil, fmt.Errorf("embed: vocab size %d != matrix rows %d", len(vocab), st.rows)
+ 	}
+ 	return &Model{
++		name:     name,
+ 		vocab:    vocab,
+ 		matrix:   st.matrix,
+ 		quant:    st.quant,
+--- base_e8/internal/doctor/doctor.go	2026-12-10 03:30:23.107796031 -0500
++++ pa0/internal/paengine/internal/doctor/doctor.go	2026-12-10 03:30:22.944378254 -0500
+@@ -13,10 +13,10 @@
+ 	"strconv"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/config"
+-	"github.com/prowl/prowl/internal/index"
+-	"github.com/prowl/prowl/internal/parse"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/config"
++	"github.com/neur0map/prowl/internal/index"
++	"github.com/neur0map/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // Severity grades a finding.
+--- base_e8/internal/docs/ingest.go	2026-12-10 03:30:23.108132865 -0500
++++ pa0/internal/paengine/internal/docs/ingest.go	2026-12-10 03:30:22.945261061 -0500
+@@ -10,9 +10,10 @@
+ 	"strings"
+ 	"time"
+ 
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/index"
+-	"github.com/prowl/prowl/internal/store"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/embed"
++	"github.com/neur0map/prowl/internal/index"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // AddResult summarizes an ingest.
+@@ -124,6 +125,9 @@
+ 	}
+ 	defer s.Close()
+ 	svc := &contextpacket.Service{Store: s, Root: sourcesDir(home)}
++	if emb, e := embed.LoadDocs(); e == nil {
++		svc.Embedder = emb
++	}
+ 	return svc.Search(contextpacket.Request{Question: question, Mode: contextpacket.ModeCompact, BudgetTokens: budgetTokens})
+ }
+ 
+@@ -139,8 +143,16 @@
+ 		return err
+ 	}
+ 	defer s.Close()
+-	_, err = index.IndexWithOptionsContext(ctx, s, dir, index.Options{})
+-	return err
++	if _, err = index.IndexWithOptionsContext(ctx, s, dir, index.Options{}); err != nil {
++		return err
++	}
++	// Embed the docs corpus with the dedicated documentation model so docs
++	// search is semantic, not just lexical. Embedding is best-effort: on
++	// failure the corpus still works via full-text.
++	if emb, e := embed.LoadDocs(); e == nil {
++		_, _ = index.BuildVectors(ctx, s, emb, emb.EmbedModelID(), index.VectorBudget{}, nil)
++	}
++	return nil
+ }
+ 
+ func upsertManifest(home string, src Source) error {
+--- base_e8/internal/context/retrieve.go	2026-12-10 03:30:23.108713812 -0500
++++ pa0/internal/paengine/internal/context/retrieve.go	2026-12-10 03:30:22.946086991 -0500
+@@ -1,14 +1,15 @@
+ package context
+ 
+ import (
++	"context"
+ 	"encoding/base64"
+ 	"net/url"
+ 	"path/filepath"
+ 	"sort"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/knowledge"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ func knowledgeCandidates(repo *knowledge.Repository, sourceRoot, query string) ([]Candidate, error) {
+@@ -77,28 +78,76 @@
+ 	out := make([]Candidate, 0, len(hits))
+ 	for _, hit := range hits {
+ 		end := citationEndLine(hit.StartLine, hit.Text)
+-		idPayload := filepath.ToSlash(hit.File) + ":" + itoa(hit.StartLine)
+-		id := "source:" + base64.RawURLEncoding.EncodeToString([]byte(idPayload))
+-		candidate := Candidate{
+-			Item: Item{
+-				ID: id, Kind: "source", Title: filepath.ToSlash(hit.File), Summary: firstParagraph([]byte(hit.Text)),
+-				WhySelected: []string{"full-text source match"}, Freshness: "current", Confidence: 1,
+-				Audience:       []string{"assistant", "user"},
+-				Citations:      []Citation{{URI: sourceResourceURI(hit.File), Path: filepath.ToSlash(hit.File), LineStart: hit.StartLine, LineEnd: end}},
+-				DetailResource: sourceResourceURI(hit.File),
+-			},
+-			CompactContent: firstParagraph([]byte(hit.Text)), StandardContent: hit.Text, FullContent: hit.Text,
+-			LexicalScore: lexicalScore(terms, hit.Text),
+-		}
+-		if class := lowSignalClass(hit.File); class != "" && !queryWantsClass(terms, class) {
+-			candidate.LowSignal = true
+-			candidate.LowSignalClass = class
+-		}
+-		out = append(out, candidate)
++		out = append(out, sourceCandidate(hit.File, hit.StartLine, end, hit.Text, hit.Text, terms, "full-text source match"))
+ 	}
+ 	return out, nil
+ }
+ 
++// sourceCandidate builds a source Candidate. summary is summarized into the
++// compact form; full is the full chunk body. For vector hits (which carry only a
++// short snippet) summary and full are the same snippet.
++func sourceCandidate(file string, startLine, endLine int, summary, full string, terms []string, why string) Candidate {
++	idPayload := filepath.ToSlash(file) + ":" + itoa(startLine)
++	id := "source:" + base64.RawURLEncoding.EncodeToString([]byte(idPayload))
++	candidate := Candidate{
++		Item: Item{
++			ID: id, Kind: "source", Title: filepath.ToSlash(file), Summary: firstParagraph([]byte(summary)),
++			WhySelected: []string{why}, Freshness: "current", Confidence: 1,
++			Audience:       []string{"assistant", "user"},
++			Citations:      []Citation{{URI: sourceResourceURI(file), Path: filepath.ToSlash(file), LineStart: startLine, LineEnd: endLine}},
++			DetailResource: sourceResourceURI(file),
++		},
++		CompactContent: firstParagraph([]byte(summary)), StandardContent: full, FullContent: full,
++		LexicalScore: lexicalScore(terms, full),
++	}
++	if class := lowSignalClass(file); class != "" && !queryWantsClass(terms, class) {
++		candidate.LowSignal = true
++		candidate.LowSignalClass = class
++	}
++	return candidate
++}
++
++// vectorCandidates retrieves semantically similar source chunks by embedding the
++// query with emb and querying the store's vector index. It returns nil when no
++// embedder is set or the store has no vectors yet, so lexical retrieval still
++// stands on its own.
++func vectorCandidates(target *store.Store, emb QueryEmbedder, query string, limit int) ([]Candidate, error) {
++	if target == nil || emb == nil || strings.TrimSpace(query) == "" || !target.VectorsReady() {
++		return nil, nil
++	}
++	vecs, err := emb.Embed(context.Background(), []string{query})
++	if err != nil || len(vecs) != 1 {
++		return nil, err
++	}
++	hits, err := target.VectorSearch(vecs[0], limit)
++	if err != nil {
++		return nil, err
++	}
++	terms := queryTerms(query)
++	out := make([]Candidate, 0, len(hits))
++	for _, hit := range hits {
++		out = append(out, sourceCandidate(hit.File, hit.StartLine, hit.EndLine, hit.Snippet, hit.Snippet, terms, "semantic source match"))
++	}
++	return out, nil
++}
++
++// mergeCandidates concatenates candidate lists, dropping later duplicates by ID
++// so a chunk found by both full-text and vector search appears once.
++func mergeCandidates(lists ...[]Candidate) []Candidate {
++	seen := make(map[string]bool)
++	var out []Candidate
++	for _, list := range lists {
++		for _, c := range list {
++			if c.ID != "" && seen[c.ID] {
++				continue
++			}
++			seen[c.ID] = true
++			out = append(out, c)
++		}
++	}
++	return out
++}
++
+ // symbolMatchBoost lifts a candidate that DEFINES a symbol matching the query
+ // above one that only mentions the terms in prose or comments. A file named
+ // after the concept (ComputeFrame for "how is a frame computed") is more
+--- base_e8/internal/context/semantic.go	2026-12-10 03:30:23.108626059 -0500
++++ pa0/internal/paengine/internal/context/semantic.go	2026-12-10 03:30:22.946018885 -0500
+@@ -5,7 +5,7 @@
+ 	"fmt"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/assist"
++	"github.com/neur0map/prowl/internal/assist"
+ )
+ 
+ // AssistSemanticReranker adapts the existing optional local inferencer to context
+--- base_e8/internal/context/service.go	2026-12-10 03:30:23.108522557 -0500
++++ pa0/internal/paengine/internal/context/service.go	2026-12-10 03:30:22.945870520 -0500
+@@ -11,8 +11,8 @@
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/knowledge"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // Service compiles the same packet for every transport without a model.
+@@ -27,8 +27,17 @@
+ 	// awaiting repair. Low-level callers remain compatible by leaving it false.
+ 	RequirePublished bool
+ 	ReadGuard        store.ReadGuard
++	// Embedder, when set, adds semantic (vector) retrieval on top of lexical
++	// search. Nil keeps retrieval lexical-only (unchanged for existing callers).
++	Embedder QueryEmbedder
+ }
+ 
++// QueryEmbedder embeds a query for semantic (vector) retrieval, satisfied
++// in-process by the static embedder (internal/embed).
++type QueryEmbedder interface {
++	Embed(ctx context.Context, texts []string) ([][]float32, error)
++}
++
+ func (service *Service) beginRead() (func(), error) {
+ 	if service.ReadGuard == nil {
+ 		return func() {}, nil
+@@ -64,6 +73,11 @@
+ 	if err != nil {
+ 		return Packet{}, err
+ 	}
++	if service.Embedder != nil {
++		if vec, verr := vectorCandidates(service.Store, service.Embedder, request.Question, 40); verr == nil && len(vec) > 0 {
++			sources = mergeCandidates(sources, vec)
++		}
++	}
+ 	graph, err := graphCandidates(service.Store, sources, 8)
+ 	if err != nil {
+ 		return Packet{}, err
+--- base_e8/internal/context/trace.go	2026-12-10 03:30:23.108417733 -0500
++++ pa0/internal/paengine/internal/context/trace.go	2026-12-10 03:30:22.945794920 -0500
+@@ -7,7 +7,7 @@
+ 	"encoding/json"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ const (
+--- base_e8/internal/config/config.go	2026-12-10 03:30:23.109525706 -0500
++++ pa0/internal/paengine/internal/config/config.go	2026-12-10 03:30:22.947016775 -0500
+@@ -10,7 +10,7 @@
+ 
+ 	"github.com/BurntSushi/toml"
+ 
+-	"github.com/prowl/prowl/internal/boundedio"
++	"github.com/neur0map/prowl/internal/boundedio"
+ )
+ 
+ // AI holds the optional semantic-assist settings. There is deliberately no embed
+--- base_e8/internal/cli/agentsmap.go	2026-12-10 03:30:23.113860831 -0500
++++ pa0/internal/paengine/internal/cli/agentsmap.go	2026-12-10 03:30:22.952134419 -0500
+@@ -8,8 +8,8 @@
+ 	"strconv"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/setup"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/setup"
+ )
+ 
+ // The Prowl map lives in its own marked region inside AGENTS.md, separate from
+--- base_e8/internal/cli/aisetup.go	2026-12-10 03:30:23.113711073 -0500
++++ pa0/internal/paengine/internal/cli/aisetup.go	2026-12-10 03:30:22.951999579 -0500
+@@ -10,9 +10,9 @@
+ 
+ 	"charm.land/huh/v2"
+ 
+-	"github.com/prowl/prowl/internal/assist"
+-	"github.com/prowl/prowl/internal/config"
+-	"github.com/prowl/prowl/internal/embed"
++	"github.com/neur0map/prowl/internal/assist"
++	"github.com/neur0map/prowl/internal/config"
++	"github.com/neur0map/prowl/internal/embed"
+ )
+ 
+ // selectTier asks the user to choose an AI model tier.
+--- base_e8/internal/cli/bench.go	2026-12-10 03:30:23.113614404 -0500
++++ pa0/internal/paengine/internal/cli/bench.go	2026-12-10 03:30:22.951875439 -0500
+@@ -9,7 +9,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	contextpacket "github.com/prowl/prowl/internal/context"
++	contextpacket "github.com/neur0map/prowl/internal/context"
+ )
+ 
+ // defaultBenchQuestions are generic "how/where does X work" questions that most
+--- base_e8/internal/cli/capabilities.go	2026-12-10 03:30:23.113510902 -0500
++++ pa0/internal/paengine/internal/cli/capabilities.go	2026-12-10 03:30:22.951744667 -0500
+@@ -10,8 +10,8 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/capability"
+-	"github.com/prowl/prowl/internal/embed"
++	"github.com/neur0map/prowl/internal/capability"
++	"github.com/neur0map/prowl/internal/embed"
+ )
+ 
+ func newCapabilitiesCmd() *cobra.Command {
+--- base_e8/internal/cli/changed.go	2026-12-10 03:30:23.113420495 -0500
++++ pa0/internal/paengine/internal/cli/changed.go	2026-12-10 03:30:22.951641516 -0500
+@@ -9,7 +9,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/query"
+ )
+ 
+ // ChangedResult maps a working set of git changes to the indexed files each one
+--- base_e8/internal/cli/context.go	2026-12-10 03:30:23.113224371 -0500
++++ pa0/internal/paengine/internal/cli/context.go	2026-12-10 03:30:22.951450662 -0500
+@@ -10,9 +10,9 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/application"
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/application"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ func newContextCmd() *cobra.Command {
+--- base_e8/internal/cli/docs.go	2026-12-10 03:30:23.113115930 -0500
++++ pa0/internal/paengine/internal/cli/docs.go	2026-12-10 03:30:22.951329117 -0500
+@@ -8,7 +8,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/docs"
++	"github.com/neur0map/prowl/internal/docs"
+ )
+ 
+ func newDocsCmd() *cobra.Command {
+--- base_e8/internal/cli/doctor.go	2026-12-10 03:30:23.113045921 -0500
++++ pa0/internal/paengine/internal/cli/doctor.go	2026-12-10 03:30:22.951148512 -0500
+@@ -11,10 +11,10 @@
+ 	"charm.land/lipgloss/v2"
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/application"
+-	"github.com/prowl/prowl/internal/config"
+-	"github.com/prowl/prowl/internal/doctor"
+-	"github.com/prowl/prowl/internal/setup"
++	"github.com/neur0map/prowl/internal/application"
++	"github.com/neur0map/prowl/internal/config"
++	"github.com/neur0map/prowl/internal/doctor"
++	"github.com/neur0map/prowl/internal/setup"
+ )
+ 
+ // cRedHex is the error accent (Catppuccin red); the shared palette in
+--- base_e8/internal/cli/doctor_formats.go	2026-12-10 03:30:23.112987222 -0500
++++ pa0/internal/paengine/internal/cli/doctor_formats.go	2026-12-10 03:30:22.951018581 -0500
+@@ -4,7 +4,7 @@
+ 	"encoding/json"
+ 	"os"
+ 
+-	"github.com/prowl/prowl/internal/doctor"
++	"github.com/neur0map/prowl/internal/doctor"
+ )
+ 
+ // sarifLevel maps a Prowl severity to a SARIF result level.
+--- base_e8/internal/cli/explore.go	2026-12-10 03:30:23.112759911 -0500
++++ pa0/internal/paengine/internal/cli/explore.go	2026-12-10 03:30:22.950932642 -0500
+@@ -7,10 +7,10 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/index"
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/store"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/index"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // newExploreCmd indexes a repository you do not own into an ephemeral scratch
+--- base_e8/internal/cli/format.go	2026-12-10 03:30:23.112643685 -0500
++++ pa0/internal/paengine/internal/cli/format.go	2026-12-10 03:30:22.950748120 -0500
+@@ -9,7 +9,7 @@
+ 	"sort"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/query"
+ 	"github.com/spf13/cobra"
+ 	toon "github.com/toon-format/toon-go"
+ )
+--- base_e8/internal/cli/freshness.go	2026-12-10 03:30:23.112533731 -0500
++++ pa0/internal/paengine/internal/cli/freshness.go	2026-12-10 03:30:22.950632556 -0500
+@@ -6,7 +6,7 @@
+ 	"sync"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/index"
++	"github.com/neur0map/prowl/internal/index"
+ )
+ 
+ // freshness keeps the index current for MCP clients without a separate daemon or
+--- base_e8/internal/cli/graph.go	2026-12-10 03:30:23.112369186 -0500
++++ pa0/internal/paengine/internal/cli/graph.go	2026-12-10 03:30:22.950500732 -0500
+@@ -10,7 +10,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/store"
+ )
+ 
+ // maxGraphNodes caps how many files the interactive graph draws so a very large
+--- base_e8/internal/cli/history.go	2026-12-10 03:30:23.112219289 -0500
++++ pa0/internal/paengine/internal/cli/history.go	2026-12-10 03:30:22.950300430 -0500
+@@ -5,7 +5,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/query"
+ )
+ 
+ // newHistoryCmd reports the commits that touched a symbol -- the "why is this
+--- base_e8/internal/cli/init.go	2026-12-10 03:30:23.112112100 -0500
++++ pa0/internal/paengine/internal/cli/init.go	2026-12-10 03:30:22.949972022 -0500
+@@ -14,15 +14,15 @@
+ 	"charm.land/huh/v2"
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/application"
+-	"github.com/prowl/prowl/internal/assist"
+-	"github.com/prowl/prowl/internal/config"
+-	"github.com/prowl/prowl/internal/doctor"
+-	"github.com/prowl/prowl/internal/index"
+-	"github.com/prowl/prowl/internal/parse"
+-	"github.com/prowl/prowl/internal/setup"
+-	"github.com/prowl/prowl/internal/store"
+-	"github.com/prowl/prowl/internal/workspace"
++	"github.com/neur0map/prowl/internal/application"
++	"github.com/neur0map/prowl/internal/assist"
++	"github.com/neur0map/prowl/internal/config"
++	"github.com/neur0map/prowl/internal/doctor"
++	"github.com/neur0map/prowl/internal/index"
++	"github.com/neur0map/prowl/internal/parse"
++	"github.com/neur0map/prowl/internal/setup"
++	"github.com/neur0map/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/workspace"
+ )
+ 
+ // InitOptions controls a non-interactive init.
+--- base_e8/internal/cli/inject.go	2026-12-10 03:30:23.111982610 -0500
++++ pa0/internal/paengine/internal/cli/inject.go	2026-12-10 03:30:22.949853362 -0500
+@@ -1,6 +1,6 @@
+ package cli
+ 
+-import "github.com/prowl/prowl/internal/setup"
++import "github.com/neur0map/prowl/internal/setup"
+ 
+ // Inject writes MCP server configs and AGENTS.md through the setup domain.
+ func Inject(root string) error {
+--- base_e8/internal/cli/inject_editor.go	2026-12-10 03:30:23.111941734 -0500
++++ pa0/internal/paengine/internal/cli/inject_editor.go	2026-12-10 03:30:22.949810202 -0500
+@@ -1,6 +1,6 @@
+ package cli
+ 
+-import "github.com/prowl/prowl/internal/setup"
++import "github.com/neur0map/prowl/internal/setup"
+ 
+ // InjectEditor writes editor integration through the setup domain.
+ func InjectEditor(root string) error {
+--- base_e8/internal/cli/knowledge.go	2026-12-10 03:30:23.111798328 -0500
++++ pa0/internal/paengine/internal/cli/knowledge.go	2026-12-10 03:30:22.949559046 -0500
+@@ -14,11 +14,11 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/knowledge"
+-	"github.com/prowl/prowl/internal/knowledge/okfv01"
+-	"github.com/prowl/prowl/internal/parse/extract"
+-	"github.com/prowl/prowl/internal/store"
+-	"github.com/prowl/prowl/internal/workspace"
++	"github.com/neur0map/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/knowledge/okfv01"
++	"github.com/neur0map/prowl/internal/parse/extract"
++	"github.com/neur0map/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/workspace"
+ )
+ 
+ type knowledgeSummary struct {
+--- base_e8/internal/cli/lsp.go	2026-12-10 03:30:23.111502751 -0500
++++ pa0/internal/paengine/internal/cli/lsp.go	2026-12-10 03:30:22.949416592 -0500
+@@ -11,10 +11,10 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/application"
+-	"github.com/prowl/prowl/internal/config"
+-	"github.com/prowl/prowl/internal/index"
+-	lspserver "github.com/prowl/prowl/internal/lsp"
++	"github.com/neur0map/prowl/internal/application"
++	"github.com/neur0map/prowl/internal/config"
++	"github.com/neur0map/prowl/internal/index"
++	lspserver "github.com/neur0map/prowl/internal/lsp"
+ )
+ 
+ func openLSPProject(ctx context.Context) (*application.Project, error) {
+--- base_e8/internal/cli/ollama_service.go	2026-12-10 03:30:23.111315463 -0500
++++ pa0/internal/paengine/internal/cli/ollama_service.go	2026-12-10 03:30:22.949163844 -0500
+@@ -9,8 +9,8 @@
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/assist"
+-	"github.com/prowl/prowl/internal/workspace"
++	"github.com/neur0map/prowl/internal/assist"
++	"github.com/neur0map/prowl/internal/workspace"
+ )
+ 
+ // ollamaKeepAlive is how long a warmed model stays resident between queries:
+--- base_e8/internal/cli/query.go	2026-12-10 03:30:23.111092831 -0500
++++ pa0/internal/paengine/internal/cli/query.go	2026-12-10 03:30:22.948859309 -0500
+@@ -12,11 +12,11 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/application"
+-	"github.com/prowl/prowl/internal/index"
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/store"
+-	"github.com/prowl/prowl/internal/workspace"
++	"github.com/neur0map/prowl/internal/application"
++	"github.com/neur0map/prowl/internal/index"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/workspace"
+ )
+ 
+ // runQuery is the shared core behind every read-only query subcommand. It
+--- base_e8/internal/cli/restart.go	2026-12-10 03:30:23.110897819 -0500
++++ pa0/internal/paengine/internal/cli/restart.go	2026-12-10 03:30:22.948781205 -0500
+@@ -7,7 +7,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/application"
++	"github.com/neur0map/prowl/internal/application"
+ )
+ 
+ // newRestartCmd rebuilds the index from scratch and stops any running servers so
+--- base_e8/internal/cli/review.go	2026-12-10 03:30:23.110701936 -0500
++++ pa0/internal/paengine/internal/cli/review.go	2026-12-10 03:30:22.948482060 -0500
+@@ -11,9 +11,9 @@
+ 	"path/filepath"
+ 	"strings"
+ 
+-	"github.com/prowl/prowl/internal/application"
+-	"github.com/prowl/prowl/internal/boundedio"
+-	"github.com/prowl/prowl/internal/review"
++	"github.com/neur0map/prowl/internal/application"
++	"github.com/neur0map/prowl/internal/boundedio"
++	"github.com/neur0map/prowl/internal/review"
+ 	"github.com/spf13/cobra"
+ )
+ 
+--- base_e8/internal/cli/savings.go	2026-12-10 03:30:23.110471660 -0500
++++ pa0/internal/paengine/internal/cli/savings.go	2026-12-10 03:30:22.948414655 -0500
+@@ -4,9 +4,9 @@
+ 	"path/filepath"
+ 	"sort"
+ 
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/store"
+-	"github.com/prowl/prowl/internal/workspace"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/workspace"
+ )
+ 
+ // tokensDocURL points users at the reproducible measurement instructions.
+--- base_e8/internal/cli/serve.go	2026-12-10 03:30:23.110414073 -0500
++++ pa0/internal/paengine/internal/cli/serve.go	2026-12-10 03:30:22.948298991 -0500
+@@ -10,12 +10,12 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/application"
+-	"github.com/prowl/prowl/internal/assist"
+-	"github.com/prowl/prowl/internal/config"
+-	"github.com/prowl/prowl/internal/doctor"
+-	"github.com/prowl/prowl/internal/embed"
+-	mcpserver "github.com/prowl/prowl/internal/mcp"
++	"github.com/neur0map/prowl/internal/application"
++	"github.com/neur0map/prowl/internal/assist"
++	"github.com/neur0map/prowl/internal/config"
++	"github.com/neur0map/prowl/internal/doctor"
++	"github.com/neur0map/prowl/internal/embed"
++	mcpserver "github.com/neur0map/prowl/internal/mcp"
+ )
+ 
+ // loadEmbedder loads the in-process, binary-bundled static embedder. It is a
+--- base_e8/internal/cli/setup.go	2026-12-10 03:30:23.110326891 -0500
++++ pa0/internal/paengine/internal/cli/setup.go	2026-12-10 03:30:22.948219293 -0500
+@@ -3,7 +3,7 @@
+ import (
+ 	"context"
+ 
+-	"github.com/prowl/prowl/internal/setup"
++	"github.com/neur0map/prowl/internal/setup"
+ )
+ 
+ const (
+--- base_e8/internal/cli/sketch.go	2026-12-10 03:30:23.110209634 -0500
++++ pa0/internal/paengine/internal/cli/sketch.go	2026-12-10 03:30:22.948125820 -0500
+@@ -8,7 +8,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/sketch"
++	"github.com/neur0map/prowl/internal/sketch"
+ )
+ 
+ // newSketchCmd renders a compact visual sketch of a UI component: its element
+--- base_e8/internal/cli/skills.go	2026-12-10 03:30:23.110053735 -0500
++++ pa0/internal/paengine/internal/cli/skills.go	2026-12-10 03:30:22.947779769 -0500
+@@ -30,11 +30,11 @@
+ 	"github.com/charmbracelet/x/term"
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/setup"
++	"github.com/neur0map/prowl/internal/setup"
+ )
+ 
+ // newSkillsCmd installs Prowl's agent-native skills under the user's own Claude,
+-// OMP, and Hermes configuration roots. It takes no positional arguments and has
++// OMP, Hermes, and Prowl configuration roots. It takes no positional arguments and has
+ // no subcommand. --clients selects which detected clients to target; --yes
+ // applies the reviewed plan without a prompt, which is the only way a
+ // non-interactive run (a pipe, a provisioning script) writes. version stamps the
+@@ -44,10 +44,11 @@
+ 	var clientsFlag string
+ 	cmd := &cobra.Command{
+ 		Use:   "skills",
+-		Short: "Install Prowl's agent-native skills into your Claude, OMP, and Hermes config",
++		Short: "Install Prowl's agent-native skills into your Claude, OMP, Hermes, and Prowl config",
+ 		Long: "Install Prowl's release-matched agent skills into your own Claude, OMP,\n" +
+-			"and Hermes configuration roots (~/.claude/skills/prowl, ~/.omp/agent, and\n" +
+-			"~/.hermes/skills/prowl). The command shows a full preview of every file it\n" +
++			"Hermes, and Prowl configuration roots (~/.claude/skills/prowl, ~/.omp/agent,\n" +
++			"~/.hermes/skills/prowl, and ~/.config/prowl/skills/prowl). The command\n" +
++			"shows a full preview of every file it\n" +
+ 			"would write and every destination it refuses to touch, then asks once\n" +
+ 			"before changing anything. Pass --yes to apply without prompting (the only\n" +
+ 			"way a piped or non-interactive run writes) and --clients to target a\n" +
+@@ -72,7 +73,7 @@
+ 		},
+ 	}
+ 	cmd.Flags().BoolVar(&assumeYes, "yes", false, "apply the plan without prompting (also writes in a non-interactive run)")
+-	cmd.Flags().StringVar(&clientsFlag, "clients", "", "comma-separated clients to target (claude,omp,hermes); default: detected")
++	cmd.Flags().StringVar(&clientsFlag, "clients", "", "comma-separated clients to target (claude,omp,hermes,prowl); default: detected")
+ 	return cmd
+ }
+ 
+@@ -190,6 +191,8 @@
+ 			fmt.Fprintln(out, "  - Reload OMP so it picks up the prowl agent skills.")
+ 		case setup.IntegrationHermes:
+ 			fmt.Fprintln(out, "  - Reload Hermes so it picks up the prowl agent skills.")
++		case setup.IntegrationProwl:
++			fmt.Fprintln(out, "  - Reload Prowl so it picks up the prowl agent skills.")
+ 		}
+ 	}
+ }
+--- base_e8/internal/cli/status.go	2026-12-10 03:30:23.109846701 -0500
++++ pa0/internal/paengine/internal/cli/status.go	2026-12-10 03:30:22.947614663 -0500
+@@ -10,10 +10,10 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/application"
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/selfupdate"
+-	"github.com/prowl/prowl/internal/workspace"
++	"github.com/neur0map/prowl/internal/application"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/selfupdate"
++	"github.com/neur0map/prowl/internal/workspace"
+ )
+ 
+ func newStatusCmd(version string) *cobra.Command {
+--- base_e8/internal/cli/statuscard.go	2026-12-10 03:30:23.109770159 -0500
++++ pa0/internal/paengine/internal/cli/statuscard.go	2026-12-10 03:30:22.947361483 -0500
+@@ -10,8 +10,8 @@
+ 
+ 	"charm.land/lipgloss/v2"
+ 
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/selfupdate"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/selfupdate"
+ )
+ 
+ // Card geometry. Content is laid out to exactly cardW columns so nothing wraps
+--- base_e8/internal/cli/update.go	2026-12-10 03:30:23.109676476 -0500
++++ pa0/internal/paengine/internal/cli/update.go	2026-12-10 03:30:22.947300991 -0500
+@@ -5,7 +5,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/selfupdate"
++	"github.com/neur0map/prowl/internal/selfupdate"
+ )
+ 
+ func newUpdateCmd(_ string, managedBy string) *cobra.Command {
+--- base_e8/internal/cli/version.go	2026-12-10 03:30:23.109635299 -0500
++++ pa0/internal/paengine/internal/cli/version.go	2026-12-10 03:30:22.947244637 -0500
+@@ -5,7 +5,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/selfupdate"
++	"github.com/neur0map/prowl/internal/selfupdate"
+ )
+ 
+ // newVersionCmd prints the running version and, when the daily cached check has
+--- base_e8/internal/cli/wip.go	2026-12-10 03:30:23.109590126 -0500
++++ pa0/internal/paengine/internal/cli/wip.go	2026-12-10 03:30:22.947169037 -0500
+@@ -6,7 +6,7 @@
+ 
+ 	"github.com/spf13/cobra"
+ 
+-	"github.com/prowl/prowl/internal/wip"
++	"github.com/neur0map/prowl/internal/wip"
+ )
+ 
+ // newWipCmd reports uncommitted work: the files touched since the last commit,
+--- base_e8/internal/application/project.go	2026-12-10 03:30:23.115248363 -0500
++++ pa0/internal/paengine/internal/application/project.go	2026-12-10 03:30:22.953574578 -0500
+@@ -13,17 +13,17 @@
+ 	"time"
+ 
+ 	"github.com/gofrs/flock"
+-	"github.com/prowl/prowl/internal/assist"
+-	"github.com/prowl/prowl/internal/capability"
+-	"github.com/prowl/prowl/internal/config"
+-	contextpacket "github.com/prowl/prowl/internal/context"
+-	"github.com/prowl/prowl/internal/index"
+-	"github.com/prowl/prowl/internal/knowledge"
+-	"github.com/prowl/prowl/internal/knowledge/okfv01"
+-	"github.com/prowl/prowl/internal/query"
+-	"github.com/prowl/prowl/internal/review"
+-	"github.com/prowl/prowl/internal/store"
+-	"github.com/prowl/prowl/internal/workspace"
++	"github.com/neur0map/prowl/internal/assist"
++	"github.com/neur0map/prowl/internal/capability"
++	"github.com/neur0map/prowl/internal/config"
++	contextpacket "github.com/neur0map/prowl/internal/context"
++	"github.com/neur0map/prowl/internal/index"
++	"github.com/neur0map/prowl/internal/knowledge"
++	"github.com/neur0map/prowl/internal/knowledge/okfv01"
++	"github.com/neur0map/prowl/internal/query"
++	"github.com/neur0map/prowl/internal/review"
++	"github.com/neur0map/prowl/internal/store"
++	"github.com/neur0map/prowl/internal/workspace"
+ )
+ 
+ // InferencerProvider resolves an optional project inferencer from configuration.
+--- base_e8/internal/agenteval/eval.go	2026-12-10 03:30:23.115567213 -0500
++++ pa0/internal/paengine/internal/agenteval/eval.go	2026-12-10 03:30:22.954297669 -0500
+@@ -16,7 +16,7 @@
+ 	"strings"
+ 	"time"
+ 
+-	"github.com/prowl/prowl/internal/agenttrial"
++	"github.com/neur0map/prowl/internal/agenttrial"
+ )
+ 
+ type Case struct {

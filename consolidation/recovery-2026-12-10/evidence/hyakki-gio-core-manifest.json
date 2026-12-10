@@ -1,0 +1,14 @@
+{
+  "label": "hyakki-gio-core",
+  "source": "/home/nero/Work/hyakki(GIO)/app/internal/core",
+  "comparison": null,
+  "note": "Excerpt: Broadcaster and Indexer contracts only.",
+  "skipped": [],
+  "files": [
+    {
+      "path": "core.go",
+      "sha256": "e98723c4c5c2005f6489554de2b8eb932bc0df71c6cacf63625a5347ec034579",
+      "bytes": 1789
+    }
+  ]
+}

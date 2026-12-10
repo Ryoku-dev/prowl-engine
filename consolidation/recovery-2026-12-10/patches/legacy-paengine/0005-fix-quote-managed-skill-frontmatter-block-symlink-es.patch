@@ -1,0 +1,25 @@
+From 685dc0e4ac31bc61345439933eb34c7eed4ad0de Mon Sep 17 00:00:00 2001
+From: Carlos <90535780+neur0map@users.noreply.github.com>
+Date: Sun, 13 Sep 2026 14:18:41 -0400
+Subject: [PATCH 5/9] fix: quote managed skill frontmatter, block symlink
+ escape, correct knowledge capability commands
+
+---
+ .../internal/capability/builtin/maintain-knowledge.yaml       | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/internal/paengine/internal/capability/builtin/maintain-knowledge.yaml b/internal/paengine/internal/capability/builtin/maintain-knowledge.yaml
+index 7d346e90..4273c415 100644
+--- a/internal/paengine/internal/capability/builtin/maintain-knowledge.yaml
++++ b/internal/paengine/internal/capability/builtin/maintain-knowledge.yaml
+@@ -11,5 +11,5 @@ prompts: [update-knowledge]
+ resources: [prowl://workspace/current/knowledge/index]
+ tools: [propose_knowledge_change, validate_knowledge]
+ commands:
+-  - prowl-agent knowledge validate
+-  - prowl-agent knowledge propose <file>
++  - prowl-agent knowledge lint
++  - prowl-agent knowledge propose --file <file>
+-- 
+2.56.1
+

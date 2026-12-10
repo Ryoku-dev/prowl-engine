@@ -1,0 +1,9 @@
+ D ryoku/rashin/cmd/rashin/mcp_code.go
+ M ryoku/rashin/internal/app/pages/index/collections.go
+ M ryoku/rashin/internal/app/pages/index/page.go
+ M ryoku/rashin/internal/daemon/indexscope.go
+?? ryoku/rashin/cmd/rashin/toolhost.go
+?? ryoku/rashin/internal/daemon/toolhost.go
+?? ryoku/rashin/internal/engine/tools/code/code.go
+?? ryoku/rashin/internal/engine/tools/code/code_test.go
+?? ryoku/rashin/internal/engine/tools/code/git.go

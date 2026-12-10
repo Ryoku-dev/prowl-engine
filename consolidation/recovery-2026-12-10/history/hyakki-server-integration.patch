@@ -1,0 +1,3728 @@
+commit a52854980be28884ea7ca52f6ffbebba387ac70c
+Author:     sim <sim@local>
+AuthorDate: Sun Nov 29 16:26:16 2026 -0500
+Commit:     sim <sim@local>
+CommitDate: Sun Nov 29 16:26:16 2026 -0500
+
+    feat(server): integrate native Prowl code intelligence
+
+diff --git a/apps/server/src/cli/code.ts b/apps/server/src/cli/code.ts
+new file mode 100644
+index 0000000000..bf9c2b8e76
+--- /dev/null
++++ b/apps/server/src/cli/code.ts
+@@ -0,0 +1,529 @@
++// @effect-diagnostics nodeBuiltinImport:off -- Nonblocking open keeps untrusted candidate files from blocking the CLI.
++import * as NodeFS from "node:fs";
++import * as NodeFSP from "node:fs/promises";
++
++import {
++  AuthFilesystemReadScope,
++  AuthFilesystemWriteScope,
++  CodeReferenceMaxOffset,
++  CodeCargoPackageFeatures,
++  CodeRustCfg,
++  ThreadId,
++  type CodeOperation,
++} from "@hyakki/contracts";
++import * as HostProcess from "@hyakki/shared/HostProcess";
++import * as NetService from "@hyakki/shared/Net";
++import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as Console from "effect/Console";
++import * as ByteSize from "effect/ByteSize";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import * as References from "effect/References";
++import * as Schema from "effect/Schema";
++import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
++
++import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
++import * as ServerConfig from "../config.ts";
++import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
++import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
++import * as RunningServer from "./runningServer.ts";
++import { REVIEW_GUIDE } from "./reviewGuide.ts";
++import { KNOWLEDGE_GUIDE } from "./knowledgeGuide.ts";
++import { sandboxCode } from "./sandboxCode.ts";
++import packageJson from "../../package.json" with { type: "json" };
++
++const decodeThreadId = Schema.decodeEffect(ThreadId);
++const encodeResult = Schema.encodeEffect(Schema.fromJsonString(Schema.Json));
++const decodeResult = Schema.decodeUnknownEffect(Schema.Json);
++const decodeCargoPackageFeatures = Schema.decodeEffect(
++  Schema.fromJsonString(CodeCargoPackageFeatures),
++);
++const decodeRustCfg = Schema.decodeEffect(Schema.fromJsonString(CodeRustCfg));
++const decodeReport = Schema.decodeEffect(Schema.fromJsonString(Schema.Json));
++
++export class CodeCommandError extends Schema.TaggedError<CodeCommandError>()("CodeCommandError", {
++  message: Schema.String,
++}) {}
++
++export const reviewResultIsComplete = (operation: string, result: unknown) =>
++  operation !== "review-check" ||
++  (typeof result === "object" &&
++    result !== null &&
++    !Array.isArray(result) &&
++    "status" in result &&
++    result.status === "complete");
++
++const readBoundedCodeFile = (path: string, limit: number, message: string) =>
++  Effect.tryPromise({
++    try: async () => {
++      const handle = await NodeFSP.open(
++        path,
++        NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
++      );
++      try {
++        const info = await handle.stat();
++        if (!info.isFile() || info.size > limit) throw new Error("invalid file");
++        const data = Buffer.alloc(limit + 1);
++        let length = 0;
++        while (length < data.length) {
++          const { bytesRead } = await handle.read(data, length, data.length - length, null);
++          if (bytesRead === 0) break;
++          length += bytesRead;
++        }
++        if (length > limit) throw new Error("invalid file");
++        return data.subarray(0, length).toString("utf8");
++      } finally {
++        await handle.close();
++      }
++    },
++    catch: () => new CodeCommandError({ message }),
++  });
++
++export const readKnowledgeCandidate = (path: string) =>
++  readBoundedCodeFile(path, 48 * 1024, "Candidate must be a regular file no larger than 48 KiB.");
++
++export const readReviewReport = (path: string) =>
++  readBoundedCodeFile(
++    path,
++    16 * 1024 * 1024,
++    "Review report must be a regular file no larger than 16 MiB.",
++  );
++
++const operation = (
++  name:
++    | CodeOperation
++    | "review-check"
++    | "review-cleanup"
++    | "knowledge-propose"
++    | "knowledge-decide",
++  description: string,
++) =>
++  Command.make(name, {
++    ...projectLocationFlags,
++    thread: Flag.String("thread").pipe(
++      Flag.withDescription("Thread ID; defaults to HYAKKI_THREAD_ID."),
++      Flag.optional,
++    ),
++    folder: Flag.String("folder").pipe(
++      Flag.withDescription("Tracked folder name or path; defaults to the project."),
++      Flag.optional,
++    ),
++    cursor: Flag.String("cursor").pipe(
++      Flag.withDescription(
++        "Reference cursor from the previous page, when available (references only).",
++      ),
++      Flag.optional,
++    ),
++    generation: Flag.String("generation").pipe(
++      Flag.withDescription("Reference generation from the previous page (references only)."),
++      Flag.optional,
++    ),
++    offset: Flag.String("offset").pipe(
++      Flag.withDescription("Reference result offset (references only)."),
++      Flag.optional,
++    ),
++    limit: Flag.String("limit").pipe(
++      Flag.withDescription("Maximum references per page, 1–200 (references only)."),
++      Flag.optional,
++    ),
++    cargoPackageFeatures: Flag.String("cargo-package-features").pipe(
++      Flag.withDescription(
++        "JSON object mapping project-relative Cargo.toml paths to resolved enabled feature arrays (references only).",
++      ),
++      Flag.optional,
++    ),
++    cargoFeatures: Flag.String("cargo-features").pipe(
++      Flag.withDescription(
++        "Resolved enabled Cargo features, comma-separated; use an empty value for none (references only).",
++      ),
++      Flag.optional,
++    ),
++    rustCfg: Flag.String("rust-cfg").pipe(
++      Flag.withDescription(
++        "JSON array containing the complete non-feature rustc cfg for the selected build (references only).",
++      ),
++      Flag.optional,
++    ),
++    report: Flag.String("report").pipe(
++      Flag.withDescription("Review report JSON file (for review-check)."),
++      Flag.optional,
++    ),
++    file: Flag.String("file").pipe(
++      Flag.withDescription("Candidate knowledge Markdown file."),
++      Flag.optional,
++    ),
++    target: Flag.String("target").pipe(
++      Flag.withDescription("Managed knowledge target path."),
++      Flag.optional,
++    ),
++    action: Flag.String("action").pipe(
++      Flag.withDescription("Proposal decision: accept or reject."),
++      Flag.optional,
++    ),
++    version: Flag.String("version").pipe(
++      Flag.withDescription("Reviewed proposal version."),
++      Flag.optional,
++    ),
++    idempotencyKey: Flag.String("idempotency-key").pipe(
++      Flag.withDescription("Unique key for this decision."),
++      Flag.optional,
++    ),
++    commit: Flag.String("commit").pipe(
++      Flag.withDescription("Commit to review (review-plan only)."),
++      Flag.optional,
++    ),
++    base: Flag.String("base").pipe(
++      Flag.withDescription("Base ref for a range review (review-plan only)."),
++      Flag.optional,
++    ),
++    head: Flag.String("head").pipe(
++      Flag.withDescription("Range head ref; defaults to HEAD."),
++      Flag.optional,
++    ),
++    query: Argument.String("query").pipe(Argument.optional),
++  }).pipe(
++    Command.withDescription(description),
++    Command.withHandler((flags) =>
++      Effect.gen(function* () {
++        const env = yield* HostProcess.Environment;
++        const capabilityFile = env.HYAKKI_PROWL_RUN_CAPABILITY_FILE;
++        const capability =
++          capabilityFile === undefined
++            ? undefined
++            : yield* FileSystem.FileSystem.pipe(
++                Effect.flatMap((fs) =>
++                  fs
++                    .stat(capabilityFile)
++                    .pipe(
++                      Effect.flatMap((info) =>
++                        info.type === "File" && info.size <= ByteSize.bytes(43)
++                          ? fs.readFileString(capabilityFile)
++                          : Effect.succeed(""),
++                      ),
++                    ),
++                ),
++                Effect.map((value) => (/^[A-Za-z0-9_-]{43}$/.test(value) ? value : undefined)),
++                Effect.orElseSucceed(() => undefined),
++              );
++        const id = Option.getOrUndefined(flags.thread) ?? env.HYAKKI_THREAD_ID;
++        if (!id?.trim())
++          return yield* new CodeCommandError({
++            message: "Pass --thread or run inside a Hyakki thread.",
++          });
++        const threadId = yield* decodeThreadId(id.trim());
++        const query = Option.getOrElse(flags.query, () => "");
++        const cursor = Option.getOrUndefined(flags.cursor);
++        const generation = Option.getOrUndefined(flags.generation);
++        const offsetText = Option.getOrUndefined(flags.offset);
++        const limitText = Option.getOrUndefined(flags.limit);
++        const cargoFeaturesText = Option.getOrUndefined(flags.cargoFeatures);
++        const cargoPackageFeaturesText = Option.getOrUndefined(flags.cargoPackageFeatures);
++        const rustCfgText = Option.getOrUndefined(flags.rustCfg);
++        const rustCfg = rustCfgText === undefined ? undefined : yield* decodeRustCfg(rustCfgText);
++        if (cargoFeaturesText !== undefined && cargoPackageFeaturesText !== undefined)
++          return yield* new CodeCommandError({
++            message: "Use either --cargo-features or --cargo-package-features.",
++          });
++        const cargoPackageFeatures =
++          cargoPackageFeaturesText === undefined
++            ? undefined
++            : yield* decodeCargoPackageFeatures(cargoPackageFeaturesText);
++        if (
++          (cursor !== undefined ||
++            generation !== undefined ||
++            offsetText !== undefined ||
++            limitText !== undefined ||
++            cargoFeaturesText !== undefined ||
++            cargoPackageFeaturesText !== undefined ||
++            rustCfgText !== undefined) &&
++          name !== "references"
++        )
++          return yield* new CodeCommandError({
++            message:
++              "--cursor, --generation, --offset, --limit, --cargo-features, --cargo-package-features and --rust-cfg are only supported by references.",
++          });
++        const offset = offsetText === undefined ? undefined : Number(offsetText);
++        const limit = limitText === undefined ? undefined : Number(limitText);
++        if (cursor !== undefined && (generation !== undefined || offsetText !== undefined))
++          return yield* new CodeCommandError({
++            message: "Use --cursor without --offset or --generation.",
++          });
++        if (
++          (offsetText !== undefined &&
++            (!/^\d+$/.test(offsetText) ||
++              !Number.isSafeInteger(offset) ||
++              offset! > CodeReferenceMaxOffset)) ||
++          (limitText !== undefined &&
++            (!/^\d+$/.test(limitText) ||
++              !Number.isSafeInteger(limit) ||
++              limit! < 1 ||
++              limit! > 200))
++        )
++          return yield* new CodeCommandError({
++            message: `--offset must be 0–${CodeReferenceMaxOffset} and --limit must be 1–200.`,
++          });
++        if ((offset ?? 0) > 0 && !generation?.trim())
++          return yield* new CodeCommandError({
++            message:
++              "Pass --generation from the previous references page, or restart at --offset 0.",
++          });
++        const commit = Option.getOrUndefined(flags.commit);
++        const base = Option.getOrUndefined(flags.base);
++        const head = Option.getOrUndefined(flags.head);
++        const review = commit || base || head ? { commit, base, head } : undefined;
++        if (review && (name !== "review-plan" || (commit && (base || head)) || (head && !base)))
++          return yield* new CodeCommandError({
++            message: "Use --commit or --base [--head] only with review-plan.",
++          });
++        let proposal: { target: string; candidate: string } | undefined;
++        let decision:
++          | { id: string; action: "accept" | "reject"; version: string; idempotencyKey: string }
++          | undefined;
++        if (name === "knowledge-propose") {
++          const file = Option.getOrUndefined(flags.file);
++          const target = Option.getOrUndefined(flags.target);
++          if (!file || !target)
++            return yield* new CodeCommandError({
++              message: "Pass --file and --target to propose knowledge.",
++            });
++          proposal = { target, candidate: yield* readKnowledgeCandidate(file) };
++        } else if (name === "knowledge-decide") {
++          const action = Option.getOrUndefined(flags.action);
++          const version = Option.getOrUndefined(flags.version);
++          const idempotencyKey = Option.getOrUndefined(flags.idempotencyKey);
++          if (
++            !query.trim() ||
++            (action !== "accept" && action !== "reject") ||
++            !version ||
++            !idempotencyKey
++          )
++            return yield* new CodeCommandError({
++              message:
++                "Pass a proposal ID, --action accept|reject, --version, and --idempotency-key.",
++            });
++          decision = { id: query, action, version, idempotencyKey };
++        }
++        let report: Schema.Json | undefined;
++        if (name === "review-check") {
++          const reportPath = Option.getOrUndefined(flags.report);
++          if (!reportPath)
++            return yield* new CodeCommandError({
++              message: "Pass --report with a review report JSON file.",
++            });
++          report = yield* decodeReport(yield* readReviewReport(reportPath));
++        } else if (Option.isSome(flags.report)) {
++          return yield* new CodeCommandError({
++            message: "--report is only supported by review-check.",
++          });
++        }
++        if (
++          name !== "overview" &&
++          name !== "changed" &&
++          name !== "wip" &&
++          name !== "doctor" &&
++          name !== "review-plan" &&
++          name !== "review-cleanup" &&
++          name !== "status" &&
++          name !== "knowledge-list" &&
++          name !== "knowledge-propose" &&
++          name !== "knowledge-lint" &&
++          name !== "knowledge-proposals" &&
++          name !== "folders" &&
++          !query.trim()
++        ) {
++          return yield* new CodeCommandError({
++            message: `Provide a query for hyakki code ${name}.`,
++          });
++        }
++        if (
++          env.CODEX_SANDBOX_NETWORK_DISABLED === "1" ||
++          env.HYAKKI_PROWL_SANDBOX_REQUIRED === "1"
++        ) {
++          const result = yield* Effect.tryPromise({
++            try: (signal) =>
++              sandboxCode(
++                {
++                  threadId,
++                  operation: name,
++                  query,
++                  folder: Option.getOrUndefined(flags.folder),
++                  reference_cursor: cursor,
++                  reference_generation: generation,
++                  reference_offset: offset,
++                  reference_limit: limit,
++                  cargo_package_features: cargoPackageFeatures,
++                  rust_cfg: rustCfg,
++                  proposal,
++                  decision,
++                  review,
++                  report,
++                  cargo_features:
++                    cargoFeaturesText === undefined
++                      ? undefined
++                      : cargoFeaturesText
++                          .split(",")
++                          .map((feature) => feature.trim())
++                          .filter(Boolean),
++                },
++                env,
++                signal,
++              ),
++            catch: (cause) =>
++              new CodeCommandError({
++                message:
++                  cause instanceof Error ? cause.message : "Sandboxed code intelligence failed.",
++              }),
++          });
++          yield* Console.log(yield* encodeResult(yield* decodeResult(result)));
++          if (!reviewResultIsComplete(name, result))
++            return yield* new CodeCommandError({
++              message: "Review validation did not complete; see the reported problems.",
++            });
++          return;
++        }
++        if (name === "review-cleanup")
++          return yield* new CodeCommandError({
++            message: "Sandbox review cleanup is available only inside a sandbox.",
++          });
++        const logLevel = yield* GlobalFlag.LogLevel;
++        const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: true });
++        const result = yield* Effect.gen(function* () {
++          const runtime = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
++          if (Option.isNone(runtime))
++            return yield* new CodeCommandError({
++              message: "Start Hyakki before using code intelligence.",
++            });
++          const client = yield* RunningServer.serverClient(
++            runtime.value.origin,
++            proposal || decision
++              ? [AuthFilesystemReadScope, AuthFilesystemWriteScope]
++              : [AuthFilesystemReadScope],
++          );
++          if (proposal)
++            return yield* client.code.knowledgePropose({
++              headers: {},
++              payload: { threadId, folder: Option.getOrUndefined(flags.folder), ...proposal },
++            });
++          if (decision)
++            return yield* client.code.knowledgeDecide({
++              headers: {},
++              payload: { threadId, folder: Option.getOrUndefined(flags.folder), ...decision },
++            });
++          if (name === "knowledge-propose" || name === "knowledge-decide")
++            return yield* new CodeCommandError({ message: "Knowledge request is incomplete." });
++          if (name === "review-check")
++            return yield* client.code.reviewCheck({
++              headers: {},
++              payload: {
++                threadId,
++                reviewId: query,
++                report: report!,
++                folder: Option.getOrUndefined(flags.folder),
++              },
++            });
++          return yield* client.code.query({
++            headers: capability === undefined ? {} : { "hyakki-prowl-run-token": capability },
++            payload: {
++              threadId,
++              operation: name,
++              query,
++              reference_cursor: cursor,
++              reference_generation: generation,
++              reference_offset: offset,
++              reference_limit: limit,
++              cargo_package_features: cargoPackageFeatures,
++              rust_cfg: rustCfg,
++              cargo_features:
++                cargoFeaturesText === undefined
++                  ? undefined
++                  : cargoFeaturesText
++                      .split(",")
++                      .map((feature) => feature.trim())
++                      .filter(Boolean),
++              folder: Option.getOrUndefined(flags.folder),
++              review,
++            },
++          });
++        }).pipe(
++          Effect.catchTags({
++            EnvironmentCodeRequestError: (error) =>
++              Effect.fail(new CodeCommandError({ message: error.detail })),
++          }),
++          Effect.scoped,
++          Effect.provide(
++            EnvironmentAuth.layerRuntime.pipe(
++              Layer.provide(ServerConfig.layer(config)),
++              Layer.provide(Layer.succeed(References.MinimumLogLevel, "Error")),
++            ),
++          ),
++        );
++        yield* Console.log(yield* encodeResult(result.result));
++        if (!reviewResultIsComplete(name, result.result))
++          return yield* new CodeCommandError({
++            message: "Review validation did not complete; see the reported problems.",
++          });
++      }),
++    ),
++  );
++
++export const codeCommand = Command.make("code").pipe(
++  Command.withDescription("Search and inspect code in a Hyakki thread's project."),
++  Command.withSubcommands([
++    operation("folders", "List folders available to this thread."),
++    operation("search", "Search code by meaning."),
++    operation("find", "Find a symbol."),
++    operation("definition", "Show a symbol definition."),
++    operation("references", "Find symbol references."),
++    operation("outline", "Show a file's structure."),
++    operation("callers", "Find files that depend on a file."),
++    operation("callees", "Find a file's dependencies."),
++    operation("impact", "Summarize a file's change impact."),
++    operation("changed", "Summarize the impact of current workspace changes."),
++    operation("wip", "Inspect uncommitted work, unfinished markers, and impact."),
++    operation("doctor", "Diagnose indexed project health."),
++    operation("entrypoints", "Find entrypoints that reach a file."),
++    operation("tests", "Find tests related to a file."),
++    operation("knowledge-list", "List accepted project knowledge."),
++    operation("knowledge-lint", "Check accepted knowledge and its source anchors."),
++    operation("knowledge-proposals", "List knowledge proposals."),
++    operation("knowledge-proposal-show", "Inspect a knowledge proposal's diff and version."),
++    operation("knowledge-propose", "Propose managed knowledge from a Markdown file."),
++    operation("knowledge-decide", "Accept or reject a reviewed knowledge proposal."),
++    operation("knowledge-show", "Read an accepted knowledge document."),
++    Command.make("knowledge-guide", {
++      ...projectLocationFlags,
++      thread: Flag.String("thread").pipe(Flag.optional),
++    }).pipe(
++      Command.withDescription("Read the durable knowledge workflow."),
++      Command.withHandler(() => Console.log(KNOWLEDGE_GUIDE)),
++    ),
++    operation("context", "Build a compact code context packet."),
++    Command.make("review-guide", {
++      ...projectLocationFlags,
++      thread: Flag.String("thread").pipe(Flag.optional),
++    }).pipe(
++      Command.withDescription("Read the structured workspace review workflow."),
++      Command.withHandler(() => Console.log(REVIEW_GUIDE)),
++    ),
++    operation("review-plan", "Plan a structured review of the current workspace changes."),
++    operation("review-unit", "Read one bounded review unit by review-id/unit-id."),
++    operation("review-check", "Validate a review report against its plan."),
++    operation("review-cleanup", "Clear this sandbox's temporary review state."),
++    operation("overview", "Show a repository overview."),
++    operation("status", "Show indexing status."),
++  ]),
++);
++
++export function runCodeCliFastPath() {
++  Command.run(Command.make("hyakki").pipe(Command.withSubcommands([codeCommand])), {
++    version: packageJson.version,
++  }).pipe(
++    Effect.scoped,
++    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer)),
++    NodeRuntime.runMain,
++  );
++}
+diff --git a/apps/server/src/prowl/ProwlBinary.test.ts b/apps/server/src/prowl/ProwlBinary.test.ts
+new file mode 100644
+index 0000000000..c898c8b779
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlBinary.test.ts
+@@ -0,0 +1,99 @@
++import * as HostProcess from "@hyakki/shared/HostProcess";
++import * as ServerConfig from "../config.ts";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import { assert, it } from "@effect/vitest";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Layer from "effect/Layer";
++
++import * as ProwlBinary from "./ProwlBinary.ts";
++
++it.effect("does not resolve an unrelated Prowl executable from PATH", () =>
++  Effect.gen(function* () {
++    const fs = yield* FileSystem.FileSystem;
++    const root = yield* fs.makeTempDirectoryScoped();
++    const service = yield* ProwlBinary.make([`${root}/bundled-engine`]);
++    const found = yield* Effect.flip(service.resolve);
++    assert.instanceOf(found, ProwlBinary.ProwlBinaryNotFound);
++  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
++);
++
++it.effect("uses only the dev runner worker and honors packaged bootstrap precedence", () =>
++  Effect.gen(function* () {
++    const fs = yield* FileSystem.FileSystem;
++    const config = yield* ServerConfig.ServerConfig;
++    const root = yield* fs.makeTempDirectoryScoped();
++    const dev = `${root}/dev-worker`;
++    const packaged = `${root}/packaged-worker`;
++    yield* fs.writeFileString(dev, "dev", { mode: 0o755 });
++    yield* fs.writeFileString(packaged, "packaged", { mode: 0o755 });
++    const executable = `${root}/hyakki`;
++    const bundled = `${root}/prowl-engine/hyakki-prowl-engine`;
++    yield* fs.makeDirectory(`${root}/prowl-engine`);
++    yield* fs.writeFileString(bundled, "bundled", { mode: 0o755 });
++    const resolve = (
++      prowlEnginePath: string | undefined,
++      devWorker: string,
++      isExecutable = false,
++    ) =>
++      Effect.gen(function* () {
++        const service = yield* ProwlBinary.ProwlBinary;
++        return yield* service.resolve;
++      }).pipe(
++        Effect.provide(ProwlBinary.layerLive),
++        Effect.provideService(ServerConfig.ServerConfig, { ...config, prowlEnginePath }),
++        Effect.provideService(HostProcess.Environment, { HYAKKI_DEV_PROWL_ENGINE_PATH: devWorker }),
++        Effect.provideService(HostProcess.Platform, "linux"),
++        Effect.provideService(HostProcess.IsExecutable, isExecutable),
++        Effect.provideService(HostProcess.ExecutablePath, executable),
++      );
++    assert.equal(yield* resolve(undefined, dev), dev);
++    assert.equal(yield* resolve(packaged, dev), packaged);
++    assert.equal(yield* resolve(undefined, dev, true), bundled);
++    const missing = yield* resolve(undefined, `${root}/missing`).pipe(Effect.flip);
++    assert.instanceOf(missing, ProwlBinary.ProwlBinaryNotFound);
++  }).pipe(
++    Effect.scoped,
++    Effect.provide(
++      ServerConfig.layerTest("/", { prefix: "prowl-config-" }).pipe(
++        Layer.provideMerge(NodeServices.layer),
++      ),
++    ),
++  ),
++);
++
++it.effect("does not silently discover a stale worker in a direct dev server's data directory", () =>
++  Effect.gen(function* () {
++    const fs = yield* FileSystem.FileSystem;
++    const config = yield* ServerConfig.ServerConfig;
++    const root = yield* fs.makeTempDirectoryScoped();
++    yield* fs.makeDirectory(`${root}/prowl-engine`);
++    yield* fs.writeFileString(`${root}/prowl-engine/hyakki-prowl-engine`, "stale", { mode: 0o755 });
++    const missing = yield* Effect.gen(function* () {
++      const service = yield* ProwlBinary.ProwlBinary;
++      return yield* service.resolve;
++    }).pipe(
++      Effect.provide(ProwlBinary.layerLive),
++      Effect.provideService(ServerConfig.ServerConfig, {
++        ...config,
++        baseDir: root,
++        devUrl: new URL("http://localhost:5733"),
++        prowlEnginePath: undefined,
++        resourceMonitorPath: undefined,
++      }),
++      Effect.provideService(HostProcess.Environment, {}),
++      Effect.provideService(HostProcess.Platform, "linux"),
++      Effect.provideService(HostProcess.IsExecutable, false),
++      Effect.flip,
++    );
++    assert.instanceOf(missing, ProwlBinary.ProwlBinaryNotFound);
++    assert.include(missing.message, "vp run dev");
++  }).pipe(
++    Effect.scoped,
++    Effect.provide(
++      ServerConfig.layerTest("/", { prefix: "prowl-config-" }).pipe(
++        Layer.provideMerge(NodeServices.layer),
++      ),
++    ),
++  ),
++);
+diff --git a/apps/server/src/prowl/ProwlBinary.ts b/apps/server/src/prowl/ProwlBinary.ts
+new file mode 100644
+index 0000000000..302a03627a
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlBinary.ts
+@@ -0,0 +1,80 @@
++import * as HostProcess from "@hyakki/shared/HostProcess";
++import * as Context from "effect/Context";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import * as Path from "effect/Path";
++import * as Schema from "effect/Schema";
++
++import * as ServerConfig from "../config.ts";
++
++export class ProwlBinaryNotFound extends Schema.TaggedError<ProwlBinaryNotFound>()(
++  "ProwlBinaryNotFound",
++  { development: Schema.optional(Schema.Boolean) },
++) {
++  override get message(): string {
++    return this.development
++      ? "The code intelligence engine is unavailable. Start the development server with `vp run dev`, or set HYAKKI_DEV_PROWL_ENGINE_PATH to a freshly built engine."
++      : "The bundled code intelligence engine is unavailable.";
++  }
++}
++
++export class ProwlBinary extends Context.Service<
++  ProwlBinary,
++  { readonly resolve: Effect.Effect<string, ProwlBinaryNotFound> }
++>()("hyakki/prowl/ProwlBinary") {}
++
++export const make = Effect.fn("ProwlBinary.make")(function* (
++  candidates: ReadonlyArray<string>,
++  development = false,
++) {
++  const fs = yield* FileSystem.FileSystem;
++  const platform = yield* HostProcess.Platform;
++  const resolve = Effect.gen(function* () {
++    for (const candidate of candidates) {
++      const stat = yield* fs.stat(candidate).pipe(Effect.option);
++      if (
++        Option.isSome(stat) &&
++        stat.value.type === "File" &&
++        (platform === "win32" || (stat.value.mode & 0o111) !== 0)
++      )
++        return candidate;
++    }
++    return yield* new ProwlBinaryNotFound({ development });
++  });
++  return ProwlBinary.of({ resolve });
++});
++
++const layer = (candidates: ReadonlyArray<string>, development = false) =>
++  Layer.effect(ProwlBinary, make(candidates, development));
++
++export const layerLive = Layer.unwrap(
++  Effect.gen(function* () {
++    const config = yield* ServerConfig.ServerConfig;
++    const path = yield* Path.Path;
++    const platform = yield* HostProcess.Platform;
++    const architecture = yield* HostProcess.Architecture;
++    const executable = yield* HostProcess.ExecutablePath;
++    const isExecutable = yield* HostProcess.IsExecutable;
++    const environment = yield* HostProcess.Environment;
++    const name = platform === "win32" ? "hyakki-prowl-engine.exe" : "hyakki-prowl-engine";
++    const platformKey = `${platform}-${architecture}`;
++    const devWorker = environment.HYAKKI_DEV_PROWL_ENGINE_PATH?.trim();
++    if (!isExecutable && config.prowlEnginePath === undefined && devWorker) {
++      return layer([devWorker], true);
++    }
++    const candidates = [
++      ...(config.prowlEnginePath === undefined ? [] : [config.prowlEnginePath]),
++      ...(config.resourceMonitorPath === undefined
++        ? []
++        : [
++            path.join(path.dirname(path.dirname(config.resourceMonitorPath)), "prowl-engine", name),
++          ]),
++      ...(isExecutable ? [path.join(path.dirname(executable), "prowl-engine", name)] : []),
++      path.resolve(import.meta.dirname, "prowl-engine", platformKey, name),
++      path.resolve(import.meta.dirname, "prowl-engine", name),
++    ];
++    return layer(candidates, !isExecutable && config.devUrl !== undefined);
++  }),
++);
+diff --git a/apps/server/src/prowl/ProwlEngine.test.ts b/apps/server/src/prowl/ProwlEngine.test.ts
+new file mode 100644
+index 0000000000..e8ae6c0ca8
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlEngine.test.ts
+@@ -0,0 +1,181 @@
++import { assert, it } from "@effect/vitest";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Digest from "effect/crypto/Digest";
++
++import * as ProwlEngine from "./ProwlEngine.ts";
++import * as ProwlWorker from "./ProwlWorker.ts";
++import * as ProwlBinary from "./ProwlBinary.ts";
++
++it.effect("reports how to start a missing development engine", () =>
++  Effect.gen(function* () {
++    const service = yield* ProwlEngine.make("/state").pipe(
++      Effect.provide(ProwlWorker.layer),
++      Effect.provideService(ProwlBinary.ProwlBinary, {
++        resolve: Effect.fail(new ProwlBinary.ProwlBinaryNotFound({ development: true })),
++      }),
++    );
++    const error = yield* Effect.flip(
++      service.query({ root: "/repo", operation: "find", query: "x" }),
++    );
++    assert.instanceOf(error, ProwlEngine.ProwlRequestError);
++    assert.include((error as ProwlEngine.ProwlRequestError).detail, "vp run dev");
++  }).pipe(Effect.scoped, Effect.provide(Layer.merge(Digest.layerWebCrypto, NodeServices.layer))),
++);
++
++it.effect("runs only the configured engine and uses separate state for each worktree", () =>
++  Effect.gen(function* () {
++    const requests: Array<{
++      state: string;
++      reference_offset?: number;
++      reference_limit?: number;
++      reference_generation?: string;
++      reference_cursor?: string;
++      cargo_features?: string[];
++      cargo_package_features?: Record<string, string[]>;
++      rust_cfg?: string[];
++    }> = [];
++    const worker = ProwlWorker.ProwlWorker.of({
++      request: (input) => {
++        const request = JSON.parse(input) as {
++          state: string;
++          reference_offset?: number;
++          reference_limit?: number;
++          reference_generation?: string;
++          reference_cursor?: string;
++          cargo_features?: string[];
++          cargo_package_features?: Record<string, string[]>;
++          rust_cfg?: string[];
++        };
++        requests.push(request);
++        return Effect.succeed(
++          JSON.stringify({
++            result: [{ name: "Lantern" }],
++            measurement: { queries: 1, answer_bytes: 10, baseline_bytes: 100 },
++          }),
++        );
++      },
++    });
++    const service = yield* ProwlEngine.make("/state").pipe(
++      Effect.provideService(ProwlWorker.ProwlWorker, worker),
++    );
++    const first = yield* service.query({ root: "/repo", operation: "find", query: "Lantern" });
++    yield* service.query({ root: "/repo-worktree", operation: "find", query: "Lantern" });
++    yield* service.query({
++      root: "/repo",
++      operation: "references",
++      query: "Lantern",
++      reference_offset: 40,
++      reference_limit: 20,
++      cargo_features: [],
++      reference_generation: "generation-1",
++    });
++    assert.equal(requests[2]?.reference_offset, 40);
++    assert.equal(requests[2]?.reference_limit, 20);
++    assert.equal(requests[2]?.reference_generation, "generation-1");
++    yield* service.query({
++      root: "/repo",
++      operation: "references",
++      query: "Lantern",
++      reference_cursor: "cursor-1",
++      reference_limit: 20,
++    });
++    assert.equal(requests[3]?.reference_cursor, "cursor-1");
++    yield* service.query({
++      root: "/repo",
++      operation: "references",
++      query: "Lantern",
++      cargo_package_features: { "lib/Cargo.toml": ["extra"] },
++      rust_cfg: ["unix", 'target_os="linux"'],
++    });
++    assert.deepEqual(requests[4]?.cargo_package_features, { "lib/Cargo.toml": ["extra"] });
++    assert.deepEqual(requests[4]?.rust_cfg, ["unix", 'target_os="linux"']);
++    assert.deepEqual(requests[2]?.cargo_features, []);
++    assert.deepEqual(first.result, [{ name: "Lantern" }]);
++    assert.equal(first.measurement.baseline_bytes, 100);
++    assert.notEqual(requests[0]?.state, requests[1]?.state);
++  }).pipe(Effect.provide(Layer.merge(Digest.layerWebCrypto, NodeServices.layer))),
++);
++
++it.effect("preserves actionable worker errors and hides unexpected internal details", () =>
++  Effect.gen(function* () {
++    let response = "invalid reference cursor";
++    const worker = ProwlWorker.ProwlWorker.of({
++      request: () => Effect.succeed(JSON.stringify({ error: response, measurement: {} })),
++    });
++    const service = yield* ProwlEngine.make("/state").pipe(
++      Effect.provideService(ProwlWorker.ProwlWorker, worker),
++    );
++    const known = yield* Effect.flip(
++      service.query({ root: "/repo", operation: "references", query: "x" }),
++    );
++    assert.instanceOf(known, ProwlEngine.ProwlRequestError);
++    assert.equal((known as ProwlEngine.ProwlRequestError).detail, response);
++    response = "a target and a candidate of at most 48 KiB are required";
++    const oversizedKnowledge = yield* Effect.flip(
++      service.query({ root: "/repo", operation: "knowledge-propose", query: "" }),
++    );
++    assert.instanceOf(oversizedKnowledge, ProwlEngine.ProwlRequestError);
++    assert.equal((oversizedKnowledge as ProwlEngine.ProwlRequestError).detail, response);
++    response = "managed proposal decision required";
++    const externalDecision = yield* Effect.flip(
++      service.query({ root: "/repo", operation: "knowledge-decide", query: "" }),
++    );
++    assert.instanceOf(externalDecision, ProwlEngine.ProwlRequestError);
++    assert.equal((externalDecision as ProwlEngine.ProwlRequestError).detail, response);
++    for (const conflict of [
++      "invalid proposal decision request",
++      "proposal version conflict",
++      "idempotency key conflict",
++      "proposal decision is in progress",
++    ]) {
++      response = conflict;
++      const decisionError = yield* Effect.flip(
++        service.query({ root: "/repo", operation: "knowledge-decide", query: "" }),
++      );
++      assert.instanceOf(decisionError, ProwlEngine.ProwlRequestError);
++      assert.equal((decisionError as ProwlEngine.ProwlRequestError).detail, conflict);
++    }
++    response = 'no symbol named "missing" (try prowl find)';
++    const missingSymbol = yield* Effect.flip(
++      service.query({ root: "/repo", operation: "definition", query: "missing" }),
++    );
++    assert.instanceOf(missingSymbol, ProwlEngine.ProwlRequestError);
++    assert.equal(
++      (missingSymbol as ProwlEngine.ProwlRequestError).detail,
++      "Symbol not found; try code find.",
++    );
++    response = "file not indexed: missing.ts";
++    const missingFile = yield* Effect.flip(
++      service.query({ root: "/repo", operation: "outline", query: "missing.ts" }),
++    );
++    assert.instanceOf(missingFile, ProwlEngine.ProwlRequestError);
++    assert.equal((missingFile as ProwlEngine.ProwlRequestError).detail, "File not indexed.");
++    response = "private internal path /secret";
++    const unknown = yield* Effect.flip(
++      service.query({ root: "/repo", operation: "find", query: "x" }),
++    );
++    assert.instanceOf(unknown, ProwlEngine.ProwlEngineError);
++  }).pipe(Effect.provide(Layer.merge(Digest.layerWebCrypto, NodeServices.layer))),
++);
++
++it.effect("reports incomplete indexing without exposing an inaccessible path", () =>
++  Effect.gen(function* () {
++    const worker = ProwlWorker.ProwlWorker.of({
++      request: () =>
++        Effect.succeed(JSON.stringify({ error: "access denied", error_code: "access_denied" })),
++    });
++    const service = yield* ProwlEngine.make("/state").pipe(
++      Effect.provideService(ProwlWorker.ProwlWorker, worker),
++    );
++    const error = yield* Effect.flip(
++      service.query({ root: "/repo", operation: "find", query: "x" }),
++    );
++    assert.instanceOf(error, ProwlEngine.ProwlRequestError);
++    assert.equal(
++      (error as ProwlEngine.ProwlRequestError).detail,
++      "Code intelligence could not read required files because access was denied. No results were returned.",
++    );
++  }).pipe(Effect.provide(Layer.merge(Digest.layerWebCrypto, NodeServices.layer))),
++);
+diff --git a/apps/server/src/prowl/ProwlEngine.ts b/apps/server/src/prowl/ProwlEngine.ts
+new file mode 100644
+index 0000000000..ea3246c3ae
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlEngine.ts
+@@ -0,0 +1,164 @@
++import * as Context from "effect/Context";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Path from "effect/Path";
++import * as Schema from "effect/Schema";
++import * as Digest from "effect/crypto/Digest";
++import * as Hex from "effect/encoding/Hex";
++import { NonNegativeInt, type CodeOperation } from "@hyakki/contracts";
++
++import * as ServerConfig from "../config.ts";
++import * as ProwlBinary from "./ProwlBinary.ts";
++import * as ProwlWorker from "./ProwlWorker.ts";
++
++const SuccessResponse = Schema.Struct({
++  result: Schema.Json,
++  measurement: Schema.Struct({
++    queries: NonNegativeInt,
++    answer_bytes: NonNegativeInt,
++    baseline_bytes: NonNegativeInt,
++  }),
++});
++const Response = Schema.Union([
++  SuccessResponse,
++  Schema.Struct({ error: Schema.String, error_code: Schema.optional(Schema.String) }),
++]);
++
++const actionableErrors = new Set([
++  "invalid reference cursor",
++  "invalid reference cursor phase",
++  "reference cursor is not valid for this query; restart at offset 0",
++  "reference continuation requires the generation returned by the previous page; restart at offset 0",
++  "reference cursor cannot be combined with offset or generation",
++  "cargo feature contexts cannot be combined",
++  "knowledge document not found",
++  "knowledge document is ambiguous; use its source-qualified ID",
++  "knowledge proposal not found",
++  "a target and a candidate of at most 48 KiB are required",
++  "managed proposal decision required",
++  "invalid proposal decision request",
++  "proposal version conflict",
++  "idempotency key conflict",
++  "proposal decision is in progress",
++  "review unit requires review-id/unit-id",
++  "review report must be between 1 byte and 16 MiB",
++  "review report must be a JSON object",
++  "review report must contain one JSON object",
++]);
++
++export class ProwlRequestError extends Schema.TaggedError<ProwlRequestError>()(
++  "ProwlRequestError",
++  { detail: Schema.String },
++) {}
++
++const isProwlRequestError = Schema.is(ProwlRequestError);
++const isBinaryNotFound = Schema.is(ProwlBinary.ProwlBinaryNotFound);
++const encodeRequest = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
++const decodeResponse = Schema.decodeEffect(Schema.fromJsonString(Response));
++
++export class ProwlEngineError extends Schema.TaggedError<ProwlEngineError>()("ProwlEngineError", {
++  cause: Schema.Defect(),
++}) {
++  override get message(): string {
++    return "The code intelligence engine could not complete the request.";
++  }
++}
++
++export class ProwlEngine extends Context.Service<
++  ProwlEngine,
++  {
++    readonly query: (input: {
++      readonly root: string;
++      readonly operation: CodeOperation | "review-check" | "knowledge-propose" | "knowledge-decide";
++      readonly query: string;
++      readonly reference_cursor?: string | undefined;
++      readonly reference_generation?: string | undefined;
++      readonly reference_offset?: number | undefined;
++      readonly reference_limit?: number | undefined;
++      readonly cargo_features?: readonly string[] | undefined;
++      readonly cargo_package_features?: Readonly<Record<string, readonly string[]>> | undefined;
++      readonly rust_cfg?: readonly string[] | undefined;
++      readonly review?:
++        | {
++            readonly commit?: string | undefined;
++            readonly base?: string | undefined;
++            readonly head?: string | undefined;
++          }
++        | undefined;
++      readonly report?: Schema.Json | undefined;
++      readonly proposal?: { readonly target: string; readonly candidate: string } | undefined;
++      readonly decision?:
++        | {
++            readonly id: string;
++            readonly action: "accept" | "reject";
++            readonly version: string;
++            readonly idempotency_key: string;
++          }
++        | undefined;
++    }) => Effect.Effect<typeof SuccessResponse.Type, ProwlEngineError | ProwlRequestError>;
++  }
++>()("hyakki/prowl/ProwlEngine") {}
++
++export const make = Effect.fn("ProwlEngine.make")(function* (stateRoot: string) {
++  const worker = yield* ProwlWorker.ProwlWorker;
++  const path = yield* Path.Path;
++  const digest = yield* Digest.Digest;
++  const query = Effect.fn("ProwlEngine.query")(
++    function* (input: Parameters<ProwlEngine["Service"]["query"]>[0]) {
++      const root = path.resolve(input.root);
++      const key = yield* digest
++        .digest(Digest.sha256, new TextEncoder().encode(root))
++        .pipe(Effect.map(Hex.encode));
++      const stdin = yield* encodeRequest({
++        ...input,
++        root,
++        state: path.join(stateRoot, key),
++      });
++      const maxResponseBytes =
++        input.operation === "review-plan"
++          ? 256 * 1024 * 1024
++          : input.operation === "review-unit"
++            ? 48 * 1024 * 1024
++            : input.operation === "wip" || input.operation === "doctor"
++              ? 16 * 1024 * 1024
++              : undefined;
++      const output = yield* worker.request(stdin, maxResponseBytes);
++      const response = yield* decodeResponse(output);
++      if ("error" in response) {
++        if (response.error_code === "access_denied")
++          return yield* new ProwlRequestError({
++            detail:
++              "Code intelligence could not read required files because access was denied. No results were returned.",
++          });
++        if (
++          input.operation === "definition" &&
++          (response.error.startsWith("no symbol named ") ||
++            /^no symbol with id -?\d+$/.test(response.error))
++        )
++          return yield* new ProwlRequestError({ detail: "Symbol not found; try code find." });
++        if (input.operation === "outline" && response.error.startsWith("file not indexed: "))
++          return yield* new ProwlRequestError({ detail: "File not indexed." });
++        if (actionableErrors.has(response.error))
++          return yield* new ProwlRequestError({ detail: response.error });
++        return yield* new ProwlEngineError({ cause: response.error });
++      }
++      return response;
++    },
++    Effect.mapError((cause) => {
++      if (isProwlRequestError(cause)) return cause;
++      if (isBinaryNotFound(cause)) return new ProwlRequestError({ detail: cause.message });
++      return new ProwlEngineError({ cause });
++    }),
++  );
++  return ProwlEngine.of({ query });
++});
++
++const layer = (stateRoot: string) => Layer.effect(ProwlEngine, make(stateRoot));
++
++export const layerLive = Layer.unwrap(
++  Effect.gen(function* () {
++    const config = yield* ServerConfig.ServerConfig;
++    const path = yield* Path.Path;
++    return layer(path.join(config.stateDir, "prowl"));
++  }),
++).pipe(Layer.provide(ProwlWorker.layer.pipe(Layer.provide(ProwlBinary.layerLive))));
+diff --git a/apps/server/src/prowl/ProwlEnvironment.ts b/apps/server/src/prowl/ProwlEnvironment.ts
+new file mode 100644
+index 0000000000..de192ecd30
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlEnvironment.ts
+@@ -0,0 +1,12 @@
++const prowlEnvironment = new Set([
++  "HYAKKI_PROWL_RUN_CAPABILITY_FILE",
++  "HYAKKI_PROWL_SANDBOX_WORKER",
++  "HYAKKI_PROWL_SANDBOX_REQUIRED",
++  "HYAKKI_PROWL_SANDBOX_WORKSPACE",
++  "HYAKKI_PROWL_SANDBOX_WORKSPACE_FILE",
++]);
++
++export const withoutProwlCapability = (environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
++  Object.fromEntries(
++    Object.entries(environment).filter(([key]) => !prowlEnvironment.has(key.toUpperCase())),
++  );
+diff --git a/apps/server/src/prowl/ProwlRunCapabilities.test.ts b/apps/server/src/prowl/ProwlRunCapabilities.test.ts
+new file mode 100644
+index 0000000000..294fa0eab9
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlRunCapabilities.test.ts
+@@ -0,0 +1,65 @@
++import { ProviderInstanceId, RunAttemptId, RunId, ThreadId } from "@hyakki/contracts";
++import { assert, it } from "@effect/vitest";
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as ProwlRunCapabilities from "./ProwlRunCapabilities.ts";
++
++it.effect("binds an unguessable capability to its issuing run and thread and revokes it", () =>
++  Effect.gen(function* () {
++    const capabilities = yield* ProwlRunCapabilities.ProwlRunCapabilities;
++    const identity = {
++      threadId: ThreadId.make("thread:one"),
++      runId: RunId.make("run:one"),
++      attemptId: RunAttemptId.make("attempt:one"),
++      providerInstanceId: ProviderInstanceId.make("pi"),
++      model: "model-one",
++    };
++    const token = yield* capabilities.issue(identity);
++    const second = yield* capabilities.issue(identity);
++    assert.notEqual(token, second);
++    assert.deepEqual(yield* capabilities.resolve(token, identity.threadId), identity);
++    assert.isUndefined(yield* capabilities.resolve(token, ThreadId.make("thread:other")));
++    assert.isUndefined(yield* capabilities.resolve("not-a-token", identity.threadId));
++    yield* capabilities.revoke(token);
++    assert.isUndefined(yield* capabilities.resolve(token, identity.threadId));
++    assert.deepEqual(yield* capabilities.resolve(second, identity.threadId), identity);
++  }).pipe(
++    Effect.provide(
++      ProwlRunCapabilities.layer.pipe(
++        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
++      ),
++    ),
++  ),
++);
++
++it.effect("isolates provider-only capabilities for different Codex threads", () =>
++  Effect.gen(function* () {
++    const capabilities = yield* ProwlRunCapabilities.ProwlRunCapabilities;
++    const first = {
++      threadId: ThreadId.make("thread:first"),
++      providerInstanceId: ProviderInstanceId.make("codex-a"),
++      providerKind: "codex" as const,
++    };
++    const second = {
++      threadId: ThreadId.make("thread:second"),
++      providerInstanceId: ProviderInstanceId.make("codex-b"),
++      providerKind: "codex" as const,
++    };
++    const a = yield* capabilities.issue(first);
++    const b = yield* capabilities.issue(second);
++    assert.deepEqual(yield* capabilities.resolve(a, first.threadId), first);
++    assert.isUndefined(yield* capabilities.resolve(a, second.threadId));
++    assert.deepEqual(yield* capabilities.resolve(b, second.threadId), second);
++    yield* capabilities.revoke(a);
++    assert.isUndefined(yield* capabilities.resolve(a, first.threadId));
++    assert.deepEqual(yield* capabilities.resolve(b, second.threadId), second);
++  }).pipe(
++    Effect.provide(
++      ProwlRunCapabilities.layer.pipe(
++        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
++      ),
++    ),
++  ),
++);
+diff --git a/apps/server/src/prowl/ProwlRunCapabilities.ts b/apps/server/src/prowl/ProwlRunCapabilities.ts
+new file mode 100644
+index 0000000000..8264e7067b
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlRunCapabilities.ts
+@@ -0,0 +1,69 @@
++import type { ProviderInstanceId, RunAttemptId, RunId, ThreadId } from "@hyakki/contracts";
++import * as Context from "effect/Context";
++import * as Digest from "effect/crypto/Digest";
++import * as SecureRandom from "effect/crypto/SecureRandom";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as SynchronizedRef from "effect/SynchronizedRef";
++
++export interface ProwlRunIdentity {
++  readonly threadId: ThreadId;
++  readonly runId?: RunId;
++  readonly attemptId?: RunAttemptId;
++  readonly providerInstanceId: ProviderInstanceId;
++  readonly providerKind?: "pi" | "codex" | "claude" | "muse";
++  readonly model?: string;
++}
++
++export class ProwlRunCapabilities extends Context.Service<
++  ProwlRunCapabilities,
++  {
++    readonly issue: (identity: ProwlRunIdentity) => Effect.Effect<string>;
++    readonly resolve: (
++      token: string,
++      threadId: ThreadId,
++    ) => Effect.Effect<ProwlRunIdentity | undefined>;
++    readonly revoke: (token: string) => Effect.Effect<void>;
++  }
++>()("hyakki/prowl/ProwlRunCapabilities") {}
++
++export const layer = Layer.effect(
++  ProwlRunCapabilities,
++  Effect.gen(function* () {
++    const random = yield* SecureRandom.SecureRandom;
++    const digest = yield* Digest.Digest;
++    const records = yield* SynchronizedRef.make(new Map<string, ProwlRunIdentity>());
++    const hash = (token: string) =>
++      digest.digest(Digest.sha256, new TextEncoder().encode(token)).pipe(
++        Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
++        Effect.orDie,
++      );
++    return ProwlRunCapabilities.of({
++      issue: Effect.fn("ProwlRunCapabilities.issue")(function* (identity) {
++        const token = yield* random.randomBytes(32).pipe(
++          Effect.map((bytes) => Buffer.from(bytes).toString("base64url")),
++          Effect.orDie,
++        );
++        const key = yield* hash(token);
++        yield* SynchronizedRef.update(records, (previous) => new Map(previous).set(key, identity));
++        return token;
++      }),
++      resolve: Effect.fn("ProwlRunCapabilities.resolve")(function* (token, threadId) {
++        if (token.length !== 43) return undefined;
++        const key = yield* hash(token);
++        const identity = (yield* SynchronizedRef.get(records)).get(key);
++        return identity?.threadId === threadId ? identity : undefined;
++      }),
++      revoke: Effect.fn("ProwlRunCapabilities.revoke")(function* (token) {
++        const key = yield* hash(token);
++        yield* SynchronizedRef.update(records, (previous) => {
++          const next = new Map(previous);
++          next.delete(key);
++          return next;
++        });
++      }),
++    });
++  }),
++);
++
++export const provideShared = Layer.provideMerge(layer);
+diff --git a/apps/server/src/prowl/ProwlSavings.test.ts b/apps/server/src/prowl/ProwlSavings.test.ts
+new file mode 100644
+index 0000000000..d9c05e081c
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlSavings.test.ts
+@@ -0,0 +1,189 @@
++import { assert, it } from "@effect/vitest";
++import { ThreadId, RunId, RunAttemptId, ProviderInstanceId } from "@hyakki/contracts";
++import * as SqlClient from "effect/sql/SqlClient";
++import * as NodeSqliteClient from "@hyakki/shared/nodeSqliteClient";
++import * as Effect from "effect/Effect";
++import * as Exit from "effect/Exit";
++import * as Layer from "effect/Layer";
++import * as TestClock from "effect/testing/TestClock";
++
++import createTable from "./legacy-migrations/121_ProwlSavings.ts";
++import addAttribution from "./legacy-migrations/123_ProwlSavingsAttribution.ts";
++import addProvider from "./legacy-migrations/124_ProwlSavingsProvider.ts";
++import { runMigrations } from "../persistence/Migrations.ts";
++import * as ProwlSavings from "./ProwlSavings.ts";
++
++it.effect("records nonnegative whole-file savings and selects only the requested time window", () =>
++  Effect.gen(function* () {
++    yield* createTable;
++    yield* addAttribution;
++    yield* addProvider;
++    const savings = yield* ProwlSavings.ProwlSavings;
++    yield* TestClock.setTime(1_000);
++    yield* savings.record({ baseline_bytes: 100, answer_bytes: 20 });
++    yield* savings.record({ baseline_bytes: 5, answer_bytes: 30 });
++    yield* TestClock.setTime(2_000);
++    yield* savings.record({ baseline_bytes: 40, answer_bytes: 20 });
++    assert.deepEqual(yield* savings.read(0, 2_000), [
++      { timestampMs: 1_000, estimatedTokens: 14, provider: null, model: null },
++    ]);
++    assert.deepEqual(yield* savings.read(2_000, 3_000), [
++      { timestampMs: 2_000, estimatedTokens: 3, provider: null, model: null },
++    ]);
++  }).pipe(
++    Effect.provide(
++      ProwlSavings.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
++    ),
++  ),
++);
++
++it.effect("preserves older estimates and records only verified attribution", () =>
++  Effect.gen(function* () {
++    const sql = yield* SqlClient.SqlClient;
++    yield* createTable;
++    yield* sql`INSERT INTO prowl_savings (occurred_at_ms, estimated_tokens) VALUES (1, 4)`;
++    yield* addAttribution;
++    yield* addProvider;
++    const savings = yield* ProwlSavings.ProwlSavings;
++    yield* TestClock.setTime(2);
++    yield* savings.record(
++      { baseline_bytes: 100, answer_bytes: 20 },
++      {
++        threadId: ThreadId.make("thread:one"),
++        runId: RunId.make("run:one"),
++        attemptId: RunAttemptId.make("attempt:one"),
++        providerInstanceId: ProviderInstanceId.make("pi"),
++        providerKind: "pi",
++        model: "provider/model",
++      },
++    );
++    yield* TestClock.setTime(3);
++    yield* savings.record(
++      { baseline_bytes: 100, answer_bytes: 20 },
++      {
++        threadId: ThreadId.make("thread:codex"),
++        providerInstanceId: ProviderInstanceId.make("custom-codex"),
++        providerKind: "codex",
++      },
++    );
++    yield* TestClock.setTime(4);
++    yield* savings.record(
++      { baseline_bytes: 100, answer_bytes: 20 },
++      {
++        threadId: ThreadId.make("thread:muse"),
++        providerInstanceId: ProviderInstanceId.make("custom-muse"),
++        providerKind: "muse",
++      },
++    );
++    const rows = yield* sql<{
++      readonly run: string | null;
++      readonly provider: string | null;
++      readonly model: string | null;
++      readonly kind: string | null;
++    }>`SELECT run_id AS run, provider_instance_id AS provider, model, provider_kind AS kind FROM prowl_savings ORDER BY occurred_at_ms`;
++    assert.deepEqual(rows, [
++      { run: null, provider: null, model: null, kind: null },
++      { run: "run:one", provider: "pi", model: "provider/model", kind: "pi" },
++      { run: null, provider: "custom-codex", model: null, kind: "codex" },
++      { run: null, provider: "custom-muse", model: null, kind: "muse" },
++    ]);
++    assert.deepEqual(yield* savings.read(0, 3), [
++      { timestampMs: 1, estimatedTokens: 4, provider: null, model: null },
++      { timestampMs: 2, estimatedTokens: 14, provider: "pi", model: "provider/model" },
++    ]);
++    assert.deepEqual(yield* savings.read(3, 4), [
++      { timestampMs: 3, estimatedTokens: 14, provider: "codex", model: null },
++    ]);
++    assert.deepEqual(yield* savings.read(4, 5), [
++      { timestampMs: 4, estimatedTokens: 14, provider: "muse", model: null },
++    ]);
++  }).pipe(
++    Effect.provide(
++      ProwlSavings.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
++    ),
++  ),
++);
++
++it.effect("creates the savings schema without advancing the application migration ledger", () =>
++  Effect.gen(function* () {
++    const sql = yield* SqlClient.SqlClient;
++    const savings = yield* ProwlSavings.ProwlSavings;
++    yield* savings.record({ baseline_bytes: 100, answer_bytes: 20 });
++    assert.lengthOf(yield* savings.read(0, Number.MAX_SAFE_INTEGER), 1);
++    const ledger =
++      yield* sql`SELECT name FROM sqlite_master WHERE type='table' AND name='effect_sql_migrations'`;
++    assert.lengthOf(ledger, 0);
++  }).pipe(
++    Effect.provide(
++      ProwlSavings.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
++    ),
++  ),
++);
++
++it.effect("retries schema initialization after a transient database error", () =>
++  Effect.gen(function* () {
++    const sql = yield* SqlClient.SqlClient;
++    const savings = yield* ProwlSavings.ProwlSavings;
++    yield* sql`CREATE VIEW prowl_savings AS SELECT 1 AS incompatible`;
++    assert.isTrue(Exit.isFailure(yield* Effect.exit(savings.read(0, 10))));
++    yield* sql`DROP VIEW prowl_savings`;
++    yield* savings.record({ baseline_bytes: 100, answer_bytes: 20 });
++    assert.lengthOf(yield* savings.read(0, Number.MAX_SAFE_INTEGER), 1);
++  }).pipe(
++    Effect.provide(
++      ProwlSavings.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
++    ),
++  ),
++);
++
++it.effect("preserves savings rows and a 120 through 124 ledger", () =>
++  Effect.gen(function* () {
++    const sql = yield* SqlClient.SqlClient;
++    yield* runMigrations();
++    yield* sql`INSERT OR IGNORE INTO effect_sql_migrations (migration_id, name) VALUES (120, 'YokaiMemories'), (122, 'WorkflowStepThreadIndex')`;
++    yield* sql`INSERT INTO effect_sql_migrations (migration_id, name) VALUES (121, 'ProwlSavings'), (123, 'ProwlSavingsAttribution'), (124, 'ProwlSavingsProvider')`;
++    const legacy =
++      yield* sql`SELECT migration_id, name FROM effect_sql_migrations WHERE migration_id BETWEEN 120 AND 124 ORDER BY migration_id`;
++    assert.deepEqual(legacy, [
++      { migration_id: 120, name: "YokaiMemories" },
++      { migration_id: 121, name: "ProwlSavings" },
++      { migration_id: 122, name: "WorkflowStepThreadIndex" },
++      { migration_id: 123, name: "ProwlSavingsAttribution" },
++      { migration_id: 124, name: "ProwlSavingsProvider" },
++    ]);
++    yield* createTable;
++    yield* addAttribution;
++    yield* addProvider;
++    yield* sql`INSERT INTO prowl_savings (occurred_at_ms, estimated_tokens) VALUES (1, 4)`;
++    const before =
++      yield* sql`SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id`;
++    yield* runMigrations();
++    const savings = yield* ProwlSavings.ProwlSavings;
++    assert.deepEqual(yield* savings.read(0, 2), [
++      { timestampMs: 1, estimatedTokens: 4, provider: null, model: null },
++    ]);
++    const after =
++      yield* sql`SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id`;
++    assert.deepEqual(after, before);
++  }).pipe(
++    Effect.provide(
++      ProwlSavings.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
++    ),
++  ),
++);
++
++it.effect("upgrades a 121-era savings table without losing rows", () =>
++  Effect.gen(function* () {
++    const sql = yield* SqlClient.SqlClient;
++    yield* createTable;
++    yield* sql`INSERT INTO prowl_savings (occurred_at_ms, estimated_tokens) VALUES (1, 4)`;
++    const savings = yield* ProwlSavings.ProwlSavings;
++    assert.deepEqual(yield* savings.read(0, 2), [
++      { timestampMs: 1, estimatedTokens: 4, provider: null, model: null },
++    ]);
++  }).pipe(
++    Effect.provide(
++      ProwlSavings.layer.pipe(Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" }))),
++    ),
++  ),
++);
+diff --git a/apps/server/src/prowl/ProwlSavings.ts b/apps/server/src/prowl/ProwlSavings.ts
+new file mode 100644
+index 0000000000..f6076bb6b0
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlSavings.ts
+@@ -0,0 +1,113 @@
++import * as Clock from "effect/Clock";
++import * as Context from "effect/Context";
++import * as Duration from "effect/Duration";
++import * as Effect from "effect/Effect";
++import * as Exit from "effect/Exit";
++import * as Layer from "effect/Layer";
++import * as SqlClient from "effect/sql/SqlClient";
++
++import type { ProwlRunIdentity } from "./ProwlRunCapabilities.ts";
++
++import { PersistenceSqlError } from "../persistence/Errors.ts";
++
++export class ProwlSavings extends Context.Service<
++  ProwlSavings,
++  {
++    readonly record: (
++      measurement: {
++        readonly answer_bytes: number;
++        readonly baseline_bytes: number;
++      },
++      attribution?: ProwlRunIdentity,
++    ) => Effect.Effect<void, PersistenceSqlError>;
++    readonly read: (
++      startMs: number,
++      endMs: number,
++    ) => Effect.Effect<
++      ReadonlyArray<{
++        readonly timestampMs: number;
++        readonly estimatedTokens: number;
++        readonly provider?: "pi" | "codex" | "claude" | "muse" | null;
++        readonly model?: string | null;
++      }>,
++      PersistenceSqlError
++    >;
++  }
++>()("hyakki/prowl/ProwlSavings") {}
++
++export const layer = Layer.effect(
++  ProwlSavings,
++  Effect.gen(function* () {
++    const sql = yield* SqlClient.SqlClient;
++    const ensureSchema = yield* Effect.cachedWithTTL(
++      Effect.gen(function* () {
++        const existing = yield* sql<{ readonly name: string }>`PRAGMA table_info(prowl_savings)`;
++        const required = [
++          "occurred_at_ms",
++          "estimated_tokens",
++          "run_id",
++          "attempt_id",
++          "provider_instance_id",
++          "model",
++          "provider_kind",
++        ];
++        if (required.every((name) => existing.some((column) => column.name === name))) return;
++        yield* sql.withTransaction(
++          Effect.gen(function* () {
++            yield* sql`CREATE TABLE IF NOT EXISTS prowl_savings (occurred_at_ms INTEGER NOT NULL, estimated_tokens INTEGER NOT NULL CHECK (estimated_tokens > 0))`;
++            yield* sql`CREATE INDEX IF NOT EXISTS prowl_savings_time ON prowl_savings (occurred_at_ms)`;
++            const columns = yield* sql<{ readonly name: string }>`PRAGMA table_info(prowl_savings)`;
++            if (!columns.some((column) => column.name === "run_id"))
++              yield* sql`ALTER TABLE prowl_savings ADD COLUMN run_id TEXT`;
++            if (!columns.some((column) => column.name === "attempt_id"))
++              yield* sql`ALTER TABLE prowl_savings ADD COLUMN attempt_id TEXT`;
++            if (!columns.some((column) => column.name === "provider_instance_id"))
++              yield* sql`ALTER TABLE prowl_savings ADD COLUMN provider_instance_id TEXT`;
++            if (!columns.some((column) => column.name === "model"))
++              yield* sql`ALTER TABLE prowl_savings ADD COLUMN model TEXT`;
++            if (!columns.some((column) => column.name === "provider_kind"))
++              yield* sql`ALTER TABLE prowl_savings ADD COLUMN provider_kind TEXT`;
++          }),
++        );
++      }).pipe(
++        Effect.mapError(
++          (cause) => new PersistenceSqlError({ operation: "initializeProwlSavings", cause }),
++        ),
++      ),
++      (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
++    );
++    return ProwlSavings.of({
++      record: Effect.fn("ProwlSavings.record")(function* (measurement, attribution) {
++        // Match Prowl's 70% margin for partial file reads and tokenizer variation.
++        const estimatedTokens = Math.floor(
++          (Math.max(0, measurement.baseline_bytes - measurement.answer_bytes) * 0.7) / 4,
++        );
++        if (estimatedTokens === 0) return;
++        yield* ensureSchema;
++        const now = yield* Clock.currentTimeMillis;
++        yield* sql`INSERT INTO prowl_savings (occurred_at_ms, estimated_tokens, run_id, attempt_id, provider_instance_id, model, provider_kind) VALUES (${now}, ${estimatedTokens}, ${attribution?.runId ?? null}, ${attribution?.attemptId ?? null}, ${attribution?.providerInstanceId ?? null}, ${attribution?.model ?? null}, ${attribution?.providerKind ?? null})`.pipe(
++          Effect.mapError(
++            (cause) => new PersistenceSqlError({ operation: "recordProwlSavings", cause }),
++          ),
++        );
++      }),
++      read: Effect.fn("ProwlSavings.read")((startMs, endMs) =>
++        ensureSchema.pipe(
++          Effect.andThen(sql<{
++            readonly timestampMs: number;
++            readonly estimatedTokens: number;
++            readonly provider: "pi" | "codex" | "claude" | "muse" | null;
++            readonly model: string | null;
++          }>`
++        SELECT occurred_at_ms AS "timestampMs", estimated_tokens AS "estimatedTokens", provider_kind AS "provider", model
++        FROM prowl_savings WHERE occurred_at_ms >= ${startMs} AND occurred_at_ms < ${endMs}
++      `),
++
++          Effect.mapError(
++            (cause) => new PersistenceSqlError({ operation: "readProwlSavings", cause }),
++          ),
++        ),
++      ),
++    });
++  }),
++);
+diff --git a/apps/server/src/prowl/ProwlService.test.ts b/apps/server/src/prowl/ProwlService.test.ts
+new file mode 100644
+index 0000000000..6136362e33
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlService.test.ts
+@@ -0,0 +1,302 @@
++import { ProviderInstanceId, ThreadId } from "@hyakki/contracts";
++import { assert, it } from "@effect/vitest";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Schema from "effect/Schema";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++
++import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
++import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
++import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
++import * as ServerSettings from "../serverSettings.ts";
++import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
++import * as ProwlEngine from "./ProwlEngine.ts";
++import * as ProwlService from "./ProwlService.ts";
++import * as ProwlSavings from "./ProwlSavings.ts";
++import * as ProwlWorkspace from "./ProwlWorkspace.ts";
++
++const isProwlRequestError = Schema.is(ProwlEngine.ProwlRequestError);
++
++it.effect("searches the caller's worktree instead of the project root", () =>
++  Effect.gen(function* () {
++    const threadId = ThreadId.make("thread:prowl-test");
++    let root = "";
++    let features: readonly string[] | undefined;
++    let packageFeatures: Readonly<Record<string, readonly string[]>> | undefined;
++    let rustCfg: readonly string[] | undefined;
++    let folderReads = 0;
++    let projectDeletedAt: string | null = null;
++    let pagination: {
++      offset?: number | undefined;
++      limit?: number | undefined;
++      generation?: string | undefined;
++    } = {};
++    const saved: Array<{ readonly answer_bytes: number; readonly baseline_bytes: number }> = [];
++    const service = yield* ProwlService.make.pipe(
++      Effect.provide(
++        ProwlWorkspace.layer.pipe(
++          Layer.provideMerge(
++            Layer.mergeAll(
++              Layer.mock(ThreadManagement.ThreadManagementService)({
++                getThreadShell: () =>
++                  Effect.succeed({ ...liveThreadShell(threadId), worktreePath: "/repo-worktree" }),
++              }),
++              Layer.mock(ProjectStore.ProjectStoreV2)({
++                get: (id) =>
++                  Effect.succeedSome({
++                    projectId: id,
++                    title: "Project",
++                    workspaceRoot: "/repo",
++                    defaultModelSelection: null,
++                    defaultThreadEnvMode: null,
++                    hasCustomTitle: false,
++                    autoPull: false,
++                    faviconPath: null,
++                    projectIcon: null,
++                    scripts: [],
++                    trackedFolders: [],
++                    pinnedAt: null,
++                    archivedAt: null,
++                    createdAt: "2026-01-01T00:00:00.000Z",
++                    updatedAt: "2026-01-01T00:00:00.000Z",
++                    deletedAt: projectDeletedAt,
++                  }),
++              }),
++              Layer.mock(WorkspaceFolders.WorkspaceFolders)({
++                forThread: () =>
++                  Effect.sync(() => {
++                    folderReads += 1;
++                    return {
++                      folders: [
++                        { name: "library", path: "/library-worktree", isGitRepository: true },
++                      ],
++                      extraRoots: ["/library-worktree"],
++                    };
++                  }),
++              }),
++              NodeServices.layer,
++              ServerSettings.layerTest(),
++              Layer.succeed(ProwlEngine.ProwlEngine, {
++                query: (input) => {
++                  if (input.query === "bad-cursor")
++                    return Effect.fail(
++                      new ProwlEngine.ProwlRequestError({ detail: "invalid reference cursor" }),
++                    );
++                  root = input.root;
++                  features = input.cargo_features;
++                  packageFeatures = input.cargo_package_features;
++                  rustCfg = input.rust_cfg;
++                  pagination = {
++                    offset: input.reference_offset,
++                    limit: input.reference_limit,
++                    generation: input.reference_generation,
++                  };
++                  return Effect.succeed({
++                    result: [{ name: "Lantern" }],
++                    measurement: { queries: 1, answer_bytes: 10, baseline_bytes: 100 },
++                  });
++                },
++              }),
++              Layer.succeed(ProwlSavings.ProwlSavings, {
++                record: (measurement) =>
++                  Effect.sync(() => {
++                    saved.push(measurement);
++                  }),
++                read: () => Effect.succeed([]),
++              }),
++            ),
++          ),
++        ),
++      ),
++    );
++    const invalidCursor = yield* Effect.flip(
++      service.query({ threadId, operation: "references", query: "bad-cursor" }),
++    );
++    assert.instanceOf(invalidCursor, ProwlEngine.ProwlRequestError);
++    assert.equal(saved.length, 0);
++    const result = yield* service.query({ threadId, operation: "find", query: "Lantern" });
++    assert.equal(root, "/repo-worktree");
++    assert.deepEqual(result.result, [{ name: "Lantern" }]);
++    assert.equal(saved.length, 0);
++    yield* service.query({
++      threadId,
++      operation: "find",
++      query: "Lantern",
++      attribution: { threadId, providerInstanceId: ProviderInstanceId.make("pi") },
++    });
++    assert.equal(saved.length, 1);
++    assert.equal(folderReads, 0);
++    yield* service.query({
++      threadId,
++      operation: "references",
++      query: "Lantern",
++      reference_offset: 40,
++      reference_limit: 20,
++      reference_generation: "generation-1",
++      cargo_features: ["extra"],
++    });
++    assert.deepEqual(pagination, { offset: 40, limit: 20, generation: "generation-1" });
++    assert.deepEqual(features, ["extra"]);
++    yield* service.query({
++      threadId,
++      operation: "references",
++      query: "Lantern",
++      cargo_package_features: { "lib/Cargo.toml": ["extra"] },
++      rust_cfg: ["unix", 'target_os="linux"'],
++    });
++    assert.deepEqual(packageFeatures, { "lib/Cargo.toml": ["extra"] });
++    assert.deepEqual(rustCfg, ["unix", 'target_os="linux"']);
++    const conflictingFeatures = yield* Effect.flip(
++      service.query({
++        threadId,
++        operation: "references",
++        query: "Lantern",
++        cargo_features: [],
++        cargo_package_features: {},
++      }),
++    );
++    assert.instanceOf(conflictingFeatures, ProwlEngine.ProwlRequestError);
++    if (!isProwlRequestError(conflictingFeatures)) throw conflictingFeatures;
++    assert.equal(conflictingFeatures.detail, "Cargo feature contexts cannot be combined");
++    const missingGeneration = yield* Effect.flip(
++      service.query({ threadId, operation: "references", query: "Lantern", reference_offset: 40 }),
++    );
++    assert.instanceOf(missingGeneration, ProwlEngine.ProwlRequestError);
++    if (!isProwlRequestError(missingGeneration)) throw missingGeneration;
++    assert.equal(
++      missingGeneration.detail,
++      "reference continuation requires the generation returned by the previous page; restart at offset 0",
++    );
++    const folders = yield* service.query({ threadId, operation: "folders", query: "" });
++    assert.deepEqual(folders.result, [
++      { name: "project", path: "/repo-worktree" },
++      { name: "library", path: "/library-worktree" },
++    ]);
++    yield* service.query({ threadId, operation: "find", query: "Lantern", folder: "library" });
++    assert.equal(root, "/library-worktree");
++    const invalid = yield* Effect.flip(
++      service.query({ threadId, operation: "find", query: "Lantern", folder: "/untracked" }),
++    );
++    assert.instanceOf(invalid, ProwlEngine.ProwlRequestError);
++    if (!isProwlRequestError(invalid)) throw invalid;
++    assert.equal(
++      invalid.detail,
++      "folder unavailable or ambiguous; use code folders to list available folders",
++    );
++    assert.equal(saved.length, 1);
++    const attribution = { threadId, providerInstanceId: ProviderInstanceId.make("pi") };
++    yield* service.query({ threadId, operation: "status", query: "", attribution });
++    assert.equal(saved.length, 1);
++    yield* service.query({ threadId, operation: "knowledge-lint", query: "", attribution });
++    assert.equal(saved.length, 1);
++    projectDeletedAt = "2026-01-02T00:00:00.000Z";
++    const deleted = yield* Effect.flip(
++      service.query({ threadId, operation: "find", query: "Lantern" }),
++    );
++    assert.instanceOf(deleted, ProwlService.ProwlServiceError);
++    assert.equal(saved.length, 1);
++  }),
++);
++
++it.effect("honors Yokai folder restrictions, including ambiguous ownership", () =>
++  Effect.gen(function* () {
++    const threadId = ThreadId.make("thread:folder-policy");
++    const folders = [
++      { name: "allowed", path: "/allowed", isGitRepository: true },
++      { name: "denied", path: "/denied", isGitRepository: true },
++    ];
++    const profile = {
++      id: "kappa",
++      name: "Kappa",
++      role: "",
++      description: "",
++      instructions: "",
++      projectId: liveThreadShell(threadId).projectId,
++      threadId,
++      modelSelection: null,
++      workspaceFolderPaths: ["/allowed"],
++    };
++    for (const [yokais, expectedPaths] of [
++      [[], ["/project", "/allowed", "/denied"]],
++      [[profile], ["/project", "/allowed"]],
++      [[{ ...profile, workspaceFolderPaths: [] }], ["/project"]],
++      [[profile, { ...profile, id: "tengu", name: "Tengu" }], ["/project"]],
++    ] as const) {
++      let queriedRoot = "";
++      const service = yield* ProwlService.make.pipe(
++        Effect.provide(
++          ProwlWorkspace.layer.pipe(
++            Layer.provideMerge(
++              Layer.mergeAll(
++                NodeServices.layer,
++                ServerSettings.layerTest({ yokais }),
++                Layer.mock(ThreadManagement.ThreadManagementService)({
++                  getThreadShell: () => Effect.succeed(liveThreadShell(threadId)),
++                }),
++                Layer.mock(ProjectStore.ProjectStoreV2)({
++                  get: (id) =>
++                    Effect.succeedSome({
++                      projectId: id,
++                      title: "Project",
++                      workspaceRoot: "/project",
++                      defaultModelSelection: null,
++                      defaultThreadEnvMode: null,
++                      hasCustomTitle: false,
++                      autoPull: false,
++                      faviconPath: null,
++                      projectIcon: null,
++                      scripts: [],
++                      trackedFolders: [],
++                      pinnedAt: null,
++                      archivedAt: null,
++                      createdAt: "2026-01-01T00:00:00.000Z",
++                      updatedAt: "2026-01-01T00:00:00.000Z",
++                      deletedAt: null,
++                    }),
++                }),
++                Layer.mock(WorkspaceFolders.WorkspaceFolders)({
++                  forThread: ({ allowedFolderPaths }) =>
++                    Effect.succeed({
++                      folders: folders.filter(
++                        (folder) =>
++                          allowedFolderPaths === undefined ||
++                          allowedFolderPaths.includes(folder.path),
++                      ),
++                      extraRoots: [],
++                    }),
++                }),
++                Layer.succeed(ProwlEngine.ProwlEngine, {
++                  query: (input) => {
++                    queriedRoot = input.root;
++                    return Effect.succeed({
++                      result: [],
++                      measurement: { queries: 1, answer_bytes: 1, baseline_bytes: 10 },
++                    });
++                  },
++                }),
++              ),
++            ),
++          ),
++        ),
++      );
++      const result = yield* service.query({ threadId, operation: "folders", query: "" });
++      assert.deepEqual(
++        (result.result as Array<{ path: string }>).map((entry) => entry.path),
++        [...expectedPaths],
++      );
++      const denied = service.query({
++        threadId,
++        operation: "find",
++        query: "value",
++        folder: "denied",
++      });
++      if ((expectedPaths as readonly string[]).includes("/denied")) {
++        yield* denied;
++        assert.equal(queriedRoot, "/denied");
++      } else {
++        assert.instanceOf(yield* Effect.flip(denied), ProwlEngine.ProwlRequestError);
++        assert.equal(queriedRoot, "");
++      }
++    }
++  }),
++);
+diff --git a/apps/server/src/prowl/ProwlService.ts b/apps/server/src/prowl/ProwlService.ts
+new file mode 100644
+index 0000000000..6d4879d898
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlService.ts
+@@ -0,0 +1,148 @@
++import type { ThreadId } from "@hyakki/contracts";
++import * as Context from "effect/Context";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import * as Path from "effect/Path";
++import * as Schema from "effect/Schema";
++
++import * as ProwlWorkspace from "./ProwlWorkspace.ts";
++import * as ProwlEngine from "./ProwlEngine.ts";
++import * as ProwlSavings from "./ProwlSavings.ts";
++import type { ProwlRunIdentity } from "./ProwlRunCapabilities.ts";
++
++const isProwlRequestError = Schema.is(ProwlEngine.ProwlRequestError);
++
++export class ProwlServiceError extends Schema.TaggedError<ProwlServiceError>()(
++  "ProwlServiceError",
++  {
++    cause: Schema.Defect(),
++  },
++) {
++  override get message(): string {
++    return "Code intelligence is unavailable for this thread.";
++  }
++}
++
++type EngineQuery = Parameters<ProwlEngine.ProwlEngine["Service"]["query"]>[0];
++type EngineResult = Effect.Success<ReturnType<ProwlEngine.ProwlEngine["Service"]["query"]>>;
++type Query = Omit<EngineQuery, "root"> & {
++  readonly threadId: ThreadId;
++  readonly attribution?: ProwlRunIdentity;
++  readonly folder?: string | undefined;
++};
++
++export class ProwlService extends Context.Service<
++  ProwlService,
++  {
++    readonly query: (
++      input: Query,
++    ) => Effect.Effect<EngineResult, ProwlServiceError | ProwlEngine.ProwlRequestError>;
++  }
++>()("hyakki/prowl/ProwlService") {}
++
++export const make = Effect.gen(function* () {
++  const workspace = yield* ProwlWorkspace.ProwlWorkspace;
++  const path = yield* Path.Path;
++  const engine = yield* ProwlEngine.ProwlEngine;
++  const savings = yield* Effect.serviceOption(ProwlSavings.ProwlSavings);
++  const query = Effect.fn("ProwlService.query")(function* (
++    input: Query,
++  ): Effect.fn.Return<EngineResult, ProwlServiceError | ProwlEngine.ProwlRequestError> {
++    if (
++      (input.reference_cursor !== undefined ||
++        input.reference_generation !== undefined ||
++        input.reference_offset !== undefined ||
++        input.reference_limit !== undefined ||
++        input.cargo_features !== undefined ||
++        input.cargo_package_features !== undefined ||
++        input.rust_cfg !== undefined) &&
++      input.operation !== "references"
++    )
++      return yield* new ProwlEngine.ProwlRequestError({
++        detail: "reference options are only available for references",
++      });
++    if (input.cargo_features !== undefined && input.cargo_package_features !== undefined)
++      return yield* new ProwlEngine.ProwlRequestError({
++        detail: "Cargo feature contexts cannot be combined",
++      });
++    if (
++      input.reference_cursor !== undefined &&
++      (input.reference_generation !== undefined || input.reference_offset !== undefined)
++    )
++      return yield* new ProwlEngine.ProwlRequestError({
++        detail: "reference cursor cannot be combined with offset or generation",
++      });
++    if ((input.reference_offset ?? 0) > 0 && !input.reference_generation?.trim())
++      return yield* new ProwlEngine.ProwlRequestError({
++        detail:
++          "reference continuation requires the generation returned by the previous page; restart at offset 0",
++      });
++    const { root, folders } = yield* workspace
++      .resolve({
++        threadId: input.threadId,
++        includeFolders: input.operation === "folders" || input.folder !== undefined,
++      })
++      .pipe(Effect.mapError((error) => new ProwlServiceError({ cause: error.cause })));
++    let selectedRoot = root;
++    if (input.operation === "folders" || input.folder !== undefined) {
++      if (input.operation === "folders") {
++        return {
++          result: folders,
++          measurement: { queries: 0, answer_bytes: 0, baseline_bytes: 0 },
++        };
++      }
++      const selector = input.folder!;
++      const matches = folders.filter(
++        (folder) =>
++          folder.name === selector ||
++          (path.isAbsolute(selector) && path.resolve(folder.path) === path.resolve(selector)),
++      );
++      if (matches.length !== 1)
++        return yield* new ProwlEngine.ProwlRequestError({
++          detail: "folder unavailable or ambiguous; use code folders to list available folders",
++        });
++      selectedRoot = matches[0]!.path;
++    }
++    const answer = yield* engine
++      .query({
++        root: selectedRoot,
++        operation: input.operation,
++        query: input.query,
++        reference_cursor: input.reference_cursor,
++        reference_generation: input.reference_generation,
++        reference_offset: input.reference_offset,
++        reference_limit: input.reference_limit,
++        cargo_features: input.cargo_features,
++        cargo_package_features: input.cargo_package_features,
++        rust_cfg: input.rust_cfg,
++        review: input.review,
++        report: input.report,
++        proposal: input.proposal,
++        decision: input.decision,
++      })
++      .pipe(
++        Effect.mapError((cause) =>
++          isProwlRequestError(cause) ? cause : new ProwlServiceError({ cause }),
++        ),
++      );
++    if (
++      Option.isSome(savings) &&
++      input.attribution !== undefined &&
++      input.operation !== "status" &&
++      !input.operation.startsWith("knowledge-")
++    ) {
++      yield* savings.value
++        .record(answer.measurement, input.attribution)
++        .pipe(
++          Effect.catch((cause) =>
++            Effect.logWarning("Could not record estimated code savings", { cause }),
++          ),
++        );
++    }
++    return answer;
++  });
++  return ProwlService.of({ query });
++});
++
++export const layer = Layer.effect(ProwlService, make).pipe(Layer.provide(ProwlWorkspace.layer));
+diff --git a/apps/server/src/prowl/ProwlWorker.test.ts b/apps/server/src/prowl/ProwlWorker.test.ts
+new file mode 100644
+index 0000000000..4e9dda228c
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlWorker.test.ts
+@@ -0,0 +1,308 @@
++// @effect-diagnostics nodeBuiltinImport:off - create an executable worker fixture.
++import * as NodeFS from "node:fs";
++import * as NodeFSP from "node:fs/promises";
++import * as NodeOS from "node:os";
++import * as NodePath from "node:path";
++import { assert, it } from "@effect/vitest";
++import * as HostProcess from "@hyakki/shared/HostProcess";
++import * as Effect from "effect/Effect";
++import * as Fiber from "effect/Fiber";
++
++import * as ProwlBinary from "./ProwlBinary.ts";
++import * as ProwlWorker from "./ProwlWorker.ts";
++
++it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++  "reuses a single bundled worker and serializes concurrent requests",
++  () =>
++    Effect.scoped(
++      Effect.gen(function* () {
++        const dir = yield* Effect.acquireRelease(
++          Effect.promise(() =>
++            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "hyakki-prowl-worker-")),
++          ),
++          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
++        );
++        const workerPath = NodePath.join(dir, "worker");
++        yield* Effect.promise(() =>
++          NodeFSP.writeFile(
++            workerPath,
++            `#!${process.execPath}\nconst readline = require('node:readline');\nlet count = 0;\nreadline.createInterface({ input: process.stdin }).on('line', line => { const input = JSON.parse(line); process.stdout.write(JSON.stringify({ pid: process.pid, count: ++count, input }) + '\\n'); });\n`,
++            { mode: 0o700 },
++          ),
++        );
++        const worker = yield* ProwlWorker.make.pipe(
++          Effect.provideService(ProwlBinary.ProwlBinary, { resolve: Effect.succeed(workerPath) }),
++        );
++        const result = yield* Effect.all(
++          [worker.request('{"value":1}'), worker.request('{"value":2}')],
++          {
++            concurrency: 2,
++          },
++        );
++        const first = JSON.parse(result[0]!) as {
++          pid: number;
++          count: number;
++          input: { value: number };
++        };
++        const second = JSON.parse(result[1]!) as typeof first;
++        assert.equal(first.pid, second.pid);
++        assert.deepEqual([first.count, second.count], [1, 2]);
++        assert.deepEqual([first.input.value, second.input.value], [1, 2]);
++      }),
++    ),
++);
++
++it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++  "starts a new worker after a child exits unexpectedly",
++  () =>
++    Effect.scoped(
++      Effect.gen(function* () {
++        const dir = yield* Effect.acquireRelease(
++          Effect.promise(() =>
++            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "hyakki-prowl-crash-")),
++          ),
++          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
++        );
++        const workerPath = NodePath.join(dir, "worker");
++        yield* Effect.promise(() =>
++          NodeFSP.writeFile(
++            workerPath,
++            `#!${process.execPath}\nconst readline=require('node:readline');\nreadline.createInterface({input:process.stdin}).on('line',line=>{if(JSON.parse(line).crash)process.exit(17);process.stdout.write('{"ok":true}\\n')});\n`,
++            { mode: 0o700 },
++          ),
++        );
++        const worker = yield* ProwlWorker.make.pipe(
++          Effect.provideService(ProwlBinary.ProwlBinary, { resolve: Effect.succeed(workerPath) }),
++        );
++        assert.instanceOf(
++          yield* worker.request('{"crash":true}').pipe(Effect.flip),
++          ProwlWorker.ProwlWorkerError,
++        );
++        assert.deepEqual(JSON.parse(yield* worker.request("{}")), { ok: true });
++      }),
++    ),
++);
++
++it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++  "bounds ordinary output while allowing explicitly bounded large review output",
++  () =>
++    Effect.scoped(
++      Effect.gen(function* () {
++        const dir = yield* Effect.acquireRelease(
++          Effect.promise(() =>
++            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "hyakki-prowl-large-")),
++          ),
++          (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
++        );
++        const workerPath = NodePath.join(dir, "worker");
++        yield* Effect.promise(() =>
++          NodeFSP.writeFile(
++            workerPath,
++            `#!${process.execPath}\nconst readline = require('node:readline');\nreadline.createInterface({input:process.stdin}).on('line', () => process.stdout.write(JSON.stringify({data:'x'.repeat(3*1024*1024)})+'\\n'));\n`,
++            { mode: 0o700 },
++          ),
++        );
++        const worker = yield* ProwlWorker.make.pipe(
++          Effect.provideService(ProwlBinary.ProwlBinary, { resolve: Effect.succeed(workerPath) }),
++        );
++        const ordinary = yield* worker.request("{}").pipe(Effect.flip);
++        assert.instanceOf(ordinary, ProwlWorker.ProwlWorkerError);
++        const review = yield* worker.request("{}", 4 * 1024 * 1024);
++        assert.equal((JSON.parse(review) as { data: string }).data.length, 3 * 1024 * 1024);
++      }),
++    ),
++);
++
++it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++  "stops a retained worker if its executable can no longer be resolved",
++  () =>
++    Effect.scoped(
++      Effect.gen(function* () {
++        const dir = yield* Effect.acquireRelease(
++          Effect.promise(() =>
++            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "hyakki-prowl-resolve-")),
++          ),
++          (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
++        );
++        const path = NodePath.join(dir, "worker");
++        const marker = NodePath.join(dir, "stopped");
++        yield* Effect.promise(() =>
++          NodeFSP.writeFile(
++            path,
++            `#!${process.execPath}\nconst fs=require('node:fs');\nsetInterval(()=>{},1000);\nprocess.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(marker)},'stopped');process.exit(0)});\nrequire('node:readline').createInterface({input:process.stdin}).on('line',()=>process.stdout.write('{}\\n'));\n`,
++            { mode: 0o700 },
++          ),
++        );
++        let available = true;
++        const worker = yield* ProwlWorker.make.pipe(
++          Effect.provideService(ProwlBinary.ProwlBinary, {
++            resolve: Effect.suspend(() =>
++              available ? Effect.succeed(path) : Effect.fail(new ProwlBinary.ProwlBinaryNotFound()),
++            ),
++          }),
++        );
++        yield* worker.request("{}");
++        const watcher = yield* Effect.acquireRelease(
++          Effect.sync(() => NodeFS.watch(dir)),
++          (value) => Effect.sync(() => value.close()),
++        );
++        const stopped = new Promise<void>((resolve) => {
++          watcher.on("change", (_event, name) => {
++            if (name === "stopped") resolve();
++          });
++        });
++        available = false;
++        yield* worker.request("{}").pipe(Effect.flip);
++        yield* Effect.promise(() => stopped).pipe(Effect.timeout("3 seconds"));
++        assert.equal(yield* Effect.promise(() => NodeFSP.readFile(marker, "utf8")), "stopped");
++      }),
++    ),
++);
++
++it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++  "restarts when binary resolution selects a different worker",
++  () =>
++    Effect.scoped(
++      Effect.gen(function* () {
++        const dir = yield* Effect.acquireRelease(
++          Effect.promise(() =>
++            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "hyakki-prowl-switch-")),
++          ),
++          (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
++        );
++        const first = NodePath.join(dir, "first");
++        const second = NodePath.join(dir, "second");
++        for (const [path, version] of [
++          [first, "first"],
++          [second, "second"],
++        ] as const) {
++          yield* Effect.promise(() =>
++            NodeFSP.writeFile(
++              path,
++              `#!${process.execPath}\nrequire('node:readline').createInterface({input:process.stdin}).on('line',()=>process.stdout.write(JSON.stringify({version:${JSON.stringify(version)}})+'\\n'));\n`,
++              { mode: 0o700 },
++            ),
++          );
++        }
++        let current = first;
++        const worker = yield* ProwlWorker.make.pipe(
++          Effect.provideService(ProwlBinary.ProwlBinary, { resolve: Effect.sync(() => current) }),
++        );
++        assert.deepEqual(JSON.parse(yield* worker.request("{}")), { version: "first" });
++        current = second;
++        assert.deepEqual(JSON.parse(yield* worker.request("{}")), { version: "second" });
++      }),
++    ),
++);
++
++it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++  "restarts when the executable is atomically replaced at the same path",
++  () =>
++    Effect.scoped(
++      Effect.gen(function* () {
++        const dir = yield* Effect.acquireRelease(
++          Effect.promise(() =>
++            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "hyakki-prowl-replace-")),
++          ),
++          (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
++        );
++        const path = NodePath.join(dir, "worker");
++        const staged = NodePath.join(dir, "new-worker");
++        const write = (file: string, version: string) =>
++          NodeFSP.writeFile(
++            file,
++            `#!${process.execPath}\nrequire('node:readline').createInterface({input:process.stdin}).on('line',()=>process.stdout.write(JSON.stringify({version:${JSON.stringify(version)}})+'\\n'));\n`,
++            { mode: 0o700 },
++          );
++        yield* Effect.promise(() => write(path, "old"));
++        const worker = yield* ProwlWorker.make.pipe(
++          Effect.provideService(ProwlBinary.ProwlBinary, { resolve: Effect.succeed(path) }),
++        );
++        assert.deepEqual(JSON.parse(yield* worker.request("{}")), { version: "old" });
++        yield* Effect.promise(() => write(staged, "new"));
++        yield* Effect.promise(() => NodeFSP.rename(staged, path));
++        assert.deepEqual(JSON.parse(yield* worker.request("{}")), { version: "new" });
++      }),
++    ),
++);
++
++it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++  "interrupts a running request and starts a fresh worker for the next request",
++  () =>
++    Effect.scoped(
++      Effect.gen(function* () {
++        const dir = yield* Effect.acquireRelease(
++          Effect.promise(() =>
++            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "hyakki-prowl-cancel-")),
++          ),
++          (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
++        );
++        const workerPath = NodePath.join(dir, "worker");
++        const marker = NodePath.join(dir, "started");
++        const stoppedMarker = NodePath.join(dir, "stopped");
++        yield* Effect.promise(() =>
++          NodeFSP.writeFile(
++            workerPath,
++            `#!${process.execPath}\nconst fs=require('node:fs');\nconst mark=(path,value)=>{fs.writeFileSync(path+'.tmp',value);fs.renameSync(path+'.tmp',path)};\nprocess.on('SIGTERM',()=>{mark(${JSON.stringify(stoppedMarker)},'stopped');process.exit(0)});\nsetInterval(()=>{},1000);\nrequire('node:readline').createInterface({input:process.stdin}).on('line',line=>{if(JSON.parse(line).wait){mark(${JSON.stringify(marker)},String(process.pid));return;}process.stdout.write(JSON.stringify({pid:process.pid})+'\\n')});\n`,
++            { mode: 0o700 },
++          ),
++        );
++        const watcher = yield* Effect.acquireRelease(
++          Effect.sync(() => NodeFS.watch(dir)),
++          (watcher) => Effect.sync(() => watcher.close()),
++        );
++        const started = new Promise<void>((resolve) =>
++          watcher.on("change", (_event, name) => {
++            if (name === "started") resolve();
++          }),
++        );
++        const stopped = new Promise<void>((resolve) =>
++          watcher.on("change", (_event, name) => {
++            if (name === "stopped") resolve();
++          }),
++        );
++        const worker = yield* ProwlWorker.make.pipe(
++          Effect.provideService(ProwlBinary.ProwlBinary, { resolve: Effect.succeed(workerPath) }),
++        );
++        const fiber = yield* worker.request('{"wait":true}').pipe(Effect.forkChild);
++        yield* Effect.promise(() => started).pipe(Effect.timeout("3 seconds"));
++        const oldPid = Number(yield* Effect.promise(() => NodeFSP.readFile(marker, "utf8")));
++        assert.isTrue(Number.isSafeInteger(oldPid) && oldPid > 0);
++        yield* Fiber.interrupt(fiber);
++        yield* Effect.promise(() => stopped).pipe(Effect.timeout("3 seconds"));
++        const response = JSON.parse(yield* worker.request("{}")) as { pid: number };
++        assert.notEqual(response.pid, oldPid);
++      }),
++    ),
++);
++
++it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
++  "accepts a response exactly at the byte limit without counting its framing newline",
++  () =>
++    Effect.scoped(
++      Effect.gen(function* () {
++        const dir = yield* Effect.acquireRelease(
++          Effect.promise(() =>
++            NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "hyakki-prowl-boundary-")),
++          ),
++          (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
++        );
++        const workerPath = NodePath.join(dir, "worker");
++        yield* Effect.promise(() =>
++          NodeFSP.writeFile(
++            workerPath,
++            `#!${process.execPath}\nrequire('node:readline').createInterface({input:process.stdin}).on('line',()=>process.stdout.write('12345678\\n'));\n`,
++            { mode: 0o700 },
++          ),
++        );
++        const worker = yield* ProwlWorker.make.pipe(
++          Effect.provideService(ProwlBinary.ProwlBinary, { resolve: Effect.succeed(workerPath) }),
++        );
++        assert.equal(yield* worker.request("{}", 8), "12345678");
++        assert.instanceOf(
++          yield* worker.request("{}", 7).pipe(Effect.flip),
++          ProwlWorker.ProwlWorkerError,
++        );
++      }),
++    ),
++);
+diff --git a/apps/server/src/prowl/ProwlWorker.ts b/apps/server/src/prowl/ProwlWorker.ts
+new file mode 100644
+index 0000000000..61eb612c8e
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlWorker.ts
+@@ -0,0 +1,151 @@
++// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - persistent child-process lifecycle uses unref'd idle cleanup.
++import * as NodeChildProcess from "node:child_process";
++import * as NodeFSP from "node:fs/promises";
++
++import * as Context from "effect/Context";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Schema from "effect/Schema";
++import * as Semaphore from "effect/Semaphore";
++
++import * as ProwlBinary from "./ProwlBinary.ts";
++
++const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
++const IDLE_TIMEOUT_MS = 60_000;
++const isBinaryNotFound = Schema.is(ProwlBinary.ProwlBinaryNotFound);
++
++export class ProwlWorkerError extends Schema.TaggedError<ProwlWorkerError>()("ProwlWorkerError", {
++  cause: Schema.Defect(),
++}) {}
++
++export class ProwlWorker extends Context.Service<
++  ProwlWorker,
++  {
++    readonly request: (
++      input: string,
++      maxResponseBytes?: number,
++    ) => Effect.Effect<string, ProwlWorkerError | ProwlBinary.ProwlBinaryNotFound>;
++  }
++>()("hyakki/prowl/ProwlWorker") {}
++
++export const make = Effect.gen(function* () {
++  const binary = yield* ProwlBinary.ProwlBinary;
++  const mutex = yield* Semaphore.make(1);
++  let child: NodeChildProcess.ChildProcessWithoutNullStreams | undefined;
++  let childCommand: string | undefined;
++  let childIdentity: string | undefined;
++  let idleTimer: ReturnType<typeof setTimeout> | undefined;
++
++  const stop = () => {
++    if (idleTimer !== undefined) clearTimeout(idleTimer);
++    idleTimer = undefined;
++    const previous = child;
++    child = undefined;
++    childCommand = undefined;
++    childIdentity = undefined;
++    if (previous !== undefined) {
++      previous.stdin.destroy();
++      previous.kill();
++    }
++  };
++  yield* Effect.addFinalizer(() => Effect.sync(stop));
++
++  const request = (input: string, maxResponseBytes = MAX_RESPONSE_BYTES) =>
++    mutex.withPermits(1)(
++      Effect.gen(function* () {
++        if (idleTimer !== undefined) clearTimeout(idleTimer);
++        idleTimer = undefined;
++        const command = yield* binary.resolve.pipe(Effect.tapError(() => Effect.sync(stop)));
++        const identity = yield* Effect.tryPromise({
++          try: async () => {
++            const stat = await NodeFSP.stat(command, { bigint: true });
++            return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
++          },
++          catch: (cause) => new ProwlWorkerError({ cause }),
++        }).pipe(Effect.tapError(() => Effect.sync(stop)));
++        if (child !== undefined && (childCommand !== command || childIdentity !== identity)) stop();
++        return yield* Effect.tryPromise({
++          try: (signal) =>
++            new Promise<string>((resolve, reject) => {
++              if (signal.aborted) return reject(new Error("request interrupted"));
++              if (child === undefined) {
++                child = NodeChildProcess.spawn(command, ["--worker"], {
++                  stdio: "pipe",
++                  windowsHide: true,
++                });
++                childCommand = command;
++                childIdentity = identity;
++                child.stderr.resume();
++                const started = child;
++                started.on("error", () => {
++                  if (child === started) stop();
++                });
++                started.on("exit", () => {
++                  if (child === started) stop();
++                });
++                started.stdin.on("error", () => {});
++              }
++              const current = child;
++              const chunks: Buffer[] = [];
++              let responseLength = 0;
++              let settled = false;
++              const cleanup = () => {
++                current.stdout.off("data", onData);
++                current.off("error", onError);
++                current.off("exit", onExit);
++                current.stdin.off("error", onError);
++                signal.removeEventListener("abort", onAbort);
++              };
++              const fail = (error: unknown) => {
++                if (settled) return;
++                settled = true;
++                cleanup();
++                if (child === current) stop();
++                reject(error);
++              };
++              const onError = (error: Error) => fail(error);
++              const onExit = () => fail(new Error("code intelligence worker exited"));
++              const onAbort = () => fail(new Error("request interrupted"));
++              const onData = (chunk: Buffer) => {
++                responseLength += chunk.length;
++                const newline = chunk.indexOf(10);
++                if (newline < 0) {
++                  if (responseLength > maxResponseBytes)
++                    return fail(new Error("response too large"));
++                  chunks.push(chunk);
++                  return;
++                }
++                if (newline !== chunk.length - 1)
++                  return fail(new Error("unexpected worker output"));
++                if (responseLength - 1 > maxResponseBytes)
++                  return fail(new Error("response too large"));
++                chunks.push(chunk);
++                const response = Buffer.concat(chunks, responseLength);
++                settled = true;
++                cleanup();
++                idleTimer = setTimeout(stop, IDLE_TIMEOUT_MS);
++                idleTimer.unref();
++                resolve(response.subarray(0, responseLength - 1).toString("utf8"));
++              };
++              current.stdout.on("data", onData);
++              current.on("error", onError);
++              current.on("exit", onExit);
++              current.stdin.on("error", onError);
++              signal.addEventListener("abort", onAbort, { once: true });
++              current.stdin.write(`${input}\n`, (error) => {
++                if (error) fail(error);
++              });
++            }),
++          catch: (cause) => new ProwlWorkerError({ cause }),
++        });
++      }).pipe(
++        Effect.timeout("5 minutes"),
++        Effect.mapError((cause) =>
++          isBinaryNotFound(cause) ? cause : new ProwlWorkerError({ cause }),
++        ),
++      ),
++    );
++  return ProwlWorker.of({ request });
++});
++
++export const layer = Layer.effect(ProwlWorker, make);
+diff --git a/apps/server/src/prowl/ProwlWorkspace.ts b/apps/server/src/prowl/ProwlWorkspace.ts
+new file mode 100644
+index 0000000000..d3b9c7588b
+--- /dev/null
++++ b/apps/server/src/prowl/ProwlWorkspace.ts
+@@ -0,0 +1,79 @@
++import type { ThreadId } from "@hyakki/contracts";
++import * as Context from "effect/Context";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import * as Path from "effect/Path";
++import * as Schema from "effect/Schema";
++
++import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
++import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
++import * as ServerSettings from "../serverSettings.ts";
++import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
++import { allowedFolderPathsForThread } from "../workspace/YokaiFolderPolicy.ts";
++
++export class ProwlWorkspaceError extends Schema.TaggedError<ProwlWorkspaceError>()(
++  "ProwlWorkspaceError",
++  { cause: Schema.Defect() },
++) {}
++
++export class ProwlWorkspace extends Context.Service<
++  ProwlWorkspace,
++  {
++    readonly resolve: (input: {
++      readonly threadId: ThreadId;
++      readonly includeFolders: boolean;
++    }) => Effect.Effect<
++      {
++        readonly root: string;
++        readonly folders: ReadonlyArray<{ readonly name: string; readonly path: string }>;
++      },
++      ProwlWorkspaceError
++    >;
++  }
++>()("hyakki/prowl/ProwlWorkspace") {}
++
++const make = Effect.gen(function* () {
++  const threads = yield* ThreadManagement.ThreadManagementService;
++  const projects = yield* ProjectStore.ProjectStoreV2;
++  const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
++  const settings = yield* ServerSettings.ServerSettingsService;
++  const path = yield* Path.Path;
++
++  const resolve = Effect.fn("ProwlWorkspace.resolve")(function* (input: {
++    readonly threadId: ThreadId;
++    readonly includeFolders: boolean;
++  }) {
++    const thread = yield* threads
++      .getThreadShell(input.threadId)
++      .pipe(Effect.mapError((cause) => new ProwlWorkspaceError({ cause })));
++    if (thread === null || thread.deletedAt !== null)
++      return yield* new ProwlWorkspaceError({ cause: "thread unavailable" });
++    const project = yield* projects
++      .get(thread.projectId)
++      .pipe(Effect.mapError((cause) => new ProwlWorkspaceError({ cause })));
++    if (Option.isNone(project) || project.value.deletedAt !== null)
++      return yield* new ProwlWorkspaceError({ cause: "project unavailable" });
++    const root = thread.worktreePath ?? project.value.workspaceRoot;
++    if (!input.includeFolders) return { root, folders: [] };
++    const currentSettings = yield* settings.getSettings.pipe(
++      Effect.mapError((cause) => new ProwlWorkspaceError({ cause })),
++    );
++    const allowedFolderPaths = allowedFolderPathsForThread(currentSettings, input.threadId);
++    const workspace = yield* workspaceFolders
++      .forThread({
++        projectId: thread.projectId,
++        worktreePath: thread.worktreePath,
++        ...(allowedFolderPaths === undefined ? {} : { allowedFolderPaths }),
++      })
++      .pipe(Effect.mapError((cause) => new ProwlWorkspaceError({ cause })));
++    const folders = [{ name: "project", path: root }, ...workspace.folders].filter(
++      (entry, index, all) =>
++        all.findIndex((other) => path.resolve(other.path) === path.resolve(entry.path)) === index,
++    );
++    return { root, folders: folders.map(({ name, path }) => ({ name, path })) };
++  });
++  return ProwlWorkspace.of({ resolve });
++});
++
++export const layer = Layer.effect(ProwlWorkspace, make);
+diff --git a/apps/server/src/prowl/capability_integration.test.ts b/apps/server/src/prowl/capability_integration.test.ts
+new file mode 100644
+index 0000000000..5a6324ee1e
+--- /dev/null
++++ b/apps/server/src/prowl/capability_integration.test.ts
+@@ -0,0 +1,210 @@
++/* oxlint-disable hyakki/no-global-process-runtime -- These integration tests exercise actual host-specific filesystem and subprocess behavior. */
++import * as NodeOS from "node:os";
++import { assert, it } from "@effect/vitest";
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as ProviderHost from "@hyakki/provider-core/server/ProviderHost";
++import * as HostProcess from "@hyakki/shared/HostProcess";
++import * as NetService from "@hyakki/shared/Net";
++import {
++  AuthFilesystemReadScope,
++  AuthSessionId,
++  EnvironmentAuthenticatedAuth,
++  EnvironmentAuthenticatedPrincipal,
++  EnvironmentHttpApi,
++  ThreadId,
++  RunId,
++  RunAttemptId,
++  ProviderInstanceId,
++} from "@hyakki/contracts";
++import * as Effect from "effect/Effect";
++import * as ConfigProvider from "effect/ConfigProvider";
++import * as DateTime from "effect/DateTime";
++import * as Layer from "effect/Layer";
++import * as FileSystem from "effect/FileSystem";
++import * as Path from "effect/Path";
++import { Command } from "effect/cli";
++import { vi } from "vite-plus/test";
++import { Etag, HttpRouter } from "effect/http";
++import * as HttpApi from "effect/http-api/HttpApi";
++import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
++import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
++import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
++import * as ServerConfig from "../config.ts";
++import * as ServerSettings from "../serverSettings.ts";
++import { providerHostLayer } from "../provider/ProviderInstanceRegistryHydration.ts";
++import * as ServerHttp from "../http.ts";
++import * as ProwlService from "./ProwlService.ts";
++import * as ProwlRunCapabilities from "./ProwlRunCapabilities.ts";
++import * as CodeHttp from "./http.ts";
++import { codeCommand } from "../cli/code.ts";
++import {
++  makePersistedServerRuntimeState,
++  persistServerRuntimeState,
++} from "../serverRuntimeState.ts";
++
++vi.mock("../auth/EnvironmentAuth.ts", async (importOriginal) => {
++  const actual = await importOriginal<typeof import("../auth/EnvironmentAuth.ts")>();
++  return {
++    ...actual,
++    layerRuntime: Layer.mock(actual.EnvironmentAuth)({
++      issueSession: () =>
++        Effect.map(DateTime.now, (expiresAt) => ({
++          sessionId: AuthSessionId.make("test-session"),
++          token: "synthetic-token",
++          method: "bearer-access-token" as const,
++          scopes: [AuthFilesystemReadScope],
++          subject: "test",
++          client: { deviceType: "bot" as const },
++          expiresAt,
++        })),
++      revokeSession: () => Effect.succeed(true),
++    }),
++  };
++});
++
++class CodeApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.code) {}
++
++it.effect("shares the issued Pi run capability with the actual code HTTP handler", () =>
++  Effect.gen(function* () {
++    const fs = yield* FileSystem.FileSystem;
++    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "prowl-host-integration-" });
++    const capabilities = yield* ProwlRunCapabilities.ProwlRunCapabilities;
++    const shared = Layer.succeed(ProwlRunCapabilities.ProwlRunCapabilities, capabilities);
++    const host = yield* ProviderHost.ProviderHost.pipe(
++      Effect.provide(
++        providerHostLayer.pipe(
++          Layer.provide(shared),
++          Layer.provide(ServerSettings.layerTest()),
++          Layer.provide(Layer.mock(BackgroundPolicy.BackgroundPolicy)({})),
++          Layer.provide(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
++          Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
++          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
++        ),
++      ),
++    );
++    assert.isDefined(host.issueProwlRunCapability);
++    const identity = {
++      threadId: ThreadId.make("thread:one"),
++      runId: RunId.make("run:one"),
++      attemptId: RunAttemptId.make("attempt:one"),
++      providerInstanceId: ProviderInstanceId.make("pi"),
++      model: "pi/model",
++    };
++    const issued = yield* host.issueProwlRunCapability!(identity);
++    assert.isDefined(issued);
++    if (NodeOS.platform() !== "win32") {
++      assert.equal((yield* fs.stat(issued!.path)).mode & 0o777, 0o600);
++    }
++    const token = yield* fs.readFileString(issued!.path);
++    let lastAttribution: unknown;
++    let lastQuery: unknown;
++    const service = Layer.succeed(ProwlService.ProwlService, {
++      query: (input) => {
++        lastAttribution = input.attribution;
++        lastQuery = { threadId: input.threadId, operation: input.operation, query: input.query };
++        return Effect.succeed({
++          result: { thread: input.threadId },
++          measurement: { queries: 1, answer_bytes: 1, baseline_bytes: 10 },
++        });
++      },
++    });
++    const auth = Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
++      effect.pipe(
++        Effect.provideService(EnvironmentAuthenticatedPrincipal, {
++          sessionId: AuthSessionId.make("prowl-integration"),
++          subject: "test",
++          method: "bearer-access-token",
++          scopes: new Set([AuthFilesystemReadScope]),
++        }),
++      ),
++    );
++    const app = HttpApiBuilder.layer(CodeApi).pipe(
++      Layer.provide(CodeHttp.layer),
++      Layer.provide(shared),
++      Layer.provide(service),
++      Layer.provide(auth),
++      Layer.provide(ServerHttp.layerApiBodyLimit),
++      Layer.provide(NodeHttpPlatform.layer),
++      Layer.provide(Etag.layerWeak),
++      Layer.provide(NodeServices.layer),
++    );
++    yield* Effect.acquireUseRelease(
++      Effect.sync(() => HttpRouter.toWebHandler(app, { disableLogger: true })),
++      ({ handler }) =>
++        Effect.gen(function* () {
++          const path = yield* Path.Path;
++          yield* persistServerRuntimeState({
++            path: path.join(baseDir, "userdata", "server-runtime.json"),
++            state: yield* makePersistedServerRuntimeState({
++              config: { host: "127.0.0.1", devUrl: undefined },
++              port: 3773,
++            }),
++          });
++          using _fetch = vi
++            .spyOn(globalThis, "fetch")
++            .mockImplementation((input, init) => handler(new Request(input, init)));
++          const runCli = (thread?: string) =>
++            Command.runWith(codeCommand, { version: "0.0.0" })([
++              "find",
++              "Lantern",
++              "--base-dir",
++              baseDir,
++              ...(thread ? ["--thread", thread] : []),
++            ]).pipe(
++              Effect.provideService(HostProcess.Environment, {
++                HYAKKI_THREAD_ID: "thread:one",
++                HYAKKI_PROWL_RUN_CAPABILITY_FILE: issued!.path,
++              }),
++              Effect.provide(
++                Layer.mergeAll(
++                  NodeServices.layer,
++                  NodeCrypto.layer,
++                  NetService.layer,
++                  ConfigProvider.layer(ConfigProvider.fromEnv({ env: { HYAKKI_PORT: "3773" } })),
++                ),
++              ),
++            );
++          yield* runCli();
++          assert.deepEqual(lastAttribution, identity);
++          assert.deepEqual(lastQuery, {
++            threadId: "thread:one",
++            operation: "find",
++            query: "Lantern",
++          });
++          yield* runCli("thread:other");
++          assert.deepEqual(lastQuery, {
++            threadId: "thread:other",
++            operation: "find",
++            query: "Lantern",
++          });
++          assert.isUndefined(lastAttribution);
++          const request = (threadId = "thread:one") =>
++            new Request("http://hyakki.test/api/code/query", {
++              method: "POST",
++              headers: { "content-type": "application/json", "hyakki-prowl-run-token": token },
++              body: JSON.stringify({ threadId, operation: "find", query: "Lantern" }),
++            });
++          assert.equal((yield* Effect.promise(() => handler(request()))).status, 200);
++          assert.deepEqual(lastAttribution, identity);
++          assert.equal((yield* Effect.promise(() => handler(request("thread:other")))).status, 200);
++          assert.isUndefined(lastAttribution);
++          yield* issued!.revoke;
++          assert.isFalse(yield* fs.exists(issued!.path));
++          yield* runCli();
++          assert.isUndefined(lastAttribution);
++          assert.equal((yield* Effect.promise(() => handler(request()))).status, 200);
++          assert.isUndefined(lastAttribution);
++        }),
++      ({ dispose }) => Effect.promise(() => dispose()),
++    );
++  }).pipe(
++    Effect.scoped,
++    Effect.provide(
++      ProwlRunCapabilities.layer.pipe(
++        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
++      ),
++    ),
++  ),
++);
+diff --git a/apps/server/src/prowl/http.test.ts b/apps/server/src/prowl/http.test.ts
+new file mode 100644
+index 0000000000..d6871a8c6a
+--- /dev/null
++++ b/apps/server/src/prowl/http.test.ts
+@@ -0,0 +1,341 @@
++import { assert, it } from "@effect/vitest";
++import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import {
++  AuthFilesystemReadScope,
++  AuthFilesystemWriteScope,
++  AuthSessionId,
++  EnvironmentAuthenticatedAuth,
++  EnvironmentAuthenticatedPrincipal,
++  EnvironmentHttpApi,
++  ThreadId,
++  RunId,
++  RunAttemptId,
++  ProviderInstanceId,
++  type AuthEnvironmentScope,
++} from "@hyakki/contracts";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import { Etag, HttpRouter } from "effect/http";
++import * as HttpApi from "effect/http-api/HttpApi";
++import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
++
++import * as ProwlService from "./ProwlService.ts";
++import * as ProwlRunCapabilities from "./ProwlRunCapabilities.ts";
++import * as ProwlEngine from "./ProwlEngine.ts";
++import * as CodeHttp from "./http.ts";
++import * as ServerHttp from "../http.ts";
++
++class CodeApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.code) {}
++
++it.effect("only lets clients with filesystem access query the thread's code", () =>
++  Effect.gen(function* () {
++    let calls = 0;
++    let lastOperation: unknown;
++    let scopes = new Set<AuthEnvironmentScope>();
++    const auth = Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
++      Effect.suspend(() =>
++        effect.pipe(
++          Effect.provideService(EnvironmentAuthenticatedPrincipal, {
++            sessionId: AuthSessionId.make("prowl-http-test"),
++            subject: "test",
++            method: "bearer-access-token",
++            scopes,
++          }),
++        ),
++      ),
++    );
++    const service = Layer.succeed(ProwlService.ProwlService, {
++      query: (input) => {
++        calls += 1;
++        lastOperation = input;
++        if (input.query === "bad-cursor")
++          return Effect.fail(
++            new ProwlEngine.ProwlRequestError({ detail: "invalid reference cursor" }),
++          );
++        if (input.query === "denied")
++          return Effect.fail(
++            new ProwlEngine.ProwlRequestError({
++              detail:
++                "Code intelligence could not read required files because access was denied. No results were returned.",
++            }),
++          );
++        return Effect.succeed({
++          result: { thread: input.threadId },
++          measurement: { queries: 1, answer_bytes: 1, baseline_bytes: 10 },
++        });
++      },
++    });
++    const identity = {
++      threadId: ThreadId.make("thread:one"),
++      runId: RunId.make("run:one"),
++      attemptId: RunAttemptId.make("attempt:one"),
++      providerInstanceId: ProviderInstanceId.make("pi"),
++    };
++    const app = HttpApiBuilder.layer(CodeApi).pipe(
++      Layer.provide(CodeHttp.layer),
++      Layer.provide(
++        Layer.mock(ProwlRunCapabilities.ProwlRunCapabilities)({
++          resolve: (token, threadId) =>
++            Effect.succeed(
++              token === "valid" && threadId === identity.threadId ? identity : undefined,
++            ),
++        }),
++      ),
++      Layer.provide(service),
++      Layer.provide(auth),
++      Layer.provide(ServerHttp.layerApiBodyLimit),
++      Layer.provide(NodeHttpPlatform.layer),
++      Layer.provide(Etag.layerWeak),
++      Layer.provide(NodeServices.layer),
++    );
++    yield* Effect.acquireUseRelease(
++      Effect.sync(() => HttpRouter.toWebHandler(app, { disableLogger: true })),
++      ({ handler }) =>
++        Effect.promise(async () => {
++          const request = () =>
++            new Request("http://hyakki.test/api/code/query", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({ threadId: "thread:one", operation: "find", query: "Lantern" }),
++            });
++          assert.equal((await handler(request())).status, 403);
++          assert.equal(calls, 0);
++          const checkReport = (notes: string) =>
++            new Request("http://hyakki.test/api/code/review-check", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({
++                threadId: "thread:one",
++                reviewId: "rvw_test",
++                report: { notes },
++              }),
++            });
++          assert.equal((await handler(checkReport(""))).status, 403);
++          assert.equal(calls, 0);
++          scopes = new Set([AuthFilesystemReadScope]);
++          const allowed = await handler(request());
++          assert.equal(allowed.status, 200);
++          assert.deepEqual(await allowed.json(), { result: { thread: "thread:one" } });
++          assert.equal(calls, 1);
++          const withCapability = (token: string, threadId: string) =>
++            new Request("http://hyakki.test/api/code/query", {
++              method: "POST",
++              headers: { "content-type": "application/json", "hyakki-prowl-run-token": token },
++              body: JSON.stringify({ threadId, operation: "find", query: "Lantern" }),
++            });
++          assert.equal((await handler(withCapability("invalid", "thread:one"))).status, 200);
++          assert.notProperty(lastOperation as object, "attribution");
++          assert.equal((await handler(withCapability("valid", "thread:other"))).status, 200);
++          assert.notProperty(lastOperation as object, "attribution");
++          assert.equal((await handler(withCapability("valid", "thread:one"))).status, 200);
++          assert.deepEqual((lastOperation as { attribution?: unknown }).attribution, identity);
++          calls -= 3;
++          const bad = await handler(
++            new Request("http://hyakki.test/api/code/query", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({
++                threadId: "thread:one",
++                operation: "references",
++                query: "bad-cursor",
++              }),
++            }),
++          );
++          const denied = await handler(
++            new Request("http://hyakki.test/api/code/query", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({ threadId: "thread:one", operation: "find", query: "denied" }),
++            }),
++          );
++          assert.equal(denied.status, 400);
++          assert.deepEqual(await denied.json(), {
++            _tag: "EnvironmentCodeRequestError",
++            detail:
++              "Code intelligence could not read required files because access was denied. No results were returned.",
++          });
++          calls -= 1;
++          assert.equal(bad.status, 400);
++          assert.deepEqual(await bad.json(), {
++            _tag: "EnvironmentCodeRequestError",
++            detail: "invalid reference cursor",
++          });
++          calls -= 1;
++          const page = (operation: string, reference_offset: number, reference_limit: number) =>
++            new Request("http://hyakki.test/api/code/query", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({
++                threadId: "thread:one",
++                operation,
++                query: "Lantern",
++                reference_offset,
++                reference_limit,
++                reference_generation: "generation-1",
++              }),
++            });
++          assert.equal((await handler(page("references", 40, 20))).status, 200);
++          assert.deepEqual(lastOperation, {
++            threadId: "thread:one",
++            operation: "references",
++            query: "Lantern",
++            reference_offset: 40,
++            reference_limit: 20,
++            reference_generation: "generation-1",
++          });
++          assert.equal((await handler(page("references", 1_000_001, 20))).status, 200);
++          assert.equal(
++            (await handler(page("references", Number.MAX_SAFE_INTEGER - 200, 20))).status,
++            200,
++          );
++          assert.equal(
++            (await handler(page("references", Number.MAX_SAFE_INTEGER - 199, 20))).status,
++            400,
++          );
++          assert.equal((await handler(page("references", -1, 20))).status, 400);
++          assert.equal((await handler(page("references", 0, 201))).status, 400);
++          assert.equal((await handler(page("find", 40, 20))).status, 400);
++          const missingGeneration = new Request("http://hyakki.test/api/code/query", {
++            method: "POST",
++            headers: { "content-type": "application/json" },
++            body: JSON.stringify({
++              threadId: "thread:one",
++              operation: "references",
++              query: "Lantern",
++              reference_offset: 40,
++            }),
++          });
++          const missingGenerationResponse = await handler(missingGeneration);
++          assert.equal(missingGenerationResponse.status, 400);
++          assert.deepEqual(await missingGenerationResponse.json(), {
++            _tag: "EnvironmentCodeRequestError",
++            detail:
++              "reference continuation requires the generation returned by the previous page; restart at offset 0",
++          });
++          const cursorPage = (extra: object = {}) =>
++            new Request("http://hyakki.test/api/code/query", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({
++                threadId: "thread:one",
++                operation: "references",
++                query: "Lantern",
++                reference_cursor: "cursor-1",
++                ...extra,
++              }),
++            });
++          assert.equal((await handler(cursorPage())).status, 200);
++          assert.equal(
++            (await handler(cursorPage({ rust_cfg: ["unix", 'target_os="linux"'] }))).status,
++            200,
++          );
++          assert.deepEqual((lastOperation as { rust_cfg?: string[] }).rust_cfg, [
++            "unix",
++            'target_os="linux"',
++          ]);
++          const invalidCfgOperation = new Request("http://hyakki.test/api/code/query", {
++            method: "POST",
++            headers: { "content-type": "application/json" },
++            body: JSON.stringify({
++              threadId: "thread:one",
++              operation: "find",
++              query: "Lantern",
++              rust_cfg: [],
++            }),
++          });
++          assert.equal((await handler(invalidCfgOperation)).status, 400);
++          assert.equal(
++            (await handler(cursorPage({ reference_offset: 1, reference_generation: "g" }))).status,
++            400,
++          );
++          for (const operation of ["review-plan", "review-unit", "changed", "wip", "doctor"]) {
++            const review = new Request("http://hyakki.test/api/code/query", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({
++                threadId: "thread:one",
++                operation,
++                query: operation === "review-unit" ? "rvw_test/unit_test" : "",
++              }),
++            });
++            assert.equal((await handler(review)).status, 200);
++          }
++          const scoped = (operation: string) =>
++            new Request("http://hyakki.test/api/code/query", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({
++                threadId: "thread:one",
++                operation,
++                query: "",
++                review: { base: "main", head: "HEAD" },
++              }),
++            });
++          assert.equal((await handler(scoped("find"))).status, 400);
++          assert.equal((await handler(scoped("review-plan"))).status, 200);
++          assert.deepEqual(lastOperation, {
++            threadId: "thread:one",
++            operation: "review-plan",
++            query: "",
++            review: { base: "main", head: "HEAD" },
++          });
++          assert.equal((await handler(checkReport("x".repeat(1_100_000)))).status, 200);
++          assert.equal((await handler(checkReport("x".repeat(16 * 1024 * 1024 + 1)))).status, 400);
++          const propose = () =>
++            new Request("http://hyakki.test/api/code/knowledge-propose", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({
++                threadId: "thread:one",
++                target: "decision.md",
++                candidate: "# Note",
++              }),
++            });
++          assert.equal((await handler(propose())).status, 403);
++          const decide = () =>
++            new Request("http://hyakki.test/api/code/knowledge-decide", {
++              method: "POST",
++              headers: { "content-type": "application/json" },
++              body: JSON.stringify({
++                threadId: "thread:one",
++                id: "p1",
++                action: "accept",
++                version: "v1",
++                idempotencyKey: "key1",
++              }),
++            });
++          assert.equal((await handler(decide())).status, 403);
++          scopes = new Set([AuthFilesystemReadScope, AuthFilesystemWriteScope]);
++          assert.equal((await handler(propose())).status, 200);
++          assert.deepEqual(lastOperation, {
++            threadId: "thread:one",
++            folder: undefined,
++            operation: "knowledge-propose",
++            query: "",
++            proposal: { target: "decision.md", candidate: "# Note" },
++          });
++          assert.equal((await handler(decide())).status, 200);
++          assert.deepEqual(lastOperation, {
++            threadId: "thread:one",
++            folder: undefined,
++            operation: "knowledge-decide",
++            query: "",
++            decision: { id: "p1", action: "accept", version: "v1", idempotency_key: "key1" },
++          });
++          const mutation = new Request("http://hyakki.test/api/code/query", {
++            method: "POST",
++            headers: { "content-type": "application/json" },
++            body: JSON.stringify({
++              threadId: "thread:one",
++              operation: "knowledge-decide",
++              query: "",
++            }),
++          });
++          assert.equal((await handler(mutation)).status, 400);
++          assert.equal(calls, 15);
++        }),
++      ({ dispose }) => Effect.promise(() => dispose()),
++    );
++  }),
++);
+diff --git a/apps/server/src/prowl/http.ts b/apps/server/src/prowl/http.ts
+new file mode 100644
+index 0000000000..359a248f78
+--- /dev/null
++++ b/apps/server/src/prowl/http.ts
+@@ -0,0 +1,185 @@
++import {
++  AuthFilesystemReadScope,
++  AuthFilesystemWriteScope,
++  EnvironmentCodeReportBodyLimit,
++  EnvironmentCodeRequestError,
++  EnvironmentHttpApi,
++} from "@hyakki/contracts";
++import * as ByteSize from "effect/ByteSize";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Schema from "effect/Schema";
++import * as HttpServerRequest from "effect/http/HttpServerRequest";
++import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
++
++import {
++  annotateEnvironmentRequest,
++  failEnvironmentInternal,
++  failEnvironmentInvalidRequest,
++  requireEnvironmentScope,
++} from "../auth/http.ts";
++import * as ProwlService from "./ProwlService.ts";
++import * as ProwlRunCapabilities from "./ProwlRunCapabilities.ts";
++import * as Option from "effect/Option";
++
++const reportLimit = 16 * 1024 * 1024;
++const encodeReport = Schema.encodeEffect(Schema.fromJsonString(Schema.Json));
++const bodyLimit = Layer.succeed(EnvironmentCodeReportBodyLimit, (effect) =>
++  effect.pipe(
++    Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.bytes(reportLimit + 65536)),
++  ),
++);
++
++export const layer = HttpApiBuilder.group(
++  EnvironmentHttpApi,
++  "code",
++  Effect.fnUntraced(function* (handlers) {
++    const prowl = yield* ProwlService.ProwlService;
++    const capabilities = yield* Effect.serviceOption(ProwlRunCapabilities.ProwlRunCapabilities);
++    return handlers
++      .handle(
++        "query",
++        Effect.fn("environment.code.query")(function* (args) {
++          yield* annotateEnvironmentRequest(args.endpoint.name);
++          yield* requireEnvironmentScope(AuthFilesystemReadScope);
++          if (args.payload.review !== undefined && args.payload.operation !== "review-plan")
++            return yield* failEnvironmentInvalidRequest("invalid_command");
++          if (
++            (args.payload.reference_cursor !== undefined ||
++              args.payload.reference_generation !== undefined ||
++              args.payload.reference_offset !== undefined ||
++              args.payload.reference_limit !== undefined ||
++              args.payload.cargo_features !== undefined ||
++              args.payload.cargo_package_features !== undefined ||
++              args.payload.rust_cfg !== undefined) &&
++            args.payload.operation !== "references"
++          )
++            return yield* new EnvironmentCodeRequestError({
++              detail: "reference options are only available for references",
++            });
++          if (
++            args.payload.cargo_features !== undefined &&
++            args.payload.cargo_package_features !== undefined
++          )
++            return yield* new EnvironmentCodeRequestError({
++              detail: "Cargo feature contexts cannot be combined",
++            });
++          if (
++            args.payload.reference_cursor !== undefined &&
++            (args.payload.reference_offset !== undefined ||
++              args.payload.reference_generation !== undefined)
++          )
++            return yield* new EnvironmentCodeRequestError({
++              detail: "reference cursor cannot be combined with offset or generation",
++            });
++          if (
++            (args.payload.reference_offset ?? 0) > 0 &&
++            !args.payload.reference_generation?.trim()
++          )
++            return yield* new EnvironmentCodeRequestError({
++              detail:
++                "reference continuation requires the generation returned by the previous page; restart at offset 0",
++            });
++          const token = args.headers["hyakki-prowl-run-token"];
++          const identity =
++            token === undefined || Option.isNone(capabilities)
++              ? undefined
++              : yield* capabilities.value.resolve(token, args.payload.threadId);
++          const answer = yield* prowl
++            .query({
++              ...args.payload,
++              ...(identity === undefined ? {} : { attribution: identity }),
++            })
++            .pipe(
++              Effect.catchTags({
++                ProwlRequestError: (cause) =>
++                  Effect.fail(new EnvironmentCodeRequestError({ detail: cause.detail })),
++                ProwlServiceError: (cause) => failEnvironmentInternal("internal_error", cause),
++              }),
++            );
++          return { result: answer.result };
++        }),
++      )
++      .handle(
++        "knowledgePropose",
++        Effect.fn("environment.code.knowledgePropose")(function* (args) {
++          yield* annotateEnvironmentRequest(args.endpoint.name);
++          yield* requireEnvironmentScope(AuthFilesystemReadScope);
++          yield* requireEnvironmentScope(AuthFilesystemWriteScope);
++          const answer = yield* prowl
++            .query({
++              threadId: args.payload.threadId,
++              folder: args.payload.folder,
++              operation: "knowledge-propose",
++              query: "",
++              proposal: { target: args.payload.target, candidate: args.payload.candidate },
++            })
++            .pipe(
++              Effect.catchTags({
++                ProwlRequestError: (cause) =>
++                  Effect.fail(new EnvironmentCodeRequestError({ detail: cause.detail })),
++                ProwlServiceError: (cause) => failEnvironmentInternal("internal_error", cause),
++              }),
++            );
++          return { result: answer.result };
++        }),
++      )
++      .handle(
++        "knowledgeDecide",
++        Effect.fn("environment.code.knowledgeDecide")(function* (args) {
++          yield* annotateEnvironmentRequest(args.endpoint.name);
++          yield* requireEnvironmentScope(AuthFilesystemReadScope);
++          yield* requireEnvironmentScope(AuthFilesystemWriteScope);
++          const answer = yield* prowl
++            .query({
++              threadId: args.payload.threadId,
++              folder: args.payload.folder,
++              operation: "knowledge-decide",
++              query: "",
++              decision: {
++                id: args.payload.id,
++                action: args.payload.action,
++                version: args.payload.version,
++                idempotency_key: args.payload.idempotencyKey,
++              },
++            })
++            .pipe(
++              Effect.catchTags({
++                ProwlRequestError: (cause) =>
++                  Effect.fail(new EnvironmentCodeRequestError({ detail: cause.detail })),
++                ProwlServiceError: (cause) => failEnvironmentInternal("internal_error", cause),
++              }),
++            );
++          return { result: answer.result };
++        }),
++      )
++      .handle(
++        "reviewCheck",
++        Effect.fn("environment.code.reviewCheck")(function* (args) {
++          yield* annotateEnvironmentRequest(args.endpoint.name);
++          yield* requireEnvironmentScope(AuthFilesystemReadScope);
++          const encodedReport = yield* encodeReport(args.payload.report).pipe(
++            Effect.catch((cause) => failEnvironmentInternal("internal_error", cause)),
++          );
++          if (new TextEncoder().encode(encodedReport).byteLength > reportLimit)
++            return yield* failEnvironmentInvalidRequest("invalid_command");
++          const answer = yield* prowl
++            .query({
++              threadId: args.payload.threadId,
++              operation: "review-check",
++              query: args.payload.reviewId,
++              report: args.payload.report,
++              folder: args.payload.folder,
++            })
++            .pipe(
++              Effect.catchTags({
++                ProwlRequestError: (cause) =>
++                  Effect.fail(new EnvironmentCodeRequestError({ detail: cause.detail })),
++                ProwlServiceError: (cause) => failEnvironmentInternal("internal_error", cause),
++              }),
++            );
++          return { result: answer.result };
++        }),
++      );
++  }),
++).pipe(Layer.provide(bodyLimit));
+diff --git a/apps/server/src/prowl/legacy-migrations/121_ProwlSavings.ts b/apps/server/src/prowl/legacy-migrations/121_ProwlSavings.ts
+new file mode 100644
+index 0000000000..00c3cfce18
+--- /dev/null
++++ b/apps/server/src/prowl/legacy-migrations/121_ProwlSavings.ts
+@@ -0,0 +1,11 @@
++import * as Effect from "effect/Effect";
++import * as SqlClient from "effect/sql/SqlClient";
++
++export default Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++  yield* sql`CREATE TABLE prowl_savings (
++    occurred_at_ms INTEGER NOT NULL,
++    estimated_tokens INTEGER NOT NULL CHECK (estimated_tokens > 0)
++  )`;
++  yield* sql`CREATE INDEX prowl_savings_time ON prowl_savings (occurred_at_ms)`;
++});
+diff --git a/apps/server/src/prowl/legacy-migrations/123_ProwlSavingsAttribution.ts b/apps/server/src/prowl/legacy-migrations/123_ProwlSavingsAttribution.ts
+new file mode 100644
+index 0000000000..7f4e2e6838
+--- /dev/null
++++ b/apps/server/src/prowl/legacy-migrations/123_ProwlSavingsAttribution.ts
+@@ -0,0 +1,10 @@
++import * as Effect from "effect/Effect";
++import * as SqlClient from "effect/sql/SqlClient";
++
++export default Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++  yield* sql`ALTER TABLE prowl_savings ADD COLUMN run_id TEXT`;
++  yield* sql`ALTER TABLE prowl_savings ADD COLUMN attempt_id TEXT`;
++  yield* sql`ALTER TABLE prowl_savings ADD COLUMN provider_instance_id TEXT`;
++  yield* sql`ALTER TABLE prowl_savings ADD COLUMN model TEXT`;
++});
+diff --git a/apps/server/src/prowl/legacy-migrations/124_ProwlSavingsProvider.ts b/apps/server/src/prowl/legacy-migrations/124_ProwlSavingsProvider.ts
+new file mode 100644
+index 0000000000..0ca89cae3e
+--- /dev/null
++++ b/apps/server/src/prowl/legacy-migrations/124_ProwlSavingsProvider.ts
+@@ -0,0 +1,7 @@
++import * as Effect from "effect/Effect";
++import * as SqlClient from "effect/sql/SqlClient";
++
++export default Effect.gen(function* () {
++  const sql = yield* SqlClient.SqlClient;
++  yield* sql`ALTER TABLE prowl_savings ADD COLUMN provider_kind TEXT`;
++});
+diff --git a/apps/server/src/prowl/production_composition.test.ts b/apps/server/src/prowl/production_composition.test.ts
+new file mode 100644
+index 0000000000..6105bcd2f9
+--- /dev/null
++++ b/apps/server/src/prowl/production_composition.test.ts
+@@ -0,0 +1,125 @@
++import { assert, it } from "@effect/vitest";
++import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
++import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import * as ProviderHost from "@hyakki/provider-core/server/ProviderHost";
++import {
++  AuthFilesystemReadScope,
++  AuthSessionId,
++  EnvironmentAuthenticatedAuth,
++  EnvironmentAuthenticatedPrincipal,
++  EnvironmentHttpApi,
++  ProviderInstanceId,
++  ThreadId,
++} from "@hyakki/contracts";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Layer from "effect/Layer";
++import { Etag, HttpRouter } from "effect/http";
++import * as HttpApi from "effect/http-api/HttpApi";
++import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
++import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
++import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
++import * as ServerConfig from "../config.ts";
++import * as ServerSettings from "../serverSettings.ts";
++import * as ServerHttp from "../http.ts";
++import { providerHostLayer } from "../provider/ProviderInstanceRegistryHydration.ts";
++import * as ProwlRunCapabilities from "./ProwlRunCapabilities.ts";
++import * as ProwlService from "./ProwlService.ts";
++import * as CodeHttp from "./http.ts";
++
++class CodeApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.code) {}
++
++it.effect(
++  "shares production-provided capabilities across independently built host and route layers",
++  () =>
++    Effect.gen(function* () {
++      const fs = yield* FileSystem.FileSystem;
++      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "prowl-composition-" });
++      const identity = {
++        threadId: ThreadId.make("thread:composition"),
++        providerInstanceId: ProviderInstanceId.make("pi"),
++      };
++      let token: string | undefined;
++      let revoke: Effect.Effect<void> | undefined;
++      let attribution: unknown;
++
++      const issuer = Layer.effectDiscard(
++        Effect.gen(function* () {
++          const host = yield* ProviderHost.ProviderHost;
++          assert.isDefined(host.issueProwlRunCapability);
++          const issued = yield* host.issueProwlRunCapability!(identity);
++          assert.isDefined(issued);
++          token = yield* fs.readFileString(issued!.path);
++          revoke = issued!.revoke;
++        }),
++      ).pipe(
++        Layer.provide(providerHostLayer),
++        Layer.provide(ServerSettings.layerTest()),
++        Layer.provide(Layer.mock(BackgroundPolicy.BackgroundPolicy)({})),
++        Layer.provide(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
++        Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
++      );
++      const route = HttpApiBuilder.layer(CodeApi).pipe(
++        Layer.provide(CodeHttp.layer),
++        Layer.provide(
++          Layer.succeed(ProwlService.ProwlService, {
++            query: (input) => {
++              attribution = input.attribution;
++              return Effect.succeed({
++                result: {},
++                measurement: { queries: 1, answer_bytes: 1, baseline_bytes: 10 },
++              });
++            },
++          }),
++        ),
++        Layer.provide(
++          Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
++            effect.pipe(
++              Effect.provideService(EnvironmentAuthenticatedPrincipal, {
++                sessionId: AuthSessionId.make("composition"),
++                subject: "test",
++                method: "bearer-access-token",
++                scopes: new Set([AuthFilesystemReadScope]),
++              }),
++            ),
++          ),
++        ),
++        Layer.provide(ServerHttp.layerApiBodyLimit),
++        Layer.provide(NodeHttpPlatform.layer),
++        Layer.provide(Etag.layerWeak),
++      );
++      const app = Layer.mergeAll(route, issuer).pipe(
++        ProwlRunCapabilities.provideShared,
++        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
++      );
++      yield* Effect.acquireUseRelease(
++        Effect.sync(() => HttpRouter.toWebHandler(app, { disableLogger: true })),
++        ({ handler }) =>
++          Effect.gen(function* () {
++            const request = () =>
++              new Request("http://hyakki.test/api/code/query", {
++                method: "POST",
++                headers: {
++                  "content-type": "application/json",
++                  ...(token ? { "hyakki-prowl-run-token": token } : {}),
++                },
++                body: JSON.stringify({
++                  threadId: identity.threadId,
++                  operation: "find",
++                  query: "x",
++                }),
++              });
++            // The first request initializes the graph, including the host's capability issuer.
++            assert.equal((yield* Effect.promise(() => handler(request()))).status, 200);
++            assert.isDefined(token);
++            assert.equal((yield* Effect.promise(() => handler(request()))).status, 200);
++            assert.deepEqual(attribution, identity);
++            yield* revoke!;
++            assert.equal((yield* Effect.promise(() => handler(request()))).status, 200);
++            assert.isUndefined(attribution);
++          }),
++        ({ dispose }) => Effect.promise(() => dispose()),
++      );
++    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
++);
+diff --git a/packages/contracts/src/environmentHttp.ts b/packages/contracts/src/environmentHttp.ts
+index 95eaaef297..0f13fa625e 100644
+--- a/packages/contracts/src/environmentHttp.ts
++++ b/packages/contracts/src/environmentHttp.ts
+@@ -50,6 +50,8 @@ import {
+ import {
+   DpopFailureReason,
+   AuthSessionId,
++  NonNegativeInt,
++  PositiveInt,
+   ThreadId,
+   TrimmedNonEmptyString,
+ } from "./baseSchemas.ts";
+@@ -103,6 +105,11 @@ const OptionalBearerHeaders = Schema.Struct({
+   dpop: Schema.optionalKey(Schema.String),
+ });
+ 
++const CodeQueryHeaders = Schema.Struct({
++  ...OptionalBearerHeaders.fields,
++  "hyakki-prowl-run-token": Schema.optionalKey(Schema.String),
++});
++
+ const OrchestrationProtocolHeaders = Schema.Struct({
+   authorization: Schema.optionalKey(Schema.String),
+   dpop: Schema.optionalKey(Schema.String),
+@@ -762,6 +769,77 @@ export const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
+   compactIds: Schema.optionalKey(Schema.String),
+ });
+ 
++export const CodeOperation = Schema.Literals([
++  "folders",
++  "search",
++  "find",
++  "definition",
++  "references",
++  "outline",
++  "callers",
++  "callees",
++  "impact",
++  "changed",
++  "wip",
++  "doctor",
++  "entrypoints",
++  "tests",
++  "knowledge-list",
++  "knowledge-lint",
++  "knowledge-proposals",
++  "knowledge-proposal-show",
++  "knowledge-show",
++  "context",
++  "review-plan",
++  "review-unit",
++  "overview",
++  "status",
++]);
++export type CodeOperation = typeof CodeOperation.Type;
++
++export const CodeReferenceMaxOffset = Number.MAX_SAFE_INTEGER - 200;
++export const CodeReferenceOffset = NonNegativeInt.check(
++  Schema.isLessThanOrEqualTo(CodeReferenceMaxOffset),
++);
++
++export const CodeCargoPackageFeatures = Schema.Record(
++  Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(4096)),
++  Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(128))).check(Schema.isMaxLength(256)),
++).check(Schema.isMaxProperties(256));
++
++export const CodeRustCfg = Schema.Array(
++  TrimmedNonEmptyString.check(Schema.isMaxLength(1024)),
++).check(Schema.isMaxLength(1024));
++
++export const EnvironmentCodeQuery = Schema.Struct({
++  threadId: ThreadId,
++  operation: CodeOperation,
++  reference_cursor: Schema.optional(
++    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(8192)),
++  ),
++  reference_generation: Schema.optional(Schema.String.check(Schema.isMaxLength(128))),
++  reference_offset: Schema.optional(CodeReferenceOffset),
++  reference_limit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(200))),
++  cargo_package_features: Schema.optional(CodeCargoPackageFeatures),
++  rust_cfg: Schema.optional(CodeRustCfg),
++  cargo_features: Schema.optional(
++    Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(128))).check(
++      Schema.isMaxLength(256),
++    ),
++  ),
++  query: Schema.String.check(Schema.isMaxLength(4000)),
++  folder: Schema.optional(TrimmedNonEmptyString),
++  review: Schema.optional(
++    Schema.Struct({
++      commit: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1000))),
++      base: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1000))),
++      head: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1000))),
++    }),
++  ),
++});
++
++export const EnvironmentCodeQueryResult = Schema.Struct({ result: Schema.Json });
++
+ const EnvironmentOrchestrationThreadHistoryErrors = [
+   EnvironmentRequestInvalidError,
+   EnvironmentScopeRequiredError,
+@@ -813,6 +891,98 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
+     }).middleware(EnvironmentAuthenticatedAuth),
+   ) {}
+ 
++export class EnvironmentCodeReportBodyLimit extends HttpApiMiddleware.Service<EnvironmentCodeReportBodyLimit>()(
++  "EnvironmentCodeReportBodyLimit",
++  { error: EnvironmentRequestInvalidError },
++) {}
++
++export class EnvironmentCodeRequestError extends Schema.TaggedError<EnvironmentCodeRequestError>()(
++  "EnvironmentCodeRequestError",
++  { detail: Schema.String },
++  { httpApiStatus: 400 },
++) {
++  [HttpServerRespondable.symbol]() {
++    return HttpServerResponse.schemaJson(EnvironmentCodeRequestError)(this, { status: 400 });
++  }
++
++  override get message(): string {
++    return this.detail;
++  }
++}
++
++class EnvironmentCodeHttpApi extends HttpApiGroup.make("code")
++  .add(
++    HttpApiEndpoint.post("query", "/api/code/query", {
++      headers: CodeQueryHeaders,
++      payload: EnvironmentCodeQuery,
++      success: EnvironmentCodeQueryResult,
++      error: [
++        EnvironmentRequestInvalidError,
++        EnvironmentCodeRequestError,
++        EnvironmentScopeRequiredError,
++        EnvironmentInternalError,
++      ],
++    }).middleware(EnvironmentAuthenticatedAuth),
++  )
++  .add(
++    HttpApiEndpoint.post("reviewCheck", "/api/code/review-check", {
++      headers: OptionalBearerHeaders,
++      payload: Schema.Struct({
++        threadId: ThreadId,
++        reviewId: TrimmedNonEmptyString,
++        report: Schema.Json,
++        folder: Schema.optional(TrimmedNonEmptyString),
++      }),
++      success: EnvironmentCodeQueryResult,
++      error: [
++        EnvironmentRequestInvalidError,
++        EnvironmentCodeRequestError,
++        EnvironmentScopeRequiredError,
++        EnvironmentInternalError,
++      ],
++    })
++      .middleware(EnvironmentCodeReportBodyLimit)
++      .middleware(EnvironmentAuthenticatedAuth),
++  )
++  .add(
++    HttpApiEndpoint.post("knowledgePropose", "/api/code/knowledge-propose", {
++      headers: OptionalBearerHeaders,
++      payload: Schema.Struct({
++        threadId: ThreadId,
++        folder: Schema.optional(TrimmedNonEmptyString),
++        target: TrimmedNonEmptyString,
++        candidate: Schema.String.check(Schema.isMaxLength(48 * 1024)),
++      }),
++      success: EnvironmentCodeQueryResult,
++      error: [
++        EnvironmentRequestInvalidError,
++        EnvironmentCodeRequestError,
++        EnvironmentScopeRequiredError,
++        EnvironmentInternalError,
++      ],
++    }).middleware(EnvironmentAuthenticatedAuth),
++  )
++  .add(
++    HttpApiEndpoint.post("knowledgeDecide", "/api/code/knowledge-decide", {
++      headers: OptionalBearerHeaders,
++      payload: Schema.Struct({
++        threadId: ThreadId,
++        folder: Schema.optional(TrimmedNonEmptyString),
++        id: TrimmedNonEmptyString,
++        action: Schema.Literals(["accept", "reject"]),
++        version: TrimmedNonEmptyString,
++        idempotencyKey: TrimmedNonEmptyString,
++      }),
++      success: EnvironmentCodeQueryResult,
++      error: [
++        EnvironmentRequestInvalidError,
++        EnvironmentCodeRequestError,
++        EnvironmentScopeRequiredError,
++        EnvironmentInternalError,
++      ],
++    }).middleware(EnvironmentAuthenticatedAuth),
++  ) {}
++
+ class EnvironmentProjectsHttpApi extends HttpApiGroup.make("projects")
+   .add(
+     HttpApiEndpoint.get("snapshot", "/api/projects", {
+@@ -1104,6 +1274,7 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
+   .add(EnvironmentAuthHttpApi)
+   .add(EnvironmentMcpOAuthHttpApi)
+   .add(EnvironmentOrchestrationHttpApi)
++  .add(EnvironmentCodeHttpApi)
+   .add(EnvironmentPullRequestsHttpApi)
+   .add(EnvironmentProjectsHttpApi)
+   .add(EnvironmentVoiceHttpApi)

@@ -1,0 +1,1001 @@
+diff --git a/packages/prowl-engine/cmd/hyakki-engine/ephemeral.go b/packages/prowl-engine/cmd/hyakki-engine/ephemeral.go
+index c4d11ccd40..ce5331cbc5 100644
+--- a/packages/prowl-engine/cmd/hyakki-engine/ephemeral.go
++++ b/packages/prowl-engine/cmd/hyakki-engine/ephemeral.go
+@@ -22,6 +22,7 @@ import (
+ 	"github.com/neur0map/prowl/internal/index"
+ 	"github.com/neur0map/prowl/internal/knowledge"
+ 	"github.com/neur0map/prowl/internal/knowledge/okfv01"
++	"github.com/neur0map/prowl/internal/parse/extract"
+ 	"github.com/neur0map/prowl/internal/query"
+ 	"github.com/neur0map/prowl/internal/review"
+ 	"github.com/neur0map/prowl/internal/store"
+@@ -33,7 +34,7 @@ import (
+ // caller must already be inside the desired filesystem sandbox.
+ func runEphemeral(ctx context.Context, req request) (response, error) {
+ 	switch req.Operation {
+-	case "find", "definition", "references", "search", "context", "outline", "callers", "callees", "impact", "entrypoints", "tests", "overview", "status", "changed", "wip", "knowledge-list", "knowledge-show", "knowledge-propose", "knowledge-proposals", "knowledge-proposal-show", "knowledge-decide", "review-plan", "review-unit", "review-check", "review-cleanup":
++	case "find", "definition", "references", "search", "context", "outline", "callers", "callees", "impact", "entrypoints", "tests", "overview", "status", "changed", "wip", "knowledge-list", "knowledge-show", "knowledge-lint", "knowledge-propose", "knowledge-proposals", "knowledge-proposal-show", "knowledge-decide", "review-plan", "review-unit", "review-check", "review-cleanup":
+ 	default:
+ 		return response{}, errors.New("operation requires persistent code intelligence state")
+ 	}
+@@ -62,6 +63,9 @@ func runEphemeral(ctx context.Context, req request) (response, error) {
+ 		}
+ 		return response{Result: json.RawMessage(`{"cleared":true}`)}, nil
+ 	}
++	if req.Operation == "knowledge-lint" {
++		return ephemeralKnowledgeLint(ctx, req, info)
++	}
+ 	if req.Operation == "knowledge-list" || req.Operation == "knowledge-show" {
+ 		return ephemeralKnowledge(ctx, req)
+ 	}
+@@ -386,3 +390,41 @@ func ephemeralKnowledgeReview(ctx context.Context, req request) (response, error
+ 	result, err := json.Marshal(value)
+ 	return response{Result: result}, err
+ }
++
++func ephemeralKnowledgeLint(ctx context.Context, req request, expected os.FileInfo) (response, error) {
++	workspace, err := os.OpenRoot(req.Root)
++	if err != nil {
++		return response{}, err
++	}
++	defer workspace.Close()
++	actual, err := workspace.Stat(".")
++	if err != nil {
++		return response{}, err
++	}
++	if !os.SameFile(actual, expected) {
++		return response{}, index.ErrSourcesChanged
++	}
++	bundle, err := workspace.OpenRoot(filepath.Join(".prowl", "knowledge"))
++	if os.IsNotExist(err) {
++		return response{Result: json.RawMessage(`[]`)}, nil
++	}
++	if err != nil {
++		return response{}, err
++	}
++	defer bundle.Close()
++	findings, err := knowledge.NewPinnedRepository(bundle, okfv01.Codec{}).LintPinned(ctx, workspace, extract.SymbolRange, knowledge.ListLimits{Documents: 1000, Entries: knowledge.MaxListEntries})
++	if err != nil {
++		return response{}, err
++	}
++	type entry struct {
++		Source string `json:"source"`
++		knowledge.Finding
++	}
++	result := make([]entry, 0, len(findings))
++	for _, finding := range findings {
++		finding.Message = strings.ReplaceAll(finding.Message, "run `prowl knowledge lint --repair` to update the anchor", "the anchor can be updated after review")
++		result = append(result, entry{Source: "project-local", Finding: finding})
++	}
++	data, err := json.Marshal(result)
++	return response{Result: data}, err
++}
+diff --git a/packages/prowl-engine/cmd/hyakki-engine/ephemeral_test.go b/packages/prowl-engine/cmd/hyakki-engine/ephemeral_test.go
+index 0fe2d6bfac..f744f7f682 100644
+--- a/packages/prowl-engine/cmd/hyakki-engine/ephemeral_test.go
++++ b/packages/prowl-engine/cmd/hyakki-engine/ephemeral_test.go
+@@ -189,3 +189,22 @@ func TestEphemeralWorkerProcessKeepsIndexInMemory(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestEphemeralKnowledgeLint(t *testing.T) {
++	root := t.TempDir()
++	empty, err := runEphemeral(context.Background(), request{Root: root, Operation: "knowledge-lint"})
++	if err != nil || string(empty.Result) != "[]" {
++		t.Fatalf("empty: %s %v", empty.Result, err)
++	}
++	bundle := filepath.Join(root, ".prowl", "knowledge")
++	if err := os.MkdirAll(bundle, 0700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(bundle, "broken.md"), []byte("---\ntitle: [broken\n---\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	result, err := runEphemeral(context.Background(), request{Root: root, Operation: "knowledge-lint"})
++	if err != nil || !bytes.Contains(result.Result, []byte("knowledge.invalid_document")) || !bytes.Contains(result.Result, []byte("project-local")) {
++		t.Fatalf("lint: %s %v", result.Result, err)
++	}
++}
+diff --git a/packages/prowl-engine/cmd/hyakki-engine/main.go b/packages/prowl-engine/cmd/hyakki-engine/main.go
+index cf730bbc3d..d65278aca3 100644
+--- a/packages/prowl-engine/cmd/hyakki-engine/main.go
++++ b/packages/prowl-engine/cmd/hyakki-engine/main.go
+@@ -112,6 +112,32 @@ func serve(ctx context.Context, input io.Reader, output io.Writer) error {
+ type worker struct {
+ 	projects map[string]*application.Project
+ 	recent   []string
++	// drain embeds the vector backlog left by a request's bounded pass while the
++	// worker waits for the next request, which cancels it first.
++	cancelDrain context.CancelFunc
++	drained     chan struct{}
++}
++
++func (w *worker) stopDrain() {
++	if w.cancelDrain == nil {
++		return
++	}
++	w.cancelDrain()
++	<-w.drained
++	w.cancelDrain, w.drained = nil, nil
++}
++
++func (w *worker) startDrain(project *application.Project) {
++	if project.Store.VectorsComplete() {
++		return
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	done := make(chan struct{})
++	w.cancelDrain, w.drained = cancel, done
++	go func() {
++		defer close(done)
++		_, _ = project.BuildSemanticIndex(ctx, nil)
++	}()
+ }
+ 
+ const maxOpenProjects = 2
+@@ -579,6 +605,7 @@ func projectHealth(ctx context.Context, project *application.Project) (doctor.Re
+ }
+ 
+ func (w *worker) close() {
++	w.stopDrain()
+ 	for key, project := range w.projects {
+ 		_ = project.Close()
+ 		delete(w.projects, key)
+@@ -590,6 +617,7 @@ func (w *worker) query(ctx context.Context, req request) (response, error) {
+ 	if req.Root == "" || req.State == "" {
+ 		return response{}, fmt.Errorf("root and state are required")
+ 	}
++	w.stopDrain()
+ 	key := req.Root + "\x00" + req.State
+ 	project := w.projects[key]
+ 	if project == nil {
+@@ -615,7 +643,11 @@ func (w *worker) query(ctx context.Context, req request) (response, error) {
+ 		}
+ 	}
+ 	w.recent = append(w.recent, key)
+-	return queryProject(ctx, project, req)
++	result, err := queryProject(ctx, project, req)
++	if err == nil {
++		w.startDrain(project)
++	}
++	return result, err
+ }
+ 
+ func run(ctx context.Context, req request) (response, error) {
+diff --git a/packages/prowl-engine/cmd/hyakki-engine/variable_languages_test.go b/packages/prowl-engine/cmd/hyakki-engine/variable_languages_test.go
+index dd06d58572..82668f508c 100644
+--- a/packages/prowl-engine/cmd/hyakki-engine/variable_languages_test.go
++++ b/packages/prowl-engine/cmd/hyakki-engine/variable_languages_test.go
+@@ -11,6 +11,8 @@ import (
+ func TestWorkerFindAdditionalLanguageValues(t *testing.T) {
+ 	for _, tc := range []struct{ lang, file, source, name, kind string }{
+ 		{"java", "A.java", "class A { static final int GLOBAL_LIMIT=73; }", "GLOBAL_LIMIT", "variable"},
++		{"java record component", "A.java", "record A(int GLOBAL_LIMIT) {}", "GLOBAL_LIMIT", "variable"},
++		{"java record varargs", "A.java", "record A(int... GLOBAL_LIMIT) {}", "GLOBAL_LIMIT", "variable"},
+ 		{"kotlin", "a.kt", "const val GLOBAL_LIMIT=73", "GLOBAL_LIMIT", "variable"},
+ 		{"php", "a.php", "<?php const GLOBAL_LIMIT=73;", "GLOBAL_LIMIT", "variable"},
+ 		{"ruby", "a.rb", "GLOBAL_LIMIT=73", "GLOBAL_LIMIT", "variable"},
+diff --git a/packages/prowl-engine/cmd/hyakki-engine/vector_drain_test.go b/packages/prowl-engine/cmd/hyakki-engine/vector_drain_test.go
+new file mode 100644
+index 0000000000..fff658c71b
+--- /dev/null
++++ b/packages/prowl-engine/cmd/hyakki-engine/vector_drain_test.go
+@@ -0,0 +1,37 @@
++package main
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestWorkerDrainsVectorBacklogBetweenRequests(t *testing.T) {
++	root, state := t.TempDir(), t.TempDir()
++	if err := os.WriteFile(filepath.Join(root, "lantern.go"), []byte("package demo\nfunc Lantern() int { return 42 }\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	w := newWorker()
++	defer w.close()
++	req := request{Root: root, State: state, Operation: "find", Query: "Lantern"}
++	if _, err := w.query(context.Background(), req); err != nil {
++		t.Fatal(err)
++	}
++	project := w.projects[root+"\x00"+state]
++	if err := project.Store.ResetVectors(); err != nil {
++		t.Fatal(err)
++	}
++	w.startDrain(project)
++	drained := w.drained
++	if drained == nil {
++		t.Fatal("an incomplete vector backlog did not start a drain")
++	}
++	<-drained
++	if remaining, err := project.Store.CountChunksWithoutVectors(); err != nil || remaining != 0 || !project.Store.VectorsComplete() {
++		t.Fatalf("drain left %d chunks, %v", remaining, err)
++	}
++	if _, err := w.query(context.Background(), req); err != nil {
++		t.Fatal(err)
++	}
++}
+diff --git a/packages/prowl-engine/internal/application/managed_project.go b/packages/prowl-engine/internal/application/managed_project.go
+index 19e2ffbe58..4e3e6d7083 100644
+--- a/packages/prowl-engine/internal/application/managed_project.go
++++ b/packages/prowl-engine/internal/application/managed_project.go
+@@ -6,10 +6,12 @@ import (
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"time"
+ 
+ 	"github.com/neur0map/prowl/internal/assist"
+ 	"github.com/neur0map/prowl/internal/config"
+ 	"github.com/neur0map/prowl/internal/embed"
++	"github.com/neur0map/prowl/internal/index"
+ 	"github.com/neur0map/prowl/internal/knowledge"
+ 	"github.com/neur0map/prowl/internal/knowledge/okfv01"
+ 	"github.com/neur0map/prowl/internal/store"
+@@ -54,6 +56,12 @@ func (p *Project) refreshExistingKnowledge(ctx context.Context) error {
+ 	return nil
+ }
+ 
++// managedVectorBudget keeps each host request well inside its timeout. Embedding
++// a large repository takes tens of minutes on some machines, and a request that
++// tries to drain it is killed before it answers; the worker drains the rest
++// between requests, and lexical ranking covers chunks without a vector.
++var managedVectorBudget = index.VectorBudget{MaxDuration: 10 * time.Second}
++
+ // OpenManagedProject keeps index and knowledge state under the host's state directory.
+ func OpenManagedProject(ctx context.Context, root, state string) (*Project, error) {
+ 	root, err := filepath.Abs(root)
+@@ -81,7 +89,7 @@ func OpenManagedProject(ctx context.Context, root, state string) (*Project, erro
+ 	w := &workspace.Workspace{Root: root, Path: state, Derived: state,
+ 		DB: filepath.Join(state, "index.db"), Knowledge: filepath.Join(state, "knowledge"),
+ 		Proposals: filepath.Join(state, "proposals"), Cache: filepath.Join(state, "cache"), Logs: filepath.Join(state, "logs")}
+-	project, err := assembleProject(ctx, root, Options{EnableAI: true, ReviewStateRoot: filepath.Join(state, "review"), InferencerProvider: func(context.Context, config.Config) assist.Inferencer {
++	project, err := assembleProject(ctx, root, Options{EnableAI: true, VectorBudget: managedVectorBudget, ReviewStateRoot: filepath.Join(state, "review"), InferencerProvider: func(context.Context, config.Config) assist.Inferencer {
+ 		return assist.Composite{Emb: model}
+ 	}}, func(context.Context, string) (*workspace.Workspace, error) { return w, nil },
+ 		func(context.Context, string) (config.Config, error) { return config.Default(), nil },
+diff --git a/packages/prowl-engine/internal/application/managed_project_test.go b/packages/prowl-engine/internal/application/managed_project_test.go
+index ccdc8c8a3c..6acc31086f 100644
+--- a/packages/prowl-engine/internal/application/managed_project_test.go
++++ b/packages/prowl-engine/internal/application/managed_project_test.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	contextpacket "github.com/neur0map/prowl/internal/context"
+ 	"github.com/neur0map/prowl/internal/embed"
++	"github.com/neur0map/prowl/internal/index"
+ )
+ 
+ func TestManagedProjectIndexesOutsideWorkspace(t *testing.T) {
+@@ -89,3 +90,37 @@ func TestManagedProjectReadsExistingKnowledgeWithoutChangingIt(t *testing.T) {
+ 		t.Fatalf("existing knowledge changed: %v", err)
+ 	}
+ }
++
++func TestManagedProjectAnswersBeforeDrainingVectors(t *testing.T) {
++	previous := managedVectorBudget
++	managedVectorBudget = index.VectorBudget{MaxChunks: 1}
++	t.Cleanup(func() { managedVectorBudget = previous })
++	root, state := t.TempDir(), t.TempDir()
++	for _, name := range []string{"alpha", "beta", "gamma"} {
++		source := "package sample\nfunc " + strings.ToUpper(name[:1]) + name[1:] + "Lantern() int { return 42 }\n"
++		if err := os.WriteFile(filepath.Join(root, name+".go"), []byte(source), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	project, err := OpenManagedProject(context.Background(), root, state)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer project.Close()
++	if results, err := project.Query.FindSymbol("BetaLantern"); err != nil || len(results) != 1 {
++		t.Fatalf("find symbol: %#v, %v", results, err)
++	}
++	remaining, err := project.Store.CountChunksWithoutVectors()
++	if err != nil || remaining == 0 {
++		t.Fatalf("opening a managed project drained the embedding backlog: remaining = %d, %v", remaining, err)
++	}
++	if _, err := project.BuildSemanticIndex(context.Background(), nil); err != nil {
++		t.Fatal(err)
++	}
++	if remaining, err := project.Store.CountChunksWithoutVectors(); err != nil || remaining != 0 {
++		t.Fatalf("background drain left %d chunks, %v", remaining, err)
++	}
++	if !project.Store.VectorsComplete() {
++		t.Fatal("drained backlog is not marked complete")
++	}
++}
+diff --git a/packages/prowl-engine/internal/application/project.go b/packages/prowl-engine/internal/application/project.go
+index 5c30dea3e8..3e0a0bf0cc 100644
+--- a/packages/prowl-engine/internal/application/project.go
++++ b/packages/prowl-engine/internal/application/project.go
+@@ -40,6 +40,7 @@ type Options struct {
+ 	// upgrade re-chunks the repository and so invalidates every vector; rebuilding
+ 	// them is fast but not instant, and a transport that can report it should.
+ 	VectorProgress func(index.VectorPass)
++	VectorBudget   index.VectorBudget
+ }
+ 
+ // inferencerEmbeds reports whether an inferencer can produce embeddings. A
+@@ -96,6 +97,7 @@ type Project struct {
+ 
+ 	refreshGate    chan struct{}
+ 	vectorProgress func(index.VectorPass)
++	vectorBudget   index.VectorBudget
+ 	closeOnce      sync.Once
+ 	closeErr       error
+ 	closed         atomic.Bool
+@@ -237,6 +239,7 @@ func assembleProject(
+ 		ReadGuard:      readGuard,
+ 		refreshGate:    make(chan struct{}, 1),
+ 		vectorProgress: opts.VectorProgress,
++		vectorBudget:   opts.VectorBudget,
+ 	}
+ 	project.Review = review.NewService(review.ServiceOptions{
+ 		Root:            state.Root,
+@@ -325,7 +328,7 @@ func (p *Project) refreshWithProgress(ctx context.Context, report index.Progress
+ 	err := p.withRefreshLock(ctx, func() error {
+ 		var err error
+ 		for range 2 {
+-			result, err = p.refresh(ctx, reporter, index.VectorBudget{})
++			result, err = p.refresh(ctx, reporter, p.vectorBudget)
+ 			if !errors.Is(err, errSourcesChanged) {
+ 				break
+ 			}
+@@ -494,7 +497,7 @@ func (p *Project) ensureFresh(ctx context.Context) (RefreshResult, error) {
+ 	indexState, _ := p.Store.GetMeta("index_state")
+ 	if sigErr == nil && indexState == "complete" && oldVersion == index.Version() && oldSig == strconv.FormatUint(sig, 16) {
+ 		p.setRootIdentity(snapshot.RootIdentity)
+-		return p.refreshVectors(ctx, index.VectorBudget{})
++		return p.refreshVectors(ctx, p.vectorBudget)
+ 	}
+ 	return p.Refresh(ctx)
+ }
+diff --git a/packages/prowl-engine/internal/index/go_embedded_fields_test.go b/packages/prowl-engine/internal/index/go_embedded_fields_test.go
+new file mode 100644
+index 0000000000..506bcadd0b
+--- /dev/null
++++ b/packages/prowl-engine/internal/index/go_embedded_fields_test.go
+@@ -0,0 +1,37 @@
++package index
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestIndexGoEmbeddedFieldsAfterUpgrade(t *testing.T) {
++	dir := t.TempDir()
++	src := "package example\ntype C struct { *pkg.Box[int]; io.Reader; Named string }\n"
++	if err := os.WriteFile(filepath.Join(dir, "fields.go"), []byte(src), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	s := openStore(t)
++	if _, err := Index(s, dir, nil); err != nil {
++		t.Fatal(err)
++	}
++	fileID, err := s.FileID("fields.go")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := s.ReplaceFileGraph(fileID, nil, nil, nil, nil); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.SetMeta("index_version", "older-build"); err != nil {
++		t.Fatal(err)
++	}
++	if sum, err := Index(s, dir, nil); err != nil || sum.Parsed != 1 {
++		t.Fatalf("upgrade reindex: %+v, %v", sum, err)
++	}
++	for _, name := range []string{"Box", "Reader", "Named"} {
++		if hits, err := s.SymbolsByOwnerAndName("C", name, ".", 10); err != nil || len(hits) != 1 {
++			t.Errorf("field %s after upgrade: %+v, %v", name, hits, err)
++		}
++	}
++}
+diff --git a/packages/prowl-engine/internal/index/python_named_expression_test.go b/packages/prowl-engine/internal/index/python_named_expression_test.go
+new file mode 100644
+index 0000000000..7298bbce43
+--- /dev/null
++++ b/packages/prowl-engine/internal/index/python_named_expression_test.go
+@@ -0,0 +1,60 @@
++package index
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestIndexPythonNamedExpressionsAfterUpgrade(t *testing.T) {
++	dir := t.TempDir()
++	source := `if (match := find()):
++    pass
++items = [x for x in values if (last := x)]
++class First:
++    if (field := find()):
++        pass
++class Second:
++    if (field := find()):
++        pass
++def helper():
++    if (local := find()):
++        pass
++`
++	if err := os.WriteFile(filepath.Join(dir, "sample.py"), []byte(source), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	s := openStore(t)
++	if _, err := Index(s, dir, nil); err != nil {
++		t.Fatal(err)
++	}
++	id, err := s.FileID("sample.py")
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Simulate an old, incomplete index retaining the original file hash.
++	if err := s.ReplaceFileGraph(id, nil, nil, nil, nil); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.SetMeta("index_version", "older-build"); err != nil {
++		t.Fatal(err)
++	}
++	if sum, err := Index(s, dir, nil); err != nil || sum.Parsed != 1 {
++		t.Fatalf("upgrade reindex: %+v, %v", sum, err)
++	}
++	for _, name := range []string{"match", "last"} {
++		if hits, err := s.SymbolsByName(name, 10); err != nil || len(hits) != 1 {
++			t.Errorf("module symbol %s: %+v, %v", name, hits, err)
++		}
++	}
++	for _, owner := range []string{"First", "Second"} {
++		if hits, err := s.SymbolsByOwnerAndName(owner, "field", ".", 10); err != nil || len(hits) != 1 {
++			t.Errorf("%s.field: %+v, %v", owner, hits, err)
++		}
++	}
++	for _, name := range []string{"local", "x"} {
++		if hits, err := s.SymbolsByName(name, 10); err != nil || len(hits) != 0 {
++			t.Errorf("unexpected local %s: %+v, %v", name, hits, err)
++		}
++	}
++}
+diff --git a/packages/prowl-engine/internal/index/version_test.go b/packages/prowl-engine/internal/index/version_test.go
+index 8f17428609..60427c018c 100644
+--- a/packages/prowl-engine/internal/index/version_test.go
++++ b/packages/prowl-engine/internal/index/version_test.go
+@@ -185,3 +185,39 @@ func TestVersionChangeForcesReindex(t *testing.T) {
+ 		t.Fatalf("version change should force reparse: parsed=%d skipped=%d, want 1/0", sum.Parsed, sum.Skipped)
+ 	}
+ }
++
++func TestWorkerUpgradeIndexesExistingJavaRecordComponents(t *testing.T) {
++	dir := t.TempDir()
++	if err := os.WriteFile(filepath.Join(dir, "Point.java"), []byte("record Point(int x, int... samples) {}\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	s := openStore(t)
++	if _, err := Index(s, dir, nil); err != nil {
++		t.Fatal(err)
++	}
++	fileID, err := s.FileID("Point.java")
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Simulate the old extractor's incomplete graph while keeping its file hash.
++	if err := s.ReplaceFileGraph(fileID, nil, nil, nil, nil); err != nil {
++		t.Fatal(err)
++	}
++	if sum, err := Index(s, dir, nil); err != nil || sum.Skipped != 1 {
++		t.Fatalf("unchanged worker should skip file: %+v, %v", sum, err)
++	}
++	if hits, err := s.SymbolsByName("x", 10); err != nil || len(hits) != 0 {
++		t.Fatalf("expected old graph without component: %+v, %v", hits, err)
++	}
++	if err := s.SetMeta("index_version", "older-build"); err != nil {
++		t.Fatal(err)
++	}
++	if sum, err := Index(s, dir, nil); err != nil || sum.Parsed != 1 || sum.Skipped != 0 {
++		t.Fatalf("upgraded worker should reparse file: %+v, %v", sum, err)
++	}
++	for _, name := range []string{"x", "samples"} {
++		if hits, err := s.SymbolsByOwnerAndName("Point", name, ".", 10); err != nil || len(hits) != 1 {
++			t.Errorf("component %s after upgrade: %+v, %v", name, hits, err)
++		}
++	}
++}
+diff --git a/packages/prowl-engine/internal/knowledge/lint.go b/packages/prowl-engine/internal/knowledge/lint.go
+index 7bd9f0a584..684ff4ce3f 100644
+--- a/packages/prowl-engine/internal/knowledge/lint.go
++++ b/packages/prowl-engine/internal/knowledge/lint.go
+@@ -1,8 +1,10 @@
+ package knowledge
+ 
+ import (
++	"context"
++	"errors"
+ 	"fmt"
+-	"io/fs"
++	"io"
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
+@@ -25,45 +27,98 @@ type Finding struct {
+ // Lint validates a bundle permissively. Malformed documents and stale evidence
+ // become findings; one bad concept does not make the rest unreadable.
+ func (r *Repository) Lint(sourceRoot string, resolve SymbolResolver) ([]Finding, error) {
++	root, err := os.OpenRoot(r.Root)
++	if os.IsNotExist(err) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	defer root.Close()
++	source, err := os.OpenRoot(sourceRoot)
++	if err != nil {
++		return nil, err
++	}
++	defer source.Close()
++	return NewPinnedRepository(root, r.Codec).LintPinned(context.Background(), source, resolve, ListLimits{Documents: MaxListDocuments, Entries: MaxListEntries})
++}
++
++// LintPinned reads the bundle and anchors only through the caller's pinned roots.
++func (r *Repository) LintPinned(ctx context.Context, source *os.Root, resolve SymbolResolver, limits ListLimits) ([]Finding, error) {
++	if r.pinnedRoot == nil {
++		return nil, errors.New("lint requires a pinned repository")
++	}
++	if source == nil || limits.Documents <= 0 || limits.Entries <= 0 {
++		return nil, errors.New("lint requires a source root and positive limits")
++	}
+ 	type parsed struct {
+ 		doc   *Document
+ 		links []string
+ 	}
+ 	var documents []parsed
+ 	var findings []Finding
+-	err := filepath.WalkDir(r.Root, func(path string, entry fs.DirEntry, err error) error {
+-		if err != nil {
++	entries := 1
++	var walk func(string) error
++	walk = func(dir string) error {
++		if err := ctx.Err(); err != nil {
+ 			return err
+ 		}
+-		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".md") {
+-			return nil
+-		}
+-		base := strings.ToLower(entry.Name())
+-		if base == "index.md" || base == "log.md" {
+-			return nil
+-		}
+-		rel, err := filepath.Rel(r.Root, path)
++		h, err := r.pinnedRoot.Open(dir)
+ 		if err != nil {
+ 			return err
+ 		}
+-		rel = filepath.ToSlash(rel)
+-		data, err := readRootFile(r.Root, rel, MaxDocumentBytes)
+-		if err != nil {
+-			return err
++		children, readErr := h.ReadDir(limits.Entries - entries + 1)
++		closeErr := h.Close()
++		if readErr != nil && !errors.Is(readErr, io.EOF) {
++			return readErr
+ 		}
+-		doc, err := r.Codec.Parse(rel, data)
+-		if err != nil {
+-			findings = append(findings, Finding{Code: "knowledge.invalid_document", Severity: "error", Path: rel, Message: err.Error()})
+-			return nil
++		if closeErr != nil {
++			return closeErr
++		}
++		if len(children) > limits.Entries-entries {
++			return &EntryLimitError{Limit: limits.Entries}
++		}
++		entries += len(children)
++		sort.Slice(children, func(i, j int) bool { return children[i].Name() < children[j].Name() })
++		for _, entry := range children {
++			if err := ctx.Err(); err != nil {
++				return err
++			}
++			rel := entry.Name()
++			if dir != "." {
++				rel = filepath.Join(dir, rel)
++			}
++			if entry.IsDir() {
++				if err := walk(rel); err != nil {
++					return err
++				}
++				continue
++			}
++			if !strings.EqualFold(filepath.Ext(entry.Name()), ".md") {
++				continue
++			}
++			base := strings.ToLower(entry.Name())
++			if base == "index.md" || base == "log.md" {
++				continue
++			}
++			if len(documents)+len(findings) >= limits.Documents {
++				return &DocumentLimitError{Limit: limits.Documents}
++			}
++			rel = filepath.ToSlash(rel)
++			data, err := r.readRootFile(rel, MaxDocumentBytes)
++			if err != nil {
++				return err
++			}
++			doc, err := r.Codec.Parse(rel, data)
++			if err != nil {
++				findings = append(findings, Finding{Code: "knowledge.invalid_document", Severity: "error", Path: rel, Message: err.Error()})
++				continue
++			}
++			documents = append(documents, parsed{doc: doc, links: localLinks(doc.Body)})
+ 		}
+-		links := localLinks(doc.Body)
+-		documents = append(documents, parsed{doc: doc, links: links})
+ 		return nil
+-	})
+-	if os.IsNotExist(err) {
+-		return nil, nil
+ 	}
+-	if err != nil {
++	if err := walk("."); err != nil {
+ 		return nil, err
+ 	}
+ 
+@@ -108,7 +163,7 @@ func (r *Repository) Lint(sourceRoot string, resolve SymbolResolver) ([]Finding,
+ 			}
+ 		}
+ 		for _, anchor := range doc.Prowl.Anchors {
+-			check := CheckAnchorResolved(sourceRoot, anchor, resolve)
++			check := checkAnchorWithReader(anchor, resolve, func(path string) ([]byte, error) { return readFileInRoot(source, path, MaxDocumentBytes) })
+ 			switch check.Status {
+ 			case AnchorStale:
+ 				where := fmt.Sprintf("%s:%d-%d", anchor.Path, anchor.LineStart, anchor.LineEnd)
+diff --git a/packages/prowl-engine/internal/knowledge/lint_test.go b/packages/prowl-engine/internal/knowledge/lint_test.go
+index 5b2e3dab84..1c558e8da6 100644
+--- a/packages/prowl-engine/internal/knowledge/lint_test.go
++++ b/packages/prowl-engine/internal/knowledge/lint_test.go
+@@ -1,6 +1,7 @@
+ package knowledge_test
+ 
+ import (
++	"context"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -168,3 +169,62 @@ func hasFinding(findings []knowledge.Finding, code string) bool {
+ 	}
+ 	return false
+ }
++
++func TestLintPinnedKeepsWorkspaceAndBundleAfterPathSwap(t *testing.T) {
++	root := t.TempDir()
++	bundlePath := filepath.Join(root, "bundle")
++	sourcePath := filepath.Join(root, "source")
++	for _, path := range []string{bundlePath, sourcePath} {
++		if err := os.Mkdir(path, 0700); err != nil {
++			t.Fatal(err)
++		}
++	}
++	source := []byte("original\n")
++	if err := os.WriteFile(filepath.Join(sourcePath, "file.go"), source, 0600); err != nil {
++		t.Fatal(err)
++	}
++	hash, err := knowledge.HashRegion(source, 1, 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	doc := "---\ntype: Decision\ntitle: Original\nprowl:\n  anchors:\n    - path: file.go\n      line_start: 1\n      line_end: 1\n      content_hash: " + hash + "\n---\n"
++	if err := os.WriteFile(filepath.Join(bundlePath, "original.md"), []byte(doc), 0600); err != nil {
++		t.Fatal(err)
++	}
++	bundle, err := os.OpenRoot(bundlePath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer bundle.Close()
++	workspace, err := os.OpenRoot(sourcePath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer workspace.Close()
++	for _, path := range []string{bundlePath, sourcePath} {
++		if err := os.Rename(path, path+"-old"); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.Mkdir(path, 0700); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := os.WriteFile(filepath.Join(sourcePath, "file.go"), []byte("changed\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(bundlePath, "malformed.md"), []byte("---\ntitle: [broken\n---\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	findings, err := knowledge.NewPinnedRepository(bundle, okfv01.Codec{}).LintPinned(context.Background(), workspace, nil, knowledge.ListLimits{Documents: 10, Entries: 10})
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, f := range findings {
++		if f.Code == "knowledge.stale_anchor" || f.Code == "knowledge.invalid_document" {
++			t.Fatalf("used replacement roots: %+v", findings)
++		}
++	}
++	if _, err := knowledge.NewPinnedRepository(bundle, okfv01.Codec{}).LintPinned(context.Background(), workspace, nil, knowledge.ListLimits{Documents: 10, Entries: 1}); err == nil {
++		t.Fatal("expected bounded traversal failure")
++	}
++}
+diff --git a/packages/prowl-engine/internal/parse/extract/go.go b/packages/prowl-engine/internal/parse/extract/go.go
+index 6e979b66e1..2476814b29 100644
+--- a/packages/prowl-engine/internal/parse/extract/go.go
++++ b/packages/prowl-engine/internal/parse/extract/go.go
+@@ -22,6 +22,7 @@ const goSCM = `
+ (method_declaration name: (field_identifier) @method.name) @method.def
+ (method_elem name: (field_identifier) @interface.method.name) @interface.method.def
+ (field_declaration name: (field_identifier) @field.name) @field.def
++(field_declaration !name type: (_) @embedded.type) @embedded.def
+ (type_spec name: (type_identifier) @type.name) @type.def
+ (type_alias name: (type_identifier) @type.name) @type.def
+ (source_file (const_declaration (const_spec) @const.def))
+@@ -73,6 +74,27 @@ func (goExtractor) Extract(src []byte) (Result, error) {
+ 			}
+ 			r.Symbols = append(r.Symbols, symbol)
+ 		}
++		if n, ok := capNode(caps, "embedded.type"); ok {
++			d, _ := capNode(caps, "embedded.def")
++			if n.Type() == "generic_type" {
++				n = n.ChildByFieldName("type")
++			}
++			if n.Type() == "qualified_type" {
++				n = n.ChildByFieldName("name")
++			}
++			if n.Type() == "type_identifier" {
++				symbol := Symbol{Name: n.Content(src), Kind: "field", Signature: signatureOf(d, src), StartLine: line(n), EndLine: endLine(d), NameOffset: int(n.StartByte()) + 1}
++				parent := d.Parent().Parent().Parent()
++				if parent.Type() == "type_spec" || parent.Type() == "type_alias" {
++					owner := parent.ChildByFieldName("name")
++					if !owner.IsNull() {
++						symbol.Parent = owner.Content(src)
++						symbol.ParentOffset = int(owner.StartByte()) + 1
++					}
++				}
++				r.Symbols = append(r.Symbols, symbol)
++			}
++		}
+ 		if n, ok := capNode(caps, "type.name"); ok {
+ 			end, sig := line(n), ""
+ 			if d, ok := capNode(caps, "type.def"); ok {
+diff --git a/packages/prowl-engine/internal/parse/extract/go_embedded_fields_test.go b/packages/prowl-engine/internal/parse/extract/go_embedded_fields_test.go
+new file mode 100644
+index 0000000000..7a51c5d19b
+--- /dev/null
++++ b/packages/prowl-engine/internal/parse/extract/go_embedded_fields_test.go
+@@ -0,0 +1,43 @@
++package extract
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestGoEmbeddedFields(t *testing.T) {
++	src := "package x\ntype C struct { Base; *Other; io.Reader; *pkg.Box[int]; Named string }\n"
++	result := mustExtract(t, "go", src)
++	counts := map[string]int{}
++	for _, symbol := range result.Symbols {
++		if symbol.Kind != "field" {
++			continue
++		}
++		counts[symbol.Name]++
++		if symbol.Parent != "C" || symbol.ParentOffset == 0 || symbol.NameOffset == 0 || !strings.HasPrefix(src[symbol.NameOffset-1:], symbol.Name) {
++			t.Errorf("invalid field ownership or position: %+v", symbol)
++		}
++	}
++	for _, name := range []string{"Base", "Other", "Reader", "Box", "Named"} {
++		if counts[name] != 1 {
++			t.Errorf("field %s count = %d, want 1: %v", name, counts[name], counts)
++		}
++	}
++}
++
++func TestGoEmbeddedFieldOwnersAndIncompleteCode(t *testing.T) {
++	src := "package x\ntype Alias = struct { *pkg.Box[int] }\ntype Outer struct { Inner struct { io.Reader }; *Base }\ntype Broken struct { pkg. }\n"
++	result := mustExtract(t, "go", src)
++	owners := map[string]string{}
++	for _, symbol := range result.Symbols {
++		if symbol.Kind == "field" {
++			owners[symbol.Name] = symbol.Parent
++		}
++	}
++	for name, want := range map[string]string{"Box": "Alias", "Inner": "Outer", "Reader": "", "Base": "Outer"} {
++		got, ok := owners[name]
++		if !ok || got != want {
++			t.Errorf("field %s owner = %q (present %v), want %q; got %v", name, got, ok, want, owners)
++		}
++	}
++}
+diff --git a/packages/prowl-engine/internal/parse/extract/java.go b/packages/prowl-engine/internal/parse/extract/java.go
+index 1f1630f2a1..c0d8677990 100644
+--- a/packages/prowl-engine/internal/parse/extract/java.go
++++ b/packages/prowl-engine/internal/parse/extract/java.go
+@@ -16,6 +16,8 @@ const javaSCM = `
+ (constructor_declaration name: (identifier) @method.name) @method.def
+ (compact_constructor_declaration name: (identifier) @method.name) @method.def
+ (field_declaration (variable_declarator name: (identifier) @variable.name)) @variable.def
++(record_declaration parameters: (formal_parameters (formal_parameter name: (identifier) @variable.name) @variable.def))
++(record_declaration parameters: (formal_parameters (spread_parameter (variable_declarator name: (identifier) @variable.name)) @variable.def))
+ (import_declaration (scoped_identifier) @import.path)
+ `
+ 
+diff --git a/packages/prowl-engine/internal/parse/extract/java_test.go b/packages/prowl-engine/internal/parse/extract/java_test.go
+index ecbc652af2..b0baddf4ed 100644
+--- a/packages/prowl-engine/internal/parse/extract/java_test.go
++++ b/packages/prowl-engine/internal/parse/extract/java_test.go
+@@ -35,3 +35,23 @@ func TestJavaExtractor(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestJavaRecordComponentsIndexedAsOwnedFields(t *testing.T) {
++	result := mustExtract(t, "java", `record Point(int x, String label, int... samples) { Point { int local = 1; } }`)
++	for _, name := range []string{"x", "label", "samples"} {
++		var matches []Symbol
++		for _, symbol := range result.Symbols {
++			if symbol.Name == name && symbol.Kind == "variable" {
++				matches = append(matches, symbol)
++			}
++		}
++		if len(matches) != 1 || matches[0].Parent != "Point" || matches[0].ParentOffset == 0 {
++			t.Errorf("record component %s: got %+v", name, matches)
++		}
++	}
++	for _, symbol := range result.Symbols {
++		if symbol.Name == "local" && symbol.Kind == "variable" {
++			t.Errorf("constructor local indexed as field: %+v", symbol)
++		}
++	}
++}
+diff --git a/packages/prowl-engine/internal/parse/extract/python.go b/packages/prowl-engine/internal/parse/extract/python.go
+index 5cab356309..26f3f36cc6 100644
+--- a/packages/prowl-engine/internal/parse/extract/python.go
++++ b/packages/prowl-engine/internal/parse/extract/python.go
+@@ -14,6 +14,7 @@ func (pythonExtractor) Lang() string { return "python" }
+ 
+ const pythonSCM = `
+ (assignment) @value.def
++(named_expression name: (identifier) @named.name) @named.def
+ (for_statement left: (_) @loop.pattern) @loop.def
+ (with_item value: (as_pattern alias: (as_pattern_target (_) @with.pattern))) @with.def
+ (function_definition name: (identifier) @func.name) @func.def
+@@ -51,6 +52,11 @@ func (pythonExtractor) Extract(src []byte) (Result, error) {
+ 				appendPythonValue(&r, n, d, src)
+ 			}
+ 		}
++		if d, ok := capNode(caps, "named.def"); ok {
++			if n, ok := capNode(caps, "named.name"); ok {
++				appendPythonNamedValue(&r, n, d, src)
++			}
++		}
+ 		if _, ok := capNode(caps, "loop.def"); ok {
+ 			if n, ok := capNode(caps, "loop.pattern"); ok {
+ 				appendPythonValue(&r, n, n, src)
+@@ -135,10 +141,22 @@ func pythonDocstring(def sitter.Node, src []byte) string {
+ }
+ 
+ func appendPythonValue(r *Result, node, definition sitter.Node, src []byte) {
++	appendPythonScopedValue(r, node, definition, src, false)
++}
++
++func appendPythonNamedValue(r *Result, node, definition sitter.Node, src []byte) {
++	appendPythonScopedValue(r, node, definition, src, true)
++}
++
++func appendPythonScopedValue(r *Result, node, definition sitter.Node, src []byte, named bool) {
+ 	for parent := node.Parent(); !parent.IsNull(); parent = parent.Parent() {
+ 		switch parent.Type() {
+-		case "function_definition", "lambda", "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression":
++		case "function_definition", "lambda":
+ 			return
++		case "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression":
++			if !named {
++				return
++			}
+ 		case "class_definition":
+ 			name := parent.ChildByFieldName("name")
+ 			if name.IsNull() {
+diff --git a/packages/prowl-engine/internal/parse/extract/python_named_expression_test.go b/packages/prowl-engine/internal/parse/extract/python_named_expression_test.go
+new file mode 100644
+index 0000000000..b8028900d6
+--- /dev/null
++++ b/packages/prowl-engine/internal/parse/extract/python_named_expression_test.go
+@@ -0,0 +1,40 @@
++package extract
++
++import "testing"
++
++func TestPythonNamedExpressionsRespectScope(t *testing.T) {
++	source := `if (match := find()):
++    pass
++values = [x for x in items if (last := x)]
++class Outer:
++    if (field := find()):
++        pass
++    def method(self):
++        if (local := find()):
++            pass
++def helper():
++    if (other_local := find()):
++        pass
++`
++	result := mustExtract(t, "python", source)
++	found := map[string]Symbol{}
++	for _, symbol := range result.Symbols {
++		if symbol.Kind == "variable" {
++			found[symbol.Name] = symbol
++		}
++	}
++	if v, ok := found["match"]; !ok || v.Parent != "" || v.NameOffset == 0 {
++		t.Errorf("module assignment: %+v", v)
++	}
++	if v, ok := found["last"]; !ok || v.Parent != "" || v.NameOffset == 0 {
++		t.Errorf("comprehension assignment: %+v", v)
++	}
++	if v, ok := found["field"]; !ok || v.Parent != "Outer" || v.ParentOffset == 0 {
++		t.Errorf("class assignment: %+v", v)
++	}
++	for _, name := range []string{"local", "other_local"} {
++		if _, ok := found[name]; ok {
++			t.Errorf("indexed function local %s", name)
++		}
++	}
++}
+diff --git a/packages/prowl-engine/internal/parse/extract/ruby.go b/packages/prowl-engine/internal/parse/extract/ruby.go
+index c805ba5d95..0bd1fd156b 100644
+--- a/packages/prowl-engine/internal/parse/extract/ruby.go
++++ b/packages/prowl-engine/internal/parse/extract/ruby.go
+@@ -33,7 +33,7 @@ func (rubyExtractor) Extract(src []byte) (Result, error) {
+ 				end, cx, sig = endLine(d), complexity(d, "ruby"), signatureOf(d, src)
+ 			}
+ 			symbol := Symbol{Name: n.Content(src), Kind: "method", Signature: sig, StartLine: line(n), EndLine: end, Complexity: cx, NameOffset: int(n.StartByte()) + 1}
+-			if d := n.Parent(); d.Type() == "method" {
++			if d := n.Parent(); d.Type() == "method" || (d.Type() == "singleton_method" && d.NamedChildCount() > 0 && d.NamedChild(0).Type() == "self") {
+ 				for parent := d.Parent(); !parent.IsNull(); parent = parent.Parent() {
+ 					switch parent.Type() {
+ 					case "method", "singleton_method", "lambda", "block":
+diff --git a/packages/prowl-engine/internal/parse/extract/ruby_test.go b/packages/prowl-engine/internal/parse/extract/ruby_test.go
+index 3d09bd74e3..7c86e9e213 100644
+--- a/packages/prowl-engine/internal/parse/extract/ruby_test.go
++++ b/packages/prowl-engine/internal/parse/extract/ruby_test.go
+@@ -2,6 +2,26 @@ package extract
+ 
+ import "testing"
+ 
++func TestRubySingletonMethodOwners(t *testing.T) {
++	src := "class First\n def self.shared; end\n def Other.foreign; end\nend\nclass Second\n def self.shared; end\nend\n"
++	r := mustExtract(t, "ruby", src)
++	var owners []string
++	for _, symbol := range r.Symbols {
++		if symbol.Name == "shared" {
++			owners = append(owners, symbol.Parent)
++			if symbol.ParentOffset == 0 || symbol.NameOffset == 0 {
++				t.Errorf("missing offsets: %+v", symbol)
++			}
++		}
++		if symbol.Name == "foreign" && symbol.Parent == "First" {
++			t.Errorf("explicit receiver must not be attributed to lexical class: %+v", symbol)
++		}
++	}
++	if len(owners) != 2 || owners[0] != "First" || owners[1] != "Second" {
++		t.Fatalf("owners: %v", owners)
++	}
++}
++
+ func TestRubyRequireOnlyLiteralCalls(t *testing.T) {
+ 	src := "require_relative 'local'\nrequire_relative \"#{dynamic}/partial\"\nother.require_relative 'foreign'\n"
+ 	r := mustExtract(t, "ruby", src)

@@ -1,0 +1,38 @@
+{
+  "label": "installed-prowl-skill",
+  "source": "/home/nero/.config/prowl/skills/prowl",
+  "comparison": null,
+  "skipped": [],
+  "files": [
+    {
+      "path": "SKILL.md",
+      "sha256": "bb7a1b7f8ab730b10029d9aca250e9eea4a1c7f6766709e92744293faec3dc56",
+      "bytes": 2764
+    },
+    {
+      "path": "skills/code-search/SKILL.md",
+      "sha256": "2c2f020a55380b55f5351de3c7aa2fd8148b7922b19b2ea4af496c3098dd9313",
+      "bytes": 2775
+    },
+    {
+      "path": "skills/issue-resolution/SKILL.md",
+      "sha256": "053646fb62fb3285107c12be96e14ecd4a0786c27afed9cbf6335ec0b92340ee",
+      "bytes": 4230
+    },
+    {
+      "path": "skills/prowl-change-safety/SKILL.md",
+      "sha256": "02b29930fcb1c8737e6ab0589a007f34b7b53ebea7957e0c6a5f614ae40fee64",
+      "bytes": 1825
+    },
+    {
+      "path": "skills/prowl-durable-knowledge/SKILL.md",
+      "sha256": "2118cbd0a6c3c1385370b5baba8408acb6772e0be86e83d21006506d291a3aeb",
+      "bytes": 2009
+    },
+    {
+      "path": "skills/prowl-pr-review/SKILL.md",
+      "sha256": "c869187ba21bb5e9e462544fe4b81a4738b18baec0a5049e90e7606113bd9037",
+      "bytes": 6967
+    }
+  ]
+}

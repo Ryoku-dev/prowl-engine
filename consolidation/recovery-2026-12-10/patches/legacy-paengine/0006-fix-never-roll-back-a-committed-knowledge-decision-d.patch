@@ -1,0 +1,167 @@
+From 2d4609e3dde32bdd1a14bd86761170aae9a3a8cc Mon Sep 17 00:00:00 2001
+From: Carlos <90535780+neur0map@users.noreply.github.com>
+Date: Sun, 13 Sep 2026 14:25:28 -0400
+Subject: [PATCH 6/9] fix: never roll back a committed knowledge decision
+ during recovery
+
+---
+ .../knowledge/decision_transaction.go         |  25 +++--
+ .../knowledge/decision_transaction_test.go    | 103 ++++++++++++++++++
+ 2 files changed, 118 insertions(+), 10 deletions(-)
+ create mode 100644 internal/paengine/internal/knowledge/decision_transaction_test.go
+
+diff --git a/internal/paengine/internal/knowledge/decision_transaction.go b/internal/paengine/internal/knowledge/decision_transaction.go
+index 85c3bccf..ee8aefea 100644
+--- a/internal/paengine/internal/knowledge/decision_transaction.go
++++ b/internal/paengine/internal/knowledge/decision_transaction.go
+@@ -134,6 +134,21 @@ func (inbox *ReviewInbox) recoverDecisionTransaction(id string) error {
+ 	if err := inbox.validDecisionTransaction(transaction, id); err != nil {
+ 		return err
+ 	}
++	// A stored decision proves accept() already wrote the proposal record, its
++	// final step before removing this journal, so the canonical target and audit
++	// are committed. A later decision may have rewritten the shared index/log
++	// since, so reconcile the journal instead of rolling the committed target
++	// back to its pre-decision snapshot.
++	stored, err := inbox.load(id)
++	if err != nil {
++		return err
++	}
++	if stored.Decision != nil {
++		if !sameProposal(*stored, transaction.Proposal) {
++			return errors.New("proposal decision transaction conflicts with proposal record")
++		}
++		return inbox.removeDecisionTransaction(id)
++	}
+ 	original := volatileSnapshots(transaction.Snapshots)
+ 	results := volatileSnapshots(transaction.Results)
+ 	current, err := snapshotBundleFiles(inbox.Repository, transaction.Proposal.TargetPath, "index.md", "log.md")
+@@ -146,16 +161,6 @@ func (inbox *ReviewInbox) recoverDecisionTransaction(id string) error {
+ 		return candidateErr
+ 	}
+ 	if candidateMatches && snapshotsMatch(current, results) {
+-		stored, err := inbox.load(id)
+-		if err != nil {
+-			return err
+-		}
+-		if stored.Decision != nil {
+-			if !sameProposal(*stored, transaction.Proposal) {
+-				return errors.New("proposal decision transaction conflicts with proposal record")
+-			}
+-			return inbox.removeDecisionTransaction(id)
+-		}
+ 		if stored.Status != "proposed" || !sameProposal(*stored, transaction.Proposal, "Decision", "Status", "ReviewedAt") {
+ 			return errors.New("proposal decision transaction conflicts with proposal record")
+ 		}
+diff --git a/internal/paengine/internal/knowledge/decision_transaction_test.go b/internal/paengine/internal/knowledge/decision_transaction_test.go
+new file mode 100644
+index 00000000..698d8dc6
+--- /dev/null
++++ b/internal/paengine/internal/knowledge/decision_transaction_test.go
+@@ -0,0 +1,103 @@
++package knowledge
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++)
++
++// stubCodec satisfies the Codec interface for tests that never marshal or parse
++// a document (recovery works on snapshots and the proposal record directly).
++type stubCodec struct{}
++
++func (stubCodec) Parse(path string, _ []byte) (*Document, error) { return &Document{Path: path}, nil }
++func (stubCodec) Marshal(doc *Document) ([]byte, error)          { return []byte(doc.Path), nil }
++
++// TestRecoverDecisionKeepsCommittedTargetAfterLaterDecision reproduces a crash
++// window: a proposal's accept committed its canonical files and proposal record
++// but crashed before removing its journal, and a later decision then rewrote the
++// shared index/log. Recovery must reconcile the stale journal, never roll the
++// already-committed target back to its pre-decision snapshot.
++func TestRecoverDecisionKeepsCommittedTargetAfterLaterDecision(t *testing.T) {
++	t.Parallel()
++	root := t.TempDir()
++	repo := NewRepository(filepath.Join(root, "knowledge"), stubCodec{})
++	require.NoError(t, repo.Init())
++	inbox := NewReviewInbox(filepath.Join(root, "proposals"), repo)
++
++	const id = "prop1"
++	target := "lessons/cost.md"
++	targetContent := []byte("---\ntitle: Cumulative cost\n---\nCharges add to the running total.\n")
++	indexA := []byte("# Knowledge\n\n- [Cumulative cost](lessons/cost.md)\n")
++	logA := []byte("# Knowledge log\n\n- accepted lessons/cost.md\n")
++	candidate := []byte("candidate bytes")
++
++	// The committed on-disk state produced by a successful accept.
++	require.NoError(t, os.MkdirAll(filepath.Join(repo.Root, "lessons"), 0o755))
++	require.NoError(t, os.WriteFile(filepath.Join(repo.Root, target), targetContent, 0o644))
++	require.NoError(t, os.WriteFile(filepath.Join(repo.Root, "index.md"), indexA, 0o644))
++	require.NoError(t, os.WriteFile(filepath.Join(repo.Root, "log.md"), logA, 0o644))
++	require.NoError(t, os.MkdirAll(filepath.Join(inbox.Root, id), 0o755))
++	require.NoError(t, os.WriteFile(filepath.Join(inbox.Root, id, "candidate.md"), candidate, 0o644))
++
++	audit := DecisionAudit{
++		SchemaVersion:   decisionAuditSchemaVersion,
++		ProposalID:      id,
++		Action:          DecisionAccept,
++		IdempotencyKey:  "key-1",
++		PrincipalID:     "tester",
++		ExpectedVersion: strings.Repeat("a", 64),
++		VersionBefore:   strings.Repeat("b", 64),
++		VersionAfter:    strings.Repeat("c", 64),
++		DecidedAt:       time.Now().UTC().Format(time.RFC3339Nano),
++		Rollback:        RollbackPlan{Paths: []string{target, "index.md", "log.md"}},
++	}
++	proposal := Proposal{
++		ID: id, Operation: "create", TargetPath: target,
++		CandidatePath: id + "/candidate.md", Status: "accepted",
++		Author: "test", CreatedAt: time.Now().UTC().Format(time.RFC3339),
++		ReviewedAt: time.Now().UTC().Format(time.RFC3339), Decision: &audit,
++	}
++	require.NoError(t, inbox.writeProposal(&proposal))
++
++	pre := persistentSnapshots([]fileSnapshot{
++		{path: target, mode: 0o644, exists: false},
++		{path: "index.md", data: []byte("# Knowledge\n"), mode: 0o644, exists: true},
++		{path: "log.md", data: []byte("# Knowledge log\n"), mode: 0o644, exists: true},
++	})
++	post := persistentSnapshots([]fileSnapshot{
++		{path: target, data: targetContent, mode: 0o644, exists: true},
++		{path: "index.md", data: indexA, mode: 0o644, exists: true},
++		{path: "log.md", data: logA, mode: 0o644, exists: true},
++	})
++	txn := &decisionTransaction{
++		SchemaVersion: decisionTransactionSchemaVersion,
++		Stage:         decisionTransactionCanonical,
++		Proposal:      proposal,
++		Audit:         audit,
++		Candidate:     candidate,
++		Snapshots:     pre,
++		Results:       post,
++	}
++	require.NoError(t, inbox.writeDecisionTransaction(txn))
++
++	// A later decision rewrote the shared index/log after this proposal
++	// committed but before its journal was cleaned up.
++	require.NoError(t, os.WriteFile(filepath.Join(repo.Root, "index.md"),
++		[]byte("# Knowledge\n\n- a later decision rewrote this\n"), 0o644))
++	require.NoError(t, os.WriteFile(filepath.Join(repo.Root, "log.md"),
++		[]byte("# Knowledge log\n\n- later entry\n"), 0o644))
++
++	require.NoError(t, inbox.recoverDecisionTransaction(id))
++
++	got, err := repo.ReadBundleFile(target)
++	require.NoError(t, err, "a committed target must survive recovery after a later decision")
++	require.Contains(t, string(got), "Cumulative cost",
++		"recovery must not roll a committed target back to its pre-decision state")
++	_, statErr := os.Stat(filepath.Join(inbox.Root, id, decisionTransactionFile))
++	require.True(t, os.IsNotExist(statErr), "recovery must remove the reconciled journal")
++}
+-- 
+2.56.1
+

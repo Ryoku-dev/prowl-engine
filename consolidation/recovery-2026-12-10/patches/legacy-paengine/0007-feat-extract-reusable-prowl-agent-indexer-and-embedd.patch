@@ -1,0 +1,452 @@
+From d28dffc72506b7546d6ba3e8d0de778d6403cb88 Mon Sep 17 00:00:00 2001
+From: Carlos <90535780+neur0map@users.noreply.github.com>
+Date: Sun, 13 Sep 2026 14:38:49 -0400
+Subject: [PATCH 7/9] feat: extract reusable prowl-agent indexer and embedded
+ index entrypoint
+
+---
+ .../paengine/internal/application/project.go  | 92 +++++++++++--------
+ internal/paengine/internal/cli/context.go     |  3 +-
+ internal/paengine/internal/cli/lsp.go         |  2 +-
+ internal/paengine/internal/cli/query.go       | 39 +-------
+ internal/paengine/internal/cli/restart.go     |  8 +-
+ internal/paengine/internal/cli/serve.go       | 33 ++++++-
+ internal/paengine/pkg/embedded/index.go       | 77 ++++++++++++++++
+ 7 files changed, 170 insertions(+), 84 deletions(-)
+ create mode 100644 internal/paengine/pkg/embedded/index.go
+
+diff --git a/internal/paengine/internal/application/project.go b/internal/paengine/internal/application/project.go
+index 06e76761..58e5a93e 100644
+--- a/internal/paengine/internal/application/project.go
++++ b/internal/paengine/internal/application/project.go
+@@ -34,10 +34,6 @@ type InferencerProvider func(context.Context, config.Config) assist.Inferencer
+ type Options struct {
+ 	EnableAI           bool
+ 	InferencerProvider InferencerProvider
+-	// VectorProgress, when set, receives semantic-index build progress. A binary
+-	// upgrade re-chunks the repository and so invalidates every vector; rebuilding
+-	// them is fast but not instant, and a transport that can report it should.
+-	VectorProgress func(index.VectorPass)
+ }
+ 
+ // inferencerEmbeds reports whether an inferencer can produce embeddings. A
+@@ -90,11 +86,10 @@ type Project struct {
+ 	// project state during assembly.
+ 	InitialRefresh RefreshResult
+ 
+-	refreshGate    chan struct{}
+-	vectorProgress func(index.VectorPass)
+-	closeOnce      sync.Once
+-	closeErr       error
+-	closed         atomic.Bool
++	refreshGate chan struct{}
++	closeOnce   sync.Once
++	closeErr    error
++	closed      atomic.Bool
+ 	// beforeIndex and afterIndex are package-private deterministic test seams.
+ 	beforeIndex func()
+ 	// afterIndex is a package-private test seam invoked while generation writes
+@@ -184,17 +179,16 @@ func assembleProject(
+ 		contextService.Reranker = reranker
+ 	}
+ 	project := &Project{
+-		Workspace:      state,
+-		Config:         cfg,
+-		Store:          database,
+-		Capabilities:   catalog,
+-		Query:          querier,
+-		Context:        contextService,
+-		Knowledge:      knowledgeRepo,
+-		Inferencer:     inferencer,
+-		ReadGuard:      readGuard,
+-		refreshGate:    make(chan struct{}, 1),
+-		vectorProgress: opts.VectorProgress,
++		Workspace:    state,
++		Config:       cfg,
++		Store:        database,
++		Capabilities: catalog,
++		Query:        querier,
++		Context:      contextService,
++		Knowledge:    knowledgeRepo,
++		Inferencer:   inferencer,
++		ReadGuard:    readGuard,
++		refreshGate:  make(chan struct{}, 1),
+ 	}
+ 	project.Review = review.NewService(review.ServiceOptions{
+ 		Root:          state.Root,
+@@ -221,21 +215,40 @@ func assembleProject(
+ 	return project, nil
+ }
+ 
++// implicitEmbedBudget bounds how long an implicit refresh may spend embedding.
++// A query, an editor save, or an MCP reindex must answer promptly, so none of
++// them may drain a whole repository's vector backlog inline -- on a large repo
++// that is a minute of local CPU in the middle of an agent turn. Each implicit
++// refresh still embeds a slice, so the semantic index warms on its own even
++// without a host, while the background index keeper does the draining.
++const implicitEmbedBudget = time.Second
++
++// implicitVectorBudget applies implicitEmbedBudget to an embedding pass.
++var implicitVectorBudget = index.VectorBudget{MaxDuration: implicitEmbedBudget}
++
+ // Refresh performs the shared deterministic reindex operation used by startup
+ // and transport-owned freshness watchers. It serializes refreshes but starts no
+-// background work itself.
++// background work itself, and bounds its embedding work so the caller answers
++// promptly.
+ func (p *Project) Refresh(ctx context.Context) (RefreshResult, error) {
+-	return p.refreshWithProgress(ctx, nil)
++	return p.refreshWithProgress(ctx, nil, implicitVectorBudget)
++}
++
++// RefreshFull performs the same refresh with no embedding budget, draining the
++// whole vector backlog before it returns. It is the explicit rebuild path, where
++// the caller asked for a complete index and is watching it happen.
++func (p *Project) RefreshFull(ctx context.Context) (RefreshResult, error) {
++	return p.refreshWithProgress(ctx, nil, index.VectorBudget{})
+ }
+ 
+-// Embedding is never rationed. It runs in-process against the bundled code
+-// embedder at roughly 650 chunks/second, so a repository's whole backlog is
+-// seconds to a minute of local CPU -- there is nothing to ration. This used to be
+-// capped per invocation because embeddings could be routed to a remote Ollama
+-// model at ~47 chunks/second, where a full build took tens of minutes; that path
+-// is gone. A binary upgrade re-chunks every file and so invalidates every vector,
+-// and draining here is what keeps semantic search whole immediately afterwards
+-// instead of creeping back a couple of seconds per command.
++// Embedding runs in-process against the bundled code embedder, fast enough that
++// a repository's whole backlog is seconds to a minute of local CPU. Draining it
++// inside a query is what used to make a first search after an upgrade stall for
++// that minute, so implicit refreshes now embed within implicitVectorBudget and
++// leave the rest to the background index keeper; only the explicit paths
++// (init, restart, a full refresh) drain without a bound. A binary upgrade
++// re-chunks every file and invalidates every vector, which is exactly the case
++// the keeper exists to absorb off the interactive path.
+ 
+ // withRefreshLock serializes derived-index mutation against other goroutines in
+ // this process and other prowl processes on the same project.
+@@ -266,7 +279,7 @@ func (p *Project) withRefreshLock(ctx context.Context, mutate func() error) erro
+ 	return errors.Join(mutate(), fileLock.Unlock())
+ }
+ 
+-func (p *Project) refreshWithProgress(ctx context.Context, report index.ProgressReporter) (RefreshResult, error) {
++func (p *Project) refreshWithProgress(ctx context.Context, report index.ProgressReporter, budget index.VectorBudget) (RefreshResult, error) {
+ 	reporter := report
+ 	if report != nil {
+ 		lastProgress := -1
+@@ -282,7 +295,7 @@ func (p *Project) refreshWithProgress(ctx context.Context, report index.Progress
+ 	err := p.withRefreshLock(ctx, func() error {
+ 		var err error
+ 		for range 2 {
+-			result, err = p.refresh(ctx, reporter, index.VectorBudget{})
++			result, err = p.refresh(ctx, reporter, budget)
+ 			if !errors.Is(err, errSourcesChanged) {
+ 				break
+ 			}
+@@ -402,7 +415,7 @@ func (p *Project) embedPass(ctx context.Context, budget index.VectorBudget) (ind
+ 	if p.Inferencer == nil || !inferencerEmbeds(p.Inferencer) {
+ 		return index.VectorPass{}, nil
+ 	}
+-	return index.BuildVectors(ctx, p.Store, p.Inferencer, p.embedModel(), budget, p.vectorProgress)
++	return index.BuildVectors(ctx, p.Store, p.Inferencer, p.embedModel(), budget, nil)
+ }
+ 
+ // embedModel is the model identity stored vectors are keyed by.
+@@ -432,11 +445,12 @@ func (p *Project) BuildSemanticIndex(ctx context.Context, progress func(index.Ve
+ }
+ 
+ // ensureFresh brings the derived index up to date before any query is served. A
+-// stale structural index is reindexed and the embedding backlog is then drained,
+-// so a prowl upgrade heals itself on the next command: a new binary revision
+-// forces a full re-parse, which re-chunks every file and thereby invalidates
+-// every vector, and semantic search is whole again when the command answers
+-// rather than creeping back over hundreds of invocations.
++// stale structural index is reindexed -- that is what keeps a query's citations
++// honest -- while the embedding backlog is carried forward within
++// implicitVectorBudget. A prowl upgrade re-chunks every file and so invalidates
++// every vector; the query answers with lexical and structural results and the
++// background index keeper rebuilds the vectors, instead of the first search
++// after an upgrade stalling for the length of a full embedding pass.
+ func (p *Project) ensureFresh(ctx context.Context) (RefreshResult, error) {
+ 	opt := index.Options{Ignore: p.Config.Ignore, Languages: p.Config.Languages}
+ 	sig, sigErr := index.SignatureWithOptionsContext(ctx, p.Workspace.Root, opt)
+@@ -447,7 +461,7 @@ func (p *Project) ensureFresh(ctx context.Context) (RefreshResult, error) {
+ 	oldVersion, _ := p.Store.GetMeta("index_version")
+ 	indexState, _ := p.Store.GetMeta("index_state")
+ 	if sigErr == nil && indexState == "complete" && oldVersion == index.Version() && oldSig == strconv.FormatUint(sig, 16) {
+-		return p.refreshVectors(ctx, index.VectorBudget{})
++		return p.refreshVectors(ctx, implicitVectorBudget)
+ 	}
+ 	return p.Refresh(ctx)
+ }
+diff --git a/internal/paengine/internal/cli/context.go b/internal/paengine/internal/cli/context.go
+index dcac099e..38f967c6 100644
+--- a/internal/paengine/internal/cli/context.go
++++ b/internal/paengine/internal/cli/context.go
+@@ -4,7 +4,6 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
+-	"os"
+ 
+ 	"github.com/spf13/cobra"
+ 
+@@ -134,7 +133,7 @@ func addContextFlags(command *cobra.Command, mode *string, budgetTokens, budgetB
+ }
+ 
+ func openContextService(ctx context.Context) (*contextpacket.Service, func(), error) {
+-	project, err := application.OpenProject(ctx, "", application.Options{EnableAI: true, InferencerProvider: maybeInferencer, VectorProgress: semanticBuildReporter(os.Stderr)})
++	project, err := application.OpenProject(ctx, "", application.Options{EnableAI: true, InferencerProvider: maybeInferencer})
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+diff --git a/internal/paengine/internal/cli/lsp.go b/internal/paengine/internal/cli/lsp.go
+index 0dac5f19..5bf49fdf 100644
+--- a/internal/paengine/internal/cli/lsp.go
++++ b/internal/paengine/internal/cli/lsp.go
+@@ -19,7 +19,7 @@ import (
+ 
+ func openLSPProject(ctx context.Context) (*application.Project, error) {
+ 	return application.OpenProject(ctx, ".", application.Options{
+-		EnableAI: true, InferencerProvider: maybeInferencer, VectorProgress: semanticBuildReporter(os.Stderr),
++		EnableAI: true, InferencerProvider: maybeInferencer,
+ 	})
+ }
+ 
+diff --git a/internal/paengine/internal/cli/query.go b/internal/paengine/internal/cli/query.go
+index a401090d..766ce755 100644
+--- a/internal/paengine/internal/cli/query.go
++++ b/internal/paengine/internal/cli/query.go
+@@ -4,16 +4,13 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"io"
+-	"os"
+ 	"reflect"
+ 	"strconv"
+ 	"strings"
+-	"time"
+ 
+ 	"github.com/spf13/cobra"
+ 
+ 	"github.com/neur0map/prowl/internal/paengine/internal/application"
+-	"github.com/neur0map/prowl/internal/paengine/internal/index"
+ 	"github.com/neur0map/prowl/internal/paengine/internal/query"
+ 	"github.com/neur0map/prowl/internal/paengine/internal/store"
+ 	"github.com/neur0map/prowl/internal/paengine/internal/workspace"
+@@ -115,12 +112,12 @@ func capSlice(out any, limit int) any {
+ // openQuerier resolves the workspace, freshens the index incrementally, and
+ // builds a querier. It is shared by every read-only command. The returned closer
+ // must be called to release the store. needsAI adds the semantic layer when AI is
+-// enabled and reachable (and re-embeds during the refresh); structural commands
+-// pass false to skip the Ollama probe and stay fast.
++// enabled and reachable, and the refresh it runs embeds within a bounded budget
++// so the answer is never held up by a vector rebuild; structural commands pass
++// false to skip the embedder probe and stay fast.
+ func openQuerier(ctx context.Context, needsAI bool) (*query.Querier, *workspace.Workspace, *store.Store, func() error, error) {
+ 	project, err := application.OpenProject(ctx, ".", application.Options{
+ 		EnableAI: needsAI, InferencerProvider: maybeInferencer,
+-		VectorProgress: semanticBuildReporter(os.Stderr),
+ 	})
+ 	if err != nil {
+ 		return nil, nil, nil, nil, err
+@@ -128,36 +125,6 @@ func openQuerier(ctx context.Context, needsAI bool) (*query.Querier, *workspace.
+ 	return project.Query, project.Workspace, project.Store, project.Close, nil
+ }
+ 
+-// semanticBuildReporter narrates a semantic-index rebuild on stderr, but only once
+-// it is slow enough to notice. A prowl upgrade re-chunks the repository and so
+-// invalidates every vector; the rebuild is local and fast, yet on a large repo it
+-// is still tens of seconds, and an unexplained pause before the first answer looks
+-// like a hang. Incremental work after an edit finishes inside the grace period and
+-// prints nothing, so ordinary queries stay silent.
+-func semanticBuildReporter(out io.Writer) func(index.VectorPass) {
+-	const grace = 2 * time.Second
+-	start := time.Now()
+-	var announced bool
+-	var lastReport time.Time
+-	return func(pass index.VectorPass) {
+-		if time.Since(start) < grace {
+-			return
+-		}
+-		if !announced {
+-			announced = true
+-			fmt.Fprintln(out, "prowl-agent: rebuilding the semantic index after an update (one time; lexical search already works)")
+-		}
+-		if pass.Remaining > 0 && time.Since(lastReport) < time.Second {
+-			return
+-		}
+-		lastReport = time.Now()
+-		fmt.Fprintf(out, "\r  embedded %d, %d to go ...", pass.Embedded, pass.Remaining)
+-		if pass.Remaining == 0 {
+-			fmt.Fprintln(out)
+-		}
+-	}
+-}
+-
+ // newQueryCmd builds a thin subcommand that runs one querier method and prints
+ // the result. Humans get a readable TTY view; pipes keep token-lean TOON.
+ func newQueryCmd(use, short string, needsAI bool, args cobra.PositionalArgs, run func(context.Context, *query.Querier, []string) (any, error)) *cobra.Command {
+diff --git a/internal/paengine/internal/cli/restart.go b/internal/paengine/internal/cli/restart.go
+index 412ef268..43653460 100644
+--- a/internal/paengine/internal/cli/restart.go
++++ b/internal/paengine/internal/cli/restart.go
+@@ -35,9 +35,11 @@ func newRestartCmd(string) *cobra.Command {
+ 			if err := s.SetMeta("index_version", ""); err != nil { // force a full reparse
+ 				return err
+ 			}
+-			// Refresh through the shared project graph. Embedding remains best-effort,
+-			// so an Ollama or model issue cannot block the server stop below.
+-			msg, err := reindexer(project)(cmd.Context())
++			// Refresh through the shared project graph, draining the whole vector
++			// backlog: this is the explicit rebuild a user asked for. Embedding
++			// remains best-effort, so an Ollama or model issue cannot block the
++			// server stop below.
++			msg, err := fullReindexer(project)(cmd.Context())
+ 			if err != nil {
+ 				return err
+ 			}
+diff --git a/internal/paengine/internal/cli/serve.go b/internal/paengine/internal/cli/serve.go
+index 6e8011b3..55ab1096 100644
+--- a/internal/paengine/internal/cli/serve.go
++++ b/internal/paengine/internal/cli/serve.go
+@@ -76,10 +76,34 @@ func maybeInferencer(ctx context.Context, cfg config.Config) assist.Inferencer {
+ 	return nil
+ }
+ 
+-// reindexer formats the shared Project refresh operation for MCP and restart.
++// DefaultInferencer is the AI assembly policy the command tree uses, exposed so
++// an in-process host (the embedded facade) picks the same embedder and assist
++// backend as the CLI instead of reimplementing the choice.
++func DefaultInferencer(ctx context.Context, cfg config.Config) assist.Inferencer {
++	return maybeInferencer(ctx, cfg)
++}
++
++// reindexer formats the shared Project refresh operation for MCP and LSP, where
++// a reindex must answer the caller promptly and so leaves most of the vector
++// backlog to the background index keeper.
+ func reindexer(project *application.Project) func(context.Context) (string, error) {
++	return refreshMessage(project, project.Refresh)
++}
++
++// fullReindexer is reindexer's counterpart for `restart`, which drains the whole
++// vector backlog because the user asked for a complete rebuild and is watching
++// it happen.
++func fullReindexer(project *application.Project) func(context.Context) (string, error) {
++	return refreshMessage(project, project.RefreshFull)
++}
++
++// refreshMessage runs a project refresh and renders what it did: the structural
++// counts, the embedding outcome, and -- when the pass was bounded -- how much
++// semantic work is still outstanding, so a caller never has to guess whether
++// semantic search is whole.
++func refreshMessage(project *application.Project, refresh func(context.Context) (application.RefreshResult, error)) func(context.Context) (string, error) {
+ 	return func(ctx context.Context) (string, error) {
+-		result, err := project.Refresh(ctx)
++		result, err := refresh(ctx)
+ 		if err != nil {
+ 			return "", err
+ 		}
+@@ -90,12 +114,15 @@ func reindexer(project *application.Project) func(context.Context) (string, erro
+ 		} else if project.Inferencer != nil {
+ 			msg += fmt.Sprintf(" embedded=%d", result.Embedded)
+ 		}
++		if result.VectorsRemaining > 0 {
++			msg += fmt.Sprintf(" semantic_remaining=%d", result.VectorsRemaining)
++		}
+ 		return msg, nil
+ 	}
+ }
+ 
+ func openServeProject(ctx context.Context) (*application.Project, error) {
+-	return application.OpenProject(ctx, ".", application.Options{EnableAI: true, InferencerProvider: maybeInferencer, VectorProgress: semanticBuildReporter(os.Stderr)})
++	return application.OpenProject(ctx, ".", application.Options{EnableAI: true, InferencerProvider: maybeInferencer})
+ }
+ 
+ // newServeCmd is hidden: agents launch it via the injected .mcp.json.
+diff --git a/internal/paengine/pkg/embedded/index.go b/internal/paengine/pkg/embedded/index.go
+new file mode 100644
+index 00000000..80580937
+--- /dev/null
++++ b/internal/paengine/pkg/embedded/index.go
+@@ -0,0 +1,77 @@
++package embedded
++
++import (
++	"context"
++	"time"
++
++	"github.com/neur0map/prowl/internal/paengine/internal/application"
++	"github.com/neur0map/prowl/internal/paengine/internal/cli"
++	"github.com/neur0map/prowl/internal/paengine/internal/index"
++)
++
++// IndexProgress reports what one index refresh did for a project.
++type IndexProgress struct {
++	// Indexed, Parsed, Skipped, and Deleted count files in the structural pass.
++	Indexed int
++	Parsed  int
++	Skipped int
++	Deleted int
++
++	// Embedded is how many chunks gained a vector during this pass. Remaining is
++	// how many chunks still lack one afterwards, so zero means semantic search
++	// is whole.
++	Embedded  int
++	Remaining int
++
++	// Embedder reports whether an embedding backend was available at all. A host
++	// must not wait for vectors when it is false: no pass will ever produce them.
++	Embedder bool
++
++	// EmbeddingError is the best-effort embedding failure, if any. A host backs
++	// off rather than retrying a failing embedder in a tight loop.
++	EmbeddingError string
++}
++
++// Whole reports whether the semantic index is complete.
++func (p IndexProgress) Whole() bool { return p.Remaining == 0 }
++
++// RefreshIndex refreshes root's index in a single pass: the structural index is
++// brought up to date, embedding makes bounded progress, and the pass returns.
++//
++// It addresses root explicitly instead of through the process working directory,
++// so a host can keep a project's index warm in the background while queries,
++// which do swap the working directory, run against the same project. Embedding
++// is deliberately bounded: a caller that wants the whole backlog drained calls
++// this repeatedly, which keeps every acquisition of the project's refresh lock
++// short.
++func RefreshIndex(ctx context.Context, root string) (IndexProgress, error) {
++	project, err := application.OpenProject(ctx, root, application.Options{
++		EnableAI: true, InferencerProvider: cli.DefaultInferencer,
++	})
++	if err != nil {
++		return IndexProgress{}, err
++	}
++	defer func() { _ = project.Close() }()
++
++	initial := project.InitialRefresh
++	progress := IndexProgress{
++		Indexed:   initial.Summary.Indexed,
++		Parsed:    initial.Summary.Parsed,
++		Skipped:   initial.Summary.Skipped,
++		Deleted:   initial.Summary.Deleted,
++		Embedded:  initial.Embedded,
++		Remaining: initial.VectorsRemaining,
++		Embedder:  project.Inferencer != nil,
++	}
++	if initial.EmbeddingError != nil {
++		progress.EmbeddingError = initial.EmbeddingError.Error()
++	}
++	return progress, nil
++}
++
++// WatchProject watches root recursively, calling onChange once per debounced
++// burst of source changes, and blocks until ctx is cancelled. It is how a host
++// learns that a project changed instead of polling for it.
++func WatchProject(ctx context.Context, root string, debounce time.Duration, onChange func()) error {
++	return index.Watch(ctx, root, debounce, onChange)
++}
+-- 
+2.56.1
+

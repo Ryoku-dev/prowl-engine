@@ -1,0 +1,14 @@
+{
+  "label": "hyakki-gio-paths",
+  "source": "/home/nero/Work/hyakki(GIO)/app/internal/paths",
+  "comparison": null,
+  "note": "Excerpt: only path helpers the index engines use.",
+  "skipped": [],
+  "files": [
+    {
+      "path": "paths.go",
+      "sha256": "3743b5a55cf06f01cdf715c53da6e3b8ae72b27ef7fc170f2a5a6d24623d57dc",
+      "bytes": 1940
+    }
+  ]
+}

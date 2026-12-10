@@ -1,0 +1,23 @@
+{
+  "label": "hyakki-server-toolkit",
+  "source": "/home/nero/Work/hyakki-app/apps/server/src/mcp/toolkits/prowl",
+  "comparison": null,
+  "skipped": [],
+  "files": [
+    {
+      "path": "handlers.ts",
+      "sha256": "560f31c9e35389edb20b39b7298e28b87e700e22f1ce34c504f4b833d87e7323",
+      "bytes": 659
+    },
+    {
+      "path": "prowl.test.ts",
+      "sha256": "6d53e91e71444880d3b34f83743e5b991867d86f385cf4b7a6eb8a300dfcc02f",
+      "bytes": 2591
+    },
+    {
+      "path": "tools.ts",
+      "sha256": "98709c484a97b53777e604670835eb71a00a751ea8abbf0093650a2612c6d86a",
+      "bytes": 3726
+    }
+  ]
+}

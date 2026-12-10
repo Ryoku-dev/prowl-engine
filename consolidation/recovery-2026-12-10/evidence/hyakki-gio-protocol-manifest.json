@@ -1,0 +1,19 @@
+{
+  "label": "hyakki-gio-protocol",
+  "source": "/home/nero/Work/hyakki(GIO)/app/internal/protocol",
+  "comparison": null,
+  "note": "Excerpt: only declarations the index engines use, extracted transitively; Settings narrowed to its Index field.",
+  "skipped": [],
+  "files": [
+    {
+      "path": "methods.go",
+      "sha256": "f96e41cdb095236ce3822e4dce9d1e1ad3bbafe3202a393f91b9d2baf8559589",
+      "bytes": 148
+    },
+    {
+      "path": "types.go",
+      "sha256": "e4cda405eea8d523dfa87804b8d1abf9cec3e86e23aa5be98be49face0eaaab6",
+      "bytes": 6501
+    }
+  ]
+}

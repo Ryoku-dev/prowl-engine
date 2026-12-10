@@ -1,0 +1,20 @@
+Scope (after 2026-12-10 sanitation): code-intelligence engine forks and deltas, Prowl integration glue, small index excerpts with their embedding models, and provenance; no model gateway, provider catalogs, binaries, archives, bundles, credentials or runtime DBs
+
+Git metadata
+
+/home/nero/Work/prowl-engine
+5ba05eb922ff023e3cbc2b9a3768829179bca980 2026-10-07 04:34:41 +0000 chore: bump version to v0.17.2 (automated)
+
+/home/nero/Work/hyakki-app
+b3dfb2c3794d6ab33e9b2b6016bd38ad2c6146ec 2026-11-30 16:35:52 -0500 Merge pull request #30 from Ryoku-dev/upstream-fixes
+
+/home/nero/Work/hyakki(GIO)
+6e31deec8213728d111420c6f57397dc0f6fac78 2026-11-21 23:36:26 -0500 [docs] record the verified Hyakki extraction baseline
+
+/home/nero/Work/hyperion
+23362e315eef503cbd27d8b5525990f66fa80a44 2026-12-08 17:39:22 -0500 [release] Fetch the pinned Ryostore commit by id so updates build again
+
+/home/nero/Work/hyperion-accounts
+2cc2d663400e29df293f39bc4cd19775cc43e1e8 2026-11-19 09:17:05 -0500 [global] wayfire: remove the compositor and move its users off it
+
+Live integration unchanged: Oni delegates to external binary, no embedded Prowl engine there.

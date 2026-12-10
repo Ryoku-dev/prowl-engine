@@ -1,0 +1,27 @@
+/prowl
+/prowl-agent
+/dist/
+*.db
+*.db-shm
+*.db-wal
+.prowl/
+/.tmp/
+/web/node_modules/
+/web/test-results/
+/web/playwright-report/
+
+# Local-only planning and analysis notes (spec/plan/analysis); never pushed.
+/docs/superpowers/
+/docs/references.md
+/docs/[0-9][0-9][0-9][0-9]-*.md
+/.superpowers/
+
+# Isolated feature checkouts.
+/.worktrees/
+
+# Build output.
+/bin/
+
+# Prowl-generated local artifacts (from dogfooding in this repo).
+/AGENTS.md
+.prowl-setup.lock

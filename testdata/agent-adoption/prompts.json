@@ -1,0 +1,213 @@
+{
+  "tuning": [
+    {
+      "id": "tune-user-assets",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Where is the user-level skill installation plan assembled, and which function applies it?",
+      "class": "structural",
+      "expected_paths": ["internal/setup/user_skills.go"],
+      "expected_symbols": ["PlanUserSkills", "ApplyUserSkills"]
+    },
+    {
+      "id": "tune-health-rendering",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Explain how repository health findings are produced and rendered for terminal output, citing exact repository-relative file paths.",
+      "class": "structural",
+      "expected_paths": ["internal/doctor/doctor.go", "internal/cli/doctor.go"],
+      "expected_symbols": ["Run", "renderDoctorCard"]
+    },
+    {
+      "id": "tune-harness-detection",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "What code determines which agent harnesses are installed on this machine?",
+      "class": "structural",
+      "expected_paths": ["internal/setup/harness.go"],
+      "expected_symbols": ["DetectInstalledHarnesses"]
+    },
+    {
+      "id": "tune-registration-impact",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "If the central subcommand registration signature changed, which function and callers would be affected?",
+      "class": "structural",
+      "expected_paths": ["internal/cli/cli.go"],
+      "expected_symbols": ["Register"]
+    },
+    {
+      "id": "tune-literal",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Find occurrences of the exact string `hookSpecificOutput`.",
+      "class": "literal",
+      "expected_paths": ["internal/cli/skills.go"],
+      "expected_symbols": ["HookSpecificOutput"]
+    },
+    {
+      "id": "tune-filename",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Which files match the name pattern `*statuscard*.go`?",
+      "class": "filename",
+      "expected_paths": ["internal/cli/statuscard.go"],
+      "expected_symbols": []
+    },
+    {
+      "id": "tune-known-file",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Summarize the declarations in `internal/cli/version.go`; include that exact repository-relative path in the answer.",
+      "class": "known_file",
+      "expected_paths": ["internal/cli/version.go"],
+      "expected_symbols": ["newVersionCmd"]
+    },
+    {
+      "id": "tune-query-rerank",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "How does semantic query rewriting feed into candidate reranking? Cite the exact repository-relative paths and entry points that implement the pipeline.",
+      "class": "structural",
+      "expected_paths": ["internal/query/query.go"],
+      "expected_symbols": ["rewriteQuery", "SmartSearch"]
+    },
+    {
+      "id": "tune-update-cache",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Where is the cached release channel validated before an update is reported?",
+      "class": "structural",
+      "expected_paths": ["internal/selfupdate/selfupdate.go"],
+      "expected_symbols": ["cachedLatest", "Check"]
+    },
+    {
+      "id": "tune-user-rollback",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "How are user asset writes restored when an installation fails partway through? Cite the exact repository-relative path and rollback entry point.",
+      "class": "structural",
+      "expected_paths": ["internal/setup/user_skills.go"],
+      "expected_symbols": ["rollbackUser"]
+    },
+    {
+      "id": "tune-secret-masking",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Which path removes credential-shaped values before indexed content is stored? Cite exact repository-relative file paths.",
+      "class": "structural",
+      "expected_paths": ["internal/redact/redact.go", "internal/index/index.go"],
+      "expected_symbols": ["Chunks"]
+    },
+    {
+      "id": "tune-capability-discovery",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "How are discoverable workflows loaded and matched to an intent?",
+      "class": "structural",
+      "expected_paths": ["internal/capability"],
+      "expected_symbols": ["Manifest"]
+    },
+    {
+      "id": "tune-agent-assets-literal",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Find occurrences of the exact string `agent-assets.json`.",
+      "class": "literal",
+      "expected_paths": ["internal/setup/user_skills.go"],
+      "expected_symbols": []
+    },
+    {
+      "id": "tune-doctor-filename",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Which files match `internal/**/doctor*.go`?",
+      "class": "filename",
+      "expected_paths": ["internal/cli/doctor.go", "internal/doctor/doctor.go"],
+      "expected_symbols": []
+    },
+    {
+      "id": "tune-harness-known-file",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Summarize `internal/setup/harness.go`, include that exact repository-relative path, and name its exported entry point.",
+      "class": "known_file",
+      "expected_paths": ["internal/setup/harness.go"],
+      "expected_symbols": ["DetectInstalledHarnesses"]
+    }
+  ],
+  "held_out": [
+    {
+      "id": "held-edge-resolution",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Explain how raw dependency edges are resolved into connected graph edges, citing the exact repository-relative implementation path and exported entry point.",
+      "class": "structural",
+      "expected_paths": ["internal/graph/resolve.go"],
+      "expected_symbols": ["Resolve"]
+    },
+    {
+      "id": "held-context-packet",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Trace the entry point that retrieves and assembles a bounded context packet, citing its exact repository-relative path.",
+      "class": "structural",
+      "expected_paths": ["internal/context/service.go"],
+      "expected_symbols": ["Search"]
+    },
+    {
+      "id": "held-anchor-relocation",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "How does durable knowledge detect and repair an anchor whose source lines moved without changing? Cite exact repository-relative paths and entry points.",
+      "class": "structural",
+      "expected_paths": ["internal/knowledge/anchor.go", "internal/knowledge/anchor_repair.go"],
+      "expected_symbols": ["CheckAnchorResolved", "RepairAnchors"]
+    },
+    {
+      "id": "held-index-chunks",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "How are parsed source chunks converted into records for index storage? Cite the exact repository-relative implementation path and conversion function.",
+      "class": "structural",
+      "expected_paths": ["internal/index/index.go"],
+      "expected_symbols": ["mapResult"]
+    },
+    {
+      "id": "held-incremental-index",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "How does incremental indexing decide whether a source file must be parsed again? Cite the exact repository-relative implementation path and decision function.",
+      "class": "structural",
+      "expected_paths": ["internal/index/index.go"],
+      "expected_symbols": ["parseFile"]
+    },
+    {
+      "id": "held-approval-literal",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Find occurrences of the exact string `ErrApprovalRequired`.",
+      "class": "literal",
+      "expected_paths": ["internal/setup/service.go"],
+      "expected_symbols": []
+    },
+    {
+      "id": "held-trace-filename",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Which files match `internal/context/*trace*.go`?",
+      "class": "filename",
+      "expected_paths": ["internal/context/trace.go"],
+      "expected_symbols": []
+    },
+    {
+      "id": "held-resolve-known-file",
+      "fixture": ".",
+      "source": ".",
+      "prompt": "Summarize `internal/graph/resolve.go`, include that exact repository-relative path, and name its exported entry point.",
+      "class": "known_file",
+      "expected_paths": ["internal/graph/resolve.go"],
+      "expected_symbols": ["Resolve"]
+    }
+  ]
+}

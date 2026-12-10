@@ -1,0 +1,140 @@
+commit 9e89def0b4b4bee937973d5f7417bcf92225046f
+Author:     sim <sim@local>
+AuthorDate: Sun Nov 29 17:10:11 2026 -0500
+Commit:     sim <sim@local>
+CommitDate: Sun Nov 29 17:10:11 2026 -0500
+
+    fix(prowl): index embedded Go fields
+
+diff --git a/packages/prowl-engine/internal/index/go_embedded_fields_test.go b/packages/prowl-engine/internal/index/go_embedded_fields_test.go
+new file mode 100644
+index 0000000000..506bcadd0b
+--- /dev/null
++++ b/packages/prowl-engine/internal/index/go_embedded_fields_test.go
+@@ -0,0 +1,37 @@
++package index
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestIndexGoEmbeddedFieldsAfterUpgrade(t *testing.T) {
++	dir := t.TempDir()
++	src := "package example\ntype C struct { *pkg.Box[int]; io.Reader; Named string }\n"
++	if err := os.WriteFile(filepath.Join(dir, "fields.go"), []byte(src), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	s := openStore(t)
++	if _, err := Index(s, dir, nil); err != nil {
++		t.Fatal(err)
++	}
++	fileID, err := s.FileID("fields.go")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := s.ReplaceFileGraph(fileID, nil, nil, nil, nil); err != nil {
++		t.Fatal(err)
++	}
++	if err := s.SetMeta("index_version", "older-build"); err != nil {
++		t.Fatal(err)
++	}
++	if sum, err := Index(s, dir, nil); err != nil || sum.Parsed != 1 {
++		t.Fatalf("upgrade reindex: %+v, %v", sum, err)
++	}
++	for _, name := range []string{"Box", "Reader", "Named"} {
++		if hits, err := s.SymbolsByOwnerAndName("C", name, ".", 10); err != nil || len(hits) != 1 {
++			t.Errorf("field %s after upgrade: %+v, %v", name, hits, err)
++		}
++	}
++}
+diff --git a/packages/prowl-engine/internal/parse/extract/go.go b/packages/prowl-engine/internal/parse/extract/go.go
+index 6e979b66e1..2476814b29 100644
+--- a/packages/prowl-engine/internal/parse/extract/go.go
++++ b/packages/prowl-engine/internal/parse/extract/go.go
+@@ -22,6 +22,7 @@ const goSCM = `
+ (method_declaration name: (field_identifier) @method.name) @method.def
+ (method_elem name: (field_identifier) @interface.method.name) @interface.method.def
+ (field_declaration name: (field_identifier) @field.name) @field.def
++(field_declaration !name type: (_) @embedded.type) @embedded.def
+ (type_spec name: (type_identifier) @type.name) @type.def
+ (type_alias name: (type_identifier) @type.name) @type.def
+ (source_file (const_declaration (const_spec) @const.def))
+@@ -73,6 +74,27 @@ func (goExtractor) Extract(src []byte) (Result, error) {
+ 			}
+ 			r.Symbols = append(r.Symbols, symbol)
+ 		}
++		if n, ok := capNode(caps, "embedded.type"); ok {
++			d, _ := capNode(caps, "embedded.def")
++			if n.Type() == "generic_type" {
++				n = n.ChildByFieldName("type")
++			}
++			if n.Type() == "qualified_type" {
++				n = n.ChildByFieldName("name")
++			}
++			if n.Type() == "type_identifier" {
++				symbol := Symbol{Name: n.Content(src), Kind: "field", Signature: signatureOf(d, src), StartLine: line(n), EndLine: endLine(d), NameOffset: int(n.StartByte()) + 1}
++				parent := d.Parent().Parent().Parent()
++				if parent.Type() == "type_spec" || parent.Type() == "type_alias" {
++					owner := parent.ChildByFieldName("name")
++					if !owner.IsNull() {
++						symbol.Parent = owner.Content(src)
++						symbol.ParentOffset = int(owner.StartByte()) + 1
++					}
++				}
++				r.Symbols = append(r.Symbols, symbol)
++			}
++		}
+ 		if n, ok := capNode(caps, "type.name"); ok {
+ 			end, sig := line(n), ""
+ 			if d, ok := capNode(caps, "type.def"); ok {
+diff --git a/packages/prowl-engine/internal/parse/extract/go_embedded_fields_test.go b/packages/prowl-engine/internal/parse/extract/go_embedded_fields_test.go
+new file mode 100644
+index 0000000000..7a51c5d19b
+--- /dev/null
++++ b/packages/prowl-engine/internal/parse/extract/go_embedded_fields_test.go
+@@ -0,0 +1,43 @@
++package extract
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestGoEmbeddedFields(t *testing.T) {
++	src := "package x\ntype C struct { Base; *Other; io.Reader; *pkg.Box[int]; Named string }\n"
++	result := mustExtract(t, "go", src)
++	counts := map[string]int{}
++	for _, symbol := range result.Symbols {
++		if symbol.Kind != "field" {
++			continue
++		}
++		counts[symbol.Name]++
++		if symbol.Parent != "C" || symbol.ParentOffset == 0 || symbol.NameOffset == 0 || !strings.HasPrefix(src[symbol.NameOffset-1:], symbol.Name) {
++			t.Errorf("invalid field ownership or position: %+v", symbol)
++		}
++	}
++	for _, name := range []string{"Base", "Other", "Reader", "Box", "Named"} {
++		if counts[name] != 1 {
++			t.Errorf("field %s count = %d, want 1: %v", name, counts[name], counts)
++		}
++	}
++}
++
++func TestGoEmbeddedFieldOwnersAndIncompleteCode(t *testing.T) {
++	src := "package x\ntype Alias = struct { *pkg.Box[int] }\ntype Outer struct { Inner struct { io.Reader }; *Base }\ntype Broken struct { pkg. }\n"
++	result := mustExtract(t, "go", src)
++	owners := map[string]string{}
++	for _, symbol := range result.Symbols {
++		if symbol.Kind == "field" {
++			owners[symbol.Name] = symbol.Parent
++		}
++	}
++	for name, want := range map[string]string{"Box": "Alias", "Inner": "Outer", "Reader": "", "Base": "Outer"} {
++		got, ok := owners[name]
++		if !ok || got != want {
++			t.Errorf("field %s owner = %q (present %v), want %q; got %v", name, got, ok, want, owners)
++		}
++	}
++}

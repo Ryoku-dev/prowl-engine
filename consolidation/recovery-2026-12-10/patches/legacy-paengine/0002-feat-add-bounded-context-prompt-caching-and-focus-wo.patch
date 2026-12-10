@@ -1,0 +1,2212 @@
+From 70d4220a44068098d6c5647f7a0377b1d84a59cd Mon Sep 17 00:00:00 2001
+From: Carlos <90535780+neur0map@users.noreply.github.com>
+Date: Sun, 13 Sep 2026 00:47:27 -0400
+Subject: [PATCH 2/9] feat: add bounded context, prompt caching, and focus
+ workflows
+
+---
+ internal/paengine/internal/agenteval/eval.go  |   8 +-
+ .../paengine/internal/agenttrial/runner.go    |   3 +
+ internal/paengine/internal/cli/bench.go       |   2 +-
+ internal/paengine/internal/cli/context.go     |  58 +++-----
+ internal/paengine/internal/cli/docs.go        |   2 +-
+ internal/paengine/internal/cli/explore.go     |   2 +-
+ internal/paengine/internal/cli/init.go        |   6 +-
+ internal/paengine/internal/cli/query.go       |  81 +----------
+ .../paengine/internal/context/lowsignal.go    |   6 +-
+ internal/paengine/internal/context/model.go   |   1 +
+ internal/paengine/internal/context/pack.go    |  86 +++++++++++-
+ .../paengine/internal/context/pack_test.go    |  55 ++++++++
+ internal/paengine/internal/context/rank.go    |  11 +-
+ .../paengine/internal/context/retrieve.go     |  75 ++++++----
+ internal/paengine/internal/context/service.go |  36 ++++-
+ internal/paengine/internal/context/symbol.go  | 106 ++++++++++++++
+ internal/paengine/internal/docs/ingest.go     |   4 +-
+ .../paengine/internal/docs/semantic_test.go   |   5 +-
+ internal/paengine/internal/doctor/doctor.go   |  66 ++++++---
+ .../paengine/internal/knowledge/anchor.go     |  41 +++---
+ .../paengine/internal/knowledge/decision.go   |   1 +
+ .../paengine/internal/knowledge/proposal.go   |   4 +-
+ .../internal/knowledge/proposal_test.go       |  54 ++++++++
+ .../internal/mcp/context_budget_test.go       |  40 ++++++
+ internal/paengine/internal/mcp/core_tools.go  |  37 +++--
+ internal/paengine/internal/mcp/server.go      | 131 ++++++++++++------
+ .../paengine/internal/query/definition.go     |   3 +
+ internal/paengine/internal/query/overview.go  |  12 +-
+ internal/paengine/internal/query/query.go     |   8 +-
+ internal/paengine/internal/review/cohorts.go  |   9 ++
+ internal/paengine/internal/review/plan.go     |   3 +
+ internal/paengine/internal/review/unit.go     |  13 ++
+ .../paengine/internal/revieweval/manifest.go  |   6 +
+ .../paengine/internal/revieweval/prepare.go   |  24 +++-
+ .../internal/revieweval/prepare_candidates.go |   1 +
+ internal/paengine/internal/revieweval/run.go  |   2 +
+ .../paengine/internal/revieweval/score.go     |   1 +
+ internal/paengine/internal/setup/service.go   |  34 +++--
+ internal/paengine/pkg/embedded/embedded.go    |  22 +--
+ 39 files changed, 750 insertions(+), 309 deletions(-)
+ create mode 100644 internal/paengine/internal/context/pack_test.go
+ create mode 100644 internal/paengine/internal/context/symbol.go
+ create mode 100644 internal/paengine/internal/knowledge/proposal_test.go
+ create mode 100644 internal/paengine/internal/mcp/context_budget_test.go
+
+diff --git a/internal/paengine/internal/agenteval/eval.go b/internal/paengine/internal/agenteval/eval.go
+index d6e82d09..65abd067 100644
+--- a/internal/paengine/internal/agenteval/eval.go
++++ b/internal/paengine/internal/agenteval/eval.go
+@@ -256,6 +256,7 @@ func eventTool(v map[string]any, typeName string) (ToolCall, bool) {
+ 	}
+ 	return ToolCall{ID: id, Name: name, Input: data}, true
+ }
++
+ func uniqueToolCalls(calls []ToolCall) []ToolCall {
+ 	indexByID := map[string]int{}
+ 	out := make([]ToolCall, 0, len(calls))
+@@ -346,8 +347,10 @@ func firstField(v map[string]any, keys ...string) any {
+ 	return map[string]any{}
+ }
+ 
+-var prowlCommand = regexp.MustCompile(`(?:^|[|;&]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:"[^"]*(?i:prowl-agent(?:\.exe)?)"|'[^']*(?i:prowl-agent(?:\.exe)?)'|(?:\S*[\\/])?(?i:prowl-agent(?:\.exe)?))(?:\s|$)`)
+-var citedPath = regexp.MustCompile(`[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+(?::\d+(?:-\d+)?)?`)
++var (
++	prowlCommand = regexp.MustCompile(`(?:^|[|;&]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:"[^"]*(?i:prowl-agent(?:\.exe)?)"|'[^']*(?i:prowl-agent(?:\.exe)?)'|(?:\S*[\\/])?(?i:prowl-agent(?:\.exe)?))(?:\s|$)`)
++	citedPath    = regexp.MustCompile(`[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+(?::\d+(?:-\d+)?)?`)
++)
+ 
+ func classifyTool(call *ToolCall) {
+ 	var input map[string]any
+@@ -756,6 +759,7 @@ func claudeArgs(cfg Config, condition, home, prompt string) []string {
+ 	}
+ 	return append(args, prompt)
+ }
++
+ func clientEnvironment(root, client, condition string) ([]string, error) {
+ 	if err := os.MkdirAll(root, 0o700); err != nil {
+ 		return nil, err
+diff --git a/internal/paengine/internal/agenttrial/runner.go b/internal/paengine/internal/agenttrial/runner.go
+index 9ca60b76..29d077f1 100644
+--- a/internal/paengine/internal/agenttrial/runner.go
++++ b/internal/paengine/internal/agenttrial/runner.go
+@@ -467,6 +467,7 @@ func textField(value map[string]any, keys ...string) string {
+ 	}
+ 	return ""
+ }
++
+ func integerField(value map[string]any, keys ...string) int64 {
+ 	for _, key := range keys {
+ 		switch number := value[key].(type) {
+@@ -479,6 +480,7 @@ func integerField(value map[string]any, keys ...string) int64 {
+ 	}
+ 	return 0
+ }
++
+ func firstNumber(value map[string]any, keys ...string) (int64, bool) {
+ 	for _, key := range keys {
+ 		switch number := value[key].(type) {
+@@ -491,6 +493,7 @@ func firstNumber(value map[string]any, keys ...string) (int64, bool) {
+ 	}
+ 	return 0, false
+ }
++
+ func isSubagent(name string) bool {
+ 	name = strings.ToLower(filepath.Base(name))
+ 	return name == "agent" || name == "task" || name == "subagent"
+diff --git a/internal/paengine/internal/cli/bench.go b/internal/paengine/internal/cli/bench.go
+index 0016274b..bb441d68 100644
+--- a/internal/paengine/internal/cli/bench.go
++++ b/internal/paengine/internal/cli/bench.go
+@@ -87,7 +87,7 @@ func newBenchCmd() *cobra.Command {
+ 				rep.RepoTokens += (int(f.Size) + 3) / 4
+ 			}
+ 			for _, q := range questions {
+-				pkt, err := svc.Search(contextpacket.Request{Question: q, Mode: contextpacket.ModeCompact, BudgetTokens: budget})
++				pkt, err := svc.Search(cmd.Context(), contextpacket.Request{Question: q, Mode: contextpacket.ModeCompact, BudgetTokens: budget})
+ 				if err != nil {
+ 					continue
+ 				}
+diff --git a/internal/paengine/internal/cli/context.go b/internal/paengine/internal/cli/context.go
+index 0953144a..dcac099e 100644
+--- a/internal/paengine/internal/cli/context.go
++++ b/internal/paengine/internal/cli/context.go
+@@ -5,8 +5,6 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"os"
+-	"sort"
+-	"strings"
+ 
+ 	"github.com/spf13/cobra"
+ 
+@@ -28,14 +26,14 @@ func newContextSearchCmd() *cobra.Command {
+ 	command := &cobra.Command{
+ 		Use:   "search <question>",
+ 		Short: "Retrieve bounded context for a question",
+-		Args:  cobra.ExactArgs(1),
++		Args:  cobra.MinimumNArgs(1),
+ 		RunE: func(command *cobra.Command, args []string) error {
+ 			service, closeStore, err := openContextService(command.Context())
+ 			if err != nil {
+ 				return err
+ 			}
+ 			defer closeStore()
+-			packet, err := service.Search(contextpacket.Request{Question: args[0], Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes})
++			packet, err := service.Search(command.Context(), contextpacket.Request{Question: joinArgs(args), Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes})
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -60,7 +58,7 @@ func newContextGetCmd() *cobra.Command {
+ 				return err
+ 			}
+ 			defer closeStore()
+-			packet, err := service.Get(contextpacket.Request{IDs: args, Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes})
++			packet, err := service.Get(command.Context(), contextpacket.Request{IDs: args, Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes})
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -144,45 +142,21 @@ func openContextService(ctx context.Context) (*contextpacket.Service, func(), er
+ }
+ 
+ func writeContextPacket(command *cobra.Command, packet contextpacket.Packet, asJSON bool) error {
+-	if asJSON {
+-		encoded, err := contextpacket.MarshalCanonicalProjection(packet)
+-		if err != nil {
+-			return err
+-		}
+-		_, err = fmt.Fprintln(command.OutOrStdout(), string(encoded))
++	format, err := resolveFormat(command, command.OutOrStdout())
++	if err != nil {
+ 		return err
+ 	}
+-	writer := command.OutOrStdout()
+-	fmt.Fprintf(writer, "Context packet %s\n%s\n", packet.TraceID, packet.Summary)
+-	for _, item := range packet.Items {
+-		fmt.Fprintf(writer, "\n- %s [%s; %s; confidence %.2f]\n", item.Title, item.Kind, item.Freshness, item.Confidence)
+-		if item.Summary != "" {
+-			fmt.Fprintf(writer, "  %s\n", item.Summary)
+-		}
+-		if len(item.WhySelected) > 0 {
+-			fmt.Fprintf(writer, "  Why: %s\n", strings.Join(item.WhySelected, "; "))
+-		}
+-		for _, citation := range item.Citations {
+-			fmt.Fprintf(writer, "  Source: %s", citation.URI)
+-			if citation.LineStart > 0 {
+-				fmt.Fprintf(writer, "#L%d-L%d", citation.LineStart, citation.LineEnd)
+-			}
+-			fmt.Fprintln(writer)
+-		}
+-		fmt.Fprintf(writer, "  Detail: %s\n", item.DetailResource)
++	if asJSON {
++		format = formatJSON
+ 	}
+-	if len(packet.Omitted) > 0 {
+-		keys := make([]string, 0, len(packet.Omitted))
+-		for key := range packet.Omitted {
+-			keys = append(keys, key)
+-		}
+-		sort.Strings(keys)
+-		fmt.Fprint(writer, "\nOmitted:")
+-		for _, key := range keys {
+-			fmt.Fprintf(writer, " %s=%d", key, packet.Omitted[key])
+-		}
+-		fmt.Fprintln(writer)
++	packet = contextpacket.CanonicalProjection(packet)
++	encoded, err := contextpacket.EncodeBounded(&packet, nil, func(packet contextpacket.Packet) ([]byte, error) {
++		text, err := formatValue(packet, format)
++		return []byte(text + "\n"), err
++	})
++	if err != nil {
++		return err
+ 	}
+-	fmt.Fprintf(writer, "\nEstimated cost: %d tokens / %d bytes\n", packet.Budget.EstimatedTokens, packet.Budget.EstimatedBytes)
+-	return nil
++	_, err = command.OutOrStdout().Write(encoded)
++	return err
+ }
+diff --git a/internal/paengine/internal/cli/docs.go b/internal/paengine/internal/cli/docs.go
+index ea3f2747..99cf39b7 100644
+--- a/internal/paengine/internal/cli/docs.go
++++ b/internal/paengine/internal/cli/docs.go
+@@ -155,7 +155,7 @@ func newDocsSearchCmd() *cobra.Command {
+ 			if err != nil {
+ 				return err
+ 			}
+-			packet, err := docs.Search(home, args[0], budgetTokens)
++			packet, err := docs.Search(command.Context(), home, args[0], budgetTokens)
+ 			if err != nil {
+ 				return err
+ 			}
+diff --git a/internal/paengine/internal/cli/explore.go b/internal/paengine/internal/cli/explore.go
+index d371170c..8ac72377 100644
+--- a/internal/paengine/internal/cli/explore.go
++++ b/internal/paengine/internal/cli/explore.go
+@@ -65,7 +65,7 @@ func newExploreCmd() *cobra.Command {
+ 				// store and the target root (no application.OpenProject, which
+ 				// would write .prowl into the root).
+ 				service := &contextpacket.Service{Store: s, Root: root}
+-				packet, err := service.Search(contextpacket.Request{
++				packet, err := service.Search(cmd.Context(), contextpacket.Request{
+ 					Question:     question,
+ 					Mode:         contextpacket.ModeCompact,
+ 					BudgetTokens: budgetTokens,
+diff --git a/internal/paengine/internal/cli/init.go b/internal/paengine/internal/cli/init.go
+index 5179977e..861b7100 100644
+--- a/internal/paengine/internal/cli/init.go
++++ b/internal/paengine/internal/cli/init.go
+@@ -434,8 +434,10 @@ func newInitCmd() *cobra.Command {
+ 				}
+ 			}
+ 			var blockedDestinations []setup.BlockedAction
+-			sum, err := RunInit(InitOptions{Root: root, Tier: tier, AssistModel: assistModel, Provider: provider, AgentCommand: agentCommand, Integrations: integrations, IntegrationsSet: true, Languages: langs, LanguagesSet: langsSet, EmbedProgress: embedProgress,
+-				OnBlocked: func(blocked []setup.BlockedAction) { blockedDestinations = blocked }})
++			sum, err := RunInit(InitOptions{
++				Root: root, Tier: tier, AssistModel: assistModel, Provider: provider, AgentCommand: agentCommand, Integrations: integrations, IntegrationsSet: true, Languages: langs, LanguagesSet: langsSet, EmbedProgress: embedProgress,
++				OnBlocked: func(blocked []setup.BlockedAction) { blockedDestinations = blocked },
++			})
+ 			if err != nil {
+ 				return err
+ 			}
+diff --git a/internal/paengine/internal/cli/query.go b/internal/paengine/internal/cli/query.go
+index 4c6c0ebe..a401090d 100644
+--- a/internal/paengine/internal/cli/query.go
++++ b/internal/paengine/internal/cli/query.go
+@@ -85,22 +85,6 @@ func emitHint(w io.Writer, kind string, out any) {
+ 	}
+ }
+ 
+-// searchHint teaches the reading step after a content search: broaden on empty,
+-// or point at peek when compact mode returned locations without snippets.
+-func searchHint(w io.Writer, matches []store.ChunkHit, compact bool) {
+-	if w == nil {
+-		return
+-	}
+-	if len(matches) == 0 {
+-		fmt.Fprintln(w, "hint: no matches; broaden the query, or 'prowl-agent find <name>' to look up a symbol by name")
+-		return
+-	}
+-	if compact {
+-		h := matches[0]
+-		fmt.Fprintf(w, "hint: 'prowl-agent peek %s:%d-%d' reads a hit in place\n", h.File, h.StartLine, h.EndLine)
+-	}
+-}
+-
+ func sliceLenOr(out any, dflt int) int {
+ 	if rv := reflect.ValueOf(out); rv.Kind() == reflect.Slice {
+ 		return rv.Len()
+@@ -355,58 +339,11 @@ func newReferencesCmd() *cobra.Command {
+ 		func(_ context.Context, q *query.Querier, a []string) (any, error) { return q.References(a[0]) })
+ }
+ 
+-// newSearchCmd is the content/semantic search. It carries extra flags (--smart,
+-// --compact), so it is not built from the generic helper.
++// newSearchCmd uses the same bounded retrieval contract as context search.
+ func newSearchCmd() *cobra.Command {
+-	var smart, compact bool
+-	var limit int
+-	c := &cobra.Command{
+-		Use:   "search <query>",
+-		Short: "Search file content (hybrid semantic+full-text when AI is on, else full-text)",
+-		Args:  cobra.MinimumNArgs(1),
+-		RunE: func(cmd *cobra.Command, a []string) error {
+-			format, err := resolveFormat(cmd, cmd.OutOrStdout())
+-			if err != nil {
+-				return err
+-			}
+-			text := joinArgs(a)
+-			errW := cmd.ErrOrStderr()
+-			var matches []store.ChunkHit
+-			ran := false
+-			err = runQuery(cmd.Context(), true, format, limit, "", cmd.OutOrStdout(), errW, func(q *query.Querier) (any, error) {
+-				if smart {
+-					r, err := q.SmartSearch(cmd.Context(), text)
+-					if err != nil {
+-						return nil, err
+-					}
+-					if compact {
+-						r.Matches = stripSnippets(r.Matches)
+-					}
+-					matches, ran = r.Matches, true
+-					return r, nil
+-				}
+-				m, err := q.SimilarCode(cmd.Context(), text)
+-				if err != nil {
+-					return nil, err
+-				}
+-				if compact {
+-					m = stripSnippets(m)
+-				}
+-				matches, ran = m, true
+-				return m, nil
+-			})
+-			// Emit the hint after the results print, so a tail-truncated or piped
+-			// view (an agent doing `... | head`) still surfaces the next step.
+-			if err == nil && ran {
+-				searchHint(errW, matches, compact)
+-			}
+-			return err
+-		},
+-	}
+-	c.Flags().BoolVar(&smart, "smart", false, "rewrite and rerank the query (assist-augmented)")
+-	c.Flags().BoolVar(&compact, "compact", false, "list files without snippets (most token-lean)")
+-	c.Flags().IntVar(&limit, "limit", 0, "cap results to N (fewer tokens; 0 = default)")
+-	return c
++	command := newContextSearchCmd()
++	command.Short = "Retrieve bounded, cited context for a question or precise symbol"
++	return command
+ }
+ 
+ // newDefCmd shows a symbol's source. It resolves the symbol like `find`, then
+@@ -507,16 +444,6 @@ func parsePeekTarget(arg string) (path string, start, end int, err error) {
+ 	return path, start, start, nil
+ }
+ 
+-// stripSnippets drops snippet bodies for token-lean, file-only results.
+-func stripSnippets(hits []store.ChunkHit) []store.ChunkHit {
+-	out := make([]store.ChunkHit, len(hits))
+-	for i, h := range hits {
+-		h.Snippet = ""
+-		out[i] = h
+-	}
+-	return out
+-}
+-
+ func joinArgs(a []string) string {
+ 	s := ""
+ 	for i, w := range a {
+diff --git a/internal/paengine/internal/context/lowsignal.go b/internal/paengine/internal/context/lowsignal.go
+index b430831b..ab0840f4 100644
+--- a/internal/paengine/internal/context/lowsignal.go
++++ b/internal/paengine/internal/context/lowsignal.go
+@@ -83,6 +83,10 @@ func isCIPath(p, base string) bool {
+ }
+ 
+ func isGeneratedPath(p, base string) bool {
++	switch base {
++	case "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt":
++		return true
++	}
+ 	if strings.HasPrefix(p, "generated/") || strings.Contains(p, "/generated/") {
+ 		return true
+ 	}
+@@ -152,7 +156,7 @@ func queryWantsClass(terms []string, class string) bool {
+ 	case "locale":
+ 		keys = []string{"locale", "locales", "i18n", "l10n", "translation", "translations", "translate", "translated", "language", "languages", "lang"}
+ 	case "generated":
+-		keys = []string{"generated", "generate", "codegen", "protobuf", "proto", "grpc", "schema"}
++		keys = []string{"generated", "generate", "codegen", "protobuf", "proto", "grpc", "schema", "tokenizer", "tokenization", "vocabulary", "vocab", "merges"}
+ 	case "minified":
+ 		keys = []string{"minified", "minify", "bundle", "bundled", "sourcemap"}
+ 	case "ci":
+diff --git a/internal/paengine/internal/context/model.go b/internal/paengine/internal/context/model.go
+index 7f74a4b1..123bb23f 100644
+--- a/internal/paengine/internal/context/model.go
++++ b/internal/paengine/internal/context/model.go
+@@ -69,6 +69,7 @@ type Packet struct {
+ 	Items         []Item         `json:"items"`
+ 	Budget        Budget         `json:"budget"`
+ 	Omitted       map[string]int `json:"omitted"`
++	OmittedIDs    []string       `json:"omitted_ids,omitempty"`
+ 	Next          []string       `json:"next"`
+ 	TraceID       string         `json:"trace_id,omitempty"`
+ }
+diff --git a/internal/paengine/internal/context/pack.go b/internal/paengine/internal/context/pack.go
+index 9b1192d2..a4fc8cd2 100644
+--- a/internal/paengine/internal/context/pack.go
++++ b/internal/paengine/internal/context/pack.go
+@@ -1,6 +1,9 @@
+ package context
+ 
+-import "fmt"
++import (
++	"encoding/json"
++	"fmt"
++)
+ 
+ // Pack ranks and fits candidates into an explicit estimated context budget.
+ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Packet, error) {
+@@ -35,11 +38,14 @@ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Pac
+ 			bytesCost = len([]byte(costText))
+ 		}
+ 		if !fits(packet.Budget, request, tokens, bytesCost) {
+-			packet.Omitted["budget"]++
++			omitBudgetItem(&packet, candidate.ID)
+ 			continue
+ 		}
+ 		item := candidate.Item
+ 		item.Content = content
++		if item.Content == item.Summary {
++			item.Content = ""
++		}
+ 		item.EstimatedTokens = tokens
+ 		item.WhySelected = uniqueStrings(append(item.WhySelected, "packed as "+string(usedMode)))
+ 		if item.WhySelected == nil {
+@@ -56,11 +62,11 @@ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Pac
+ 		packet.Budget.EstimatedBytes += bytesCost
+ 		packet.Budget.ExactBytes += bytesCost
+ 	}
+-	packet.Summary = fmt.Sprintf("Selected %d context item(s) within the requested estimated budget.", len(packet.Items))
+-	if packet.Omitted["budget"] > 0 {
+-		packet.Next = append(packet.Next, "Increase the budget or fetch a selected detail_resource directly.")
+-	}
+-	return packet, nil
++	packet.Summary = fmt.Sprintf("Selected %d context item(s).", len(packet.Items))
++	_, err := EncodeBounded(&packet, estimator, func(packet Packet) ([]byte, error) {
++		return json.Marshal(packet)
++	})
++	return packet, err
+ }
+ 
+ func contentForMode(candidate Candidate, mode Mode) (string, Mode) {
+@@ -107,3 +113,69 @@ func diversify(candidates []Candidate) []Candidate {
+ 	}
+ 	return append(first, repeats...)
+ }
++
++// EncodeBounded measures the complete transport representation, including its
++// envelope, escaping, and budget fields. Lower-ranked detail is removed before
++// evidence. The returned bytes are exactly the representation that was measured.
++func EncodeBounded(packet *Packet, estimator CostEstimator, encode func(Packet) ([]byte, error)) ([]byte, error) {
++	if estimator == nil {
++		estimator = ByteQuarterEstimator{}
++	}
++	for {
++		var encoded []byte
++		stable := false
++		for range 8 {
++			var err error
++			encoded, err = encode(*packet)
++			if err != nil {
++				return nil, err
++			}
++			size, tokens := len(encoded), estimator.Tokens(string(encoded))
++			if packet.Budget.ExactBytes == size && packet.Budget.EstimatedTokens == tokens && packet.Budget.EstimatedBytes == size {
++				stable = true
++				break
++			}
++			packet.Budget.ExactBytes, packet.Budget.EstimatedBytes = size, size
++			packet.Budget.EstimatedTokens = tokens
++		}
++		if !stable {
++			return nil, fmt.Errorf("context budget estimator did not converge")
++		}
++		if (packet.Budget.RequestedBytes == 0 || len(encoded) <= packet.Budget.RequestedBytes) &&
++			(packet.Budget.RequestedTokens == 0 || packet.Budget.EstimatedTokens <= packet.Budget.RequestedTokens) {
++			return encoded, nil
++		}
++		if len(packet.OmittedIDs) > 1 || len(packet.Items) == 1 && len(packet.OmittedIDs) > 0 {
++			packet.OmittedIDs = packet.OmittedIDs[:len(packet.OmittedIDs)-1]
++			continue
++		}
++		if len(packet.Items) > 0 {
++			last := &packet.Items[len(packet.Items)-1]
++			if last.Content != "" && last.Summary != "" {
++				last.Content = ""
++				last.EstimatedTokens = estimator.Tokens(last.Title + "\n" + last.Summary)
++				last.WhySelected = append(last.WhySelected, "detail omitted to fit the response; recover with context get")
++				continue
++			}
++			omitBudgetItem(packet, last.ID)
++			packet.Items = packet.Items[:len(packet.Items)-1]
++			packet.Summary = fmt.Sprintf("Selected %d context item(s).", len(packet.Items))
++			continue
++		}
++		if len(packet.OmittedIDs) > 0 {
++			packet.OmittedIDs = packet.OmittedIDs[:len(packet.OmittedIDs)-1]
++			continue
++		}
++		return nil, fmt.Errorf("context budget too small for response metadata: need at least %d bytes (~%d estimated tokens); increase the budget or shorten the question", len(encoded), packet.Budget.EstimatedTokens)
++	}
++}
++
++func omitBudgetItem(packet *Packet, id string) {
++	packet.Omitted["budget"]++
++	if len(packet.OmittedIDs) < 3 {
++		packet.OmittedIDs = append(packet.OmittedIDs, id)
++	}
++	if packet.Omitted["budget"] == 1 {
++		packet.Next = append(packet.Next, "Recover omitted_ids with context get <id> --mode full and a larger budget; use find/def for a precise symbol.")
++	}
++}
+diff --git a/internal/paengine/internal/context/pack_test.go b/internal/paengine/internal/context/pack_test.go
+new file mode 100644
+index 00000000..5d15b82b
+--- /dev/null
++++ b/internal/paengine/internal/context/pack_test.go
+@@ -0,0 +1,55 @@
++package context
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestPacketBudgetIncludesSerializedEvidenceAndMetadata(t *testing.T) {
++	t.Parallel()
++	var candidates []Candidate
++	for i := range 8 {
++		path := fmt.Sprintf("internal/components/component%d.go", i)
++		text := strings.Repeat("quoted \"évidence\" <&>\n", 4)
++		candidate := sourceCandidate(path, 10, 14, text, text, []string{"evidence"}, "source match")
++		candidate.LexicalScore = float64(100 - i)
++		candidates = append(candidates, candidate)
++	}
++	packet, err := Pack(Request{Question: "evidence", Mode: ModeCompact, BudgetTokens: 500, BudgetBytes: 2000}, candidates, nil)
++	require.NoError(t, err)
++	encoded, err := json.Marshal(packet)
++	require.NoError(t, err)
++	require.LessOrEqual(t, len(encoded), 2000)
++	require.LessOrEqual(t, ByteQuarterEstimator{}.Tokens(string(encoded)), 500)
++	require.Equal(t, len(encoded), packet.Budget.ExactBytes)
++	require.Equal(t, ByteQuarterEstimator{}.Tokens(string(encoded)), packet.Budget.EstimatedTokens)
++	require.NotEmpty(t, packet.Items)
++	require.Equal(t, candidates[0].ID, packet.Items[0].ID, "fitting the budget must preserve the best evidence")
++	require.Positive(t, packet.Omitted["budget"])
++}
++
++func TestSourceOwnershipBeatsDenseGeneratedVocabulary(t *testing.T) {
++	t.Parallel()
++	for _, scenario := range []struct {
++		question string
++		want     string
++	}{
++		{"How are system prompts assembled?", "internal/prompt/prompt.go"},
++		{"Where is the tokenizer vocabulary?", "models/tokenizer.json"},
++	} {
++		terms := queryTerms(scenario.question)
++		candidates := []Candidate{
++			sourceCandidate("models/tokenizer.json", 1, 1, "system prompts assembled tokenizer vocabulary", strings.Repeat("system prompts assembled tokenizer vocabulary ", 20), terms, "source match"),
++			sourceCandidate("internal/prompt/prompt.go", 1, 8, "Build renders a prompt.", "func Build() { renderPrompt() }", terms, "source match"),
++		}
++		applyPathMatch(candidates, scenario.question)
++		packet, err := Pack(Request{Question: scenario.question, Mode: ModeCompact, BudgetTokens: 500}, candidates, nil)
++		require.NoError(t, err)
++		require.NotEmpty(t, packet.Items)
++		require.Equal(t, scenario.want, packet.Items[0].Citations[0].Path, scenario.question)
++	}
++}
+diff --git a/internal/paengine/internal/context/rank.go b/internal/paengine/internal/context/rank.go
+index 9106bd81..338a4bee 100644
+--- a/internal/paengine/internal/context/rank.go
++++ b/internal/paengine/internal/context/rank.go
+@@ -30,10 +30,10 @@ type SemanticReranker interface {
+ }
+ 
+ func applySemanticScores(question string, candidates []Candidate, reranker SemanticReranker) []Candidate {
+-	out := append([]Candidate(nil), candidates...)
+-	if reranker == nil || len(out) == 0 {
+-		return out
++	if reranker == nil || len(candidates) == 0 {
++		return candidates
+ 	}
++	out := append([]Candidate(nil), candidates...)
+ 	scores, err := reranker.Scores(question, append([]Candidate(nil), out...))
+ 	if err != nil {
+ 		return out
+@@ -84,10 +84,11 @@ func RankCandidates(candidates []Candidate) []Candidate {
+ 			score += 15
+ 			reasons = append(reasons, "curated knowledge")
+ 		}
+-		if candidate.Freshness == "current" {
++		switch candidate.Freshness {
++		case "current":
+ 			score += 10
+ 			reasons = append(reasons, "evidence is current")
+-		} else if candidate.Freshness == "stale" {
++		case "stale":
+ 			score -= 20
+ 			reasons = append(reasons, "knowledge evidence is stale")
+ 		}
+diff --git a/internal/paengine/internal/context/retrieve.go b/internal/paengine/internal/context/retrieve.go
+index 14016f0d..952626dc 100644
+--- a/internal/paengine/internal/context/retrieve.go
++++ b/internal/paengine/internal/context/retrieve.go
+@@ -9,6 +9,7 @@ import (
+ 	"strings"
+ 
+ 	"github.com/neur0map/prowl/internal/paengine/internal/knowledge"
++	indexquery "github.com/neur0map/prowl/internal/paengine/internal/query"
+ 	"github.com/neur0map/prowl/internal/paengine/internal/store"
+ )
+ 
+@@ -66,19 +67,30 @@ func knowledgeCandidates(repo *knowledge.Repository, sourceRoot, query string) (
+ 	return out, nil
+ }
+ 
+-func sourceCandidates(target *store.Store, query string, limit int) ([]Candidate, error) {
++func sourceCandidates(ctx context.Context, target *store.Store, query string, limit int) ([]Candidate, error) {
+ 	if target == nil || strings.TrimSpace(query) == "" {
+ 		return nil, nil
+ 	}
+-	hits, err := target.SearchChunkText(query, limit)
++	hits, err := indexquery.New(target).SimilarCode(ctx, query)
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	hits = hits[:min(limit, len(hits))]
+ 	terms := queryTerms(query)
+ 	out := make([]Candidate, 0, len(hits))
+ 	for _, hit := range hits {
+-		end := citationEndLine(hit.StartLine, hit.Text)
+-		out = append(out, sourceCandidate(hit.File, hit.StartLine, end, hit.Text, hit.Text, terms, "full-text source match"))
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		chunk, found, err := target.ChunkAt(hit.File, hit.StartLine)
++		if err != nil {
++			return nil, err
++		}
++		if !found {
++			continue
++		}
++		end := citationEndLine(chunk.StartLine, chunk.Text)
++		out = append(out, sourceCandidate(chunk.File, chunk.StartLine, end, chunk.Text, chunk.Text, terms, "ranked full-text source match"))
+ 	}
+ 	return out, nil
+ }
+@@ -111,11 +123,11 @@ func sourceCandidate(file string, startLine, endLine int, summary, full string,
+ // query with emb and querying the store's vector index. It returns nil when no
+ // embedder is set or the store has no vectors yet, so lexical retrieval still
+ // stands on its own.
+-func vectorCandidates(target *store.Store, emb QueryEmbedder, query string, limit int) ([]Candidate, error) {
++func vectorCandidates(ctx context.Context, target *store.Store, emb QueryEmbedder, query string, limit int) ([]Candidate, error) {
+ 	if target == nil || emb == nil || strings.TrimSpace(query) == "" || !target.VectorsReady() {
+ 		return nil, nil
+ 	}
+-	vecs, err := emb.Embed(context.Background(), []string{query})
++	vecs, err := emb.Embed(ctx, []string{query})
+ 	if err != nil || len(vecs) != 1 {
+ 		return nil, err
+ 	}
+@@ -162,7 +174,7 @@ func applySymbolMatch(candidates []Candidate, target *store.Store, query string)
+ 	if target == nil {
+ 		return
+ 	}
+-	files := map[string]bool{}
++	symbols := map[string][]store.SymbolHit{}
+ 	for _, term := range queryTerms(query) {
+ 		for _, form := range termForms(term) {
+ 			if len(form) < 4 {
+@@ -172,17 +184,19 @@ func applySymbolMatch(candidates []Candidate, target *store.Store, query string)
+ 			if err != nil {
+ 				continue
+ 			}
+-			for _, h := range hits {
+-				files[h.File] = true
++			for _, hit := range hits {
++				symbols[hit.File] = append(symbols[hit.File], hit)
+ 			}
+ 		}
+ 	}
+-	if len(files) == 0 {
+-		return
+-	}
+ 	for i := range candidates {
+-		if len(candidates[i].Citations) > 0 && files[candidates[i].Citations[0].Path] {
+-			candidates[i].SymbolMatch = true
++		for _, citation := range candidates[i].Citations {
++			for _, hit := range symbols[citation.Path] {
++				if hit.Line >= citation.LineStart && hit.Line <= citation.LineEnd {
++					candidates[i].SymbolMatch = true
++					break
++				}
++			}
+ 		}
+ 	}
+ }
+@@ -207,24 +221,32 @@ func pathScore(terms []string, rel string) float64 {
+ 	return lexicalScore(terms, base)*2 + lexicalScore(terms, dir)
+ }
+ 
+-// namesToConcept reports whether a file's basename contains enough distinct query
+-// terms to be considered named for the concept: at least two for a multi-word
+-// query (projectPersistence -> "project"+"persistence"), or the sole term for a
+-// single-word query. Requiring the basename and two terms keeps incidental
+-// single-term matches (rank.go for a query mentioning "ranking") from flooding.
++// namesToConcept recognizes an exact (optionally stemmed) basename or multiple
++// concept terms in a compound basename. Generic mentions in directories alone
++// do not establish ownership.
+ func namesToConcept(terms []string, rel string) bool {
+ 	base := strings.ToLower(filepath.ToSlash(rel))
+ 	if i := strings.LastIndex(base, "/"); i >= 0 {
+ 		base = base[i+1:]
+ 	}
++	stem := strings.SplitN(base, ".", 2)[0]
+ 	need := 2
+ 	if len(terms) < 2 {
+ 		need = 1
+ 	}
+ 	distinct := 0
+ 	for _, t := range terms {
+-		if len(t) >= 3 && strings.Contains(base, t) {
+-			distinct++
++		for _, form := range termForms(t) {
++			if len(form) < 3 {
++				continue
++			}
++			if stem == form {
++				return true
++			}
++			if strings.Contains(base, form) {
++				distinct++
++				break
++			}
+ 		}
+ 	}
+ 	return distinct >= need
+@@ -446,11 +468,14 @@ func lexicalScore(terms []string, text string) float64 {
+ 	text = strings.ToLower(text)
+ 	var score float64
+ 	for _, term := range terms {
+-		count := strings.Count(text, term)
+-		if count > 3 {
+-			count = 3
++		count := 0
++		for _, form := range termForms(term) {
++			count = max(count, strings.Count(text, form))
++		}
++		if count > 0 {
++			// Covering another query concept matters more than repeating one.
++			score += 12 + float64(min(count-1, 2))
+ 		}
+-		score += float64(count * 5)
+ 	}
+ 	return score
+ }
+diff --git a/internal/paengine/internal/context/service.go b/internal/paengine/internal/context/service.go
+index 345b36ec..377aff11 100644
+--- a/internal/paengine/internal/context/service.go
++++ b/internal/paengine/internal/context/service.go
+@@ -5,6 +5,7 @@ import (
+ 	"crypto/rand"
+ 	"encoding/base64"
+ 	"encoding/hex"
++	"encoding/json"
+ 	"fmt"
+ 	"path/filepath"
+ 	"strconv"
+@@ -46,7 +47,10 @@ func (service *Service) beginRead() (func(), error) {
+ }
+ 
+ // Search retrieves, ranks, and packs curated knowledge plus raw source evidence.
+-func (service *Service) Search(request Request) (packet Packet, err error) {
++func (service *Service) Search(ctx context.Context, request Request) (packet Packet, err error) {
++	if err := ctx.Err(); err != nil {
++		return Packet{}, err
++	}
+ 	release, err := service.beginRead()
+ 	if err != nil {
+ 		return Packet{}, err
+@@ -69,15 +73,20 @@ func (service *Service) Search(request Request) (packet Packet, err error) {
+ 	if err != nil {
+ 		return Packet{}, err
+ 	}
+-	sources, err := sourceCandidates(service.Store, request.Question, 40)
++	precise, err := symbolCandidates(service.Store, service.Root, request.Question)
++	if err != nil {
++		return Packet{}, err
++	}
++	sources, err := sourceCandidates(ctx, service.Store, request.Question, 40)
+ 	if err != nil {
+ 		return Packet{}, err
+ 	}
+ 	if service.Embedder != nil {
+-		if vec, verr := vectorCandidates(service.Store, service.Embedder, request.Question, 40); verr == nil && len(vec) > 0 {
++		if vec, verr := vectorCandidates(ctx, service.Store, service.Embedder, request.Question, 40); verr == nil && len(vec) > 0 {
+ 			sources = mergeCandidates(sources, vec)
+ 		}
+ 	}
++	sources = mergeCandidates(precise, sources)
+ 	graph, err := graphCandidates(service.Store, sources, 8)
+ 	if err != nil {
+ 		return Packet{}, err
+@@ -101,16 +110,26 @@ func (service *Service) Search(request Request) (packet Packet, err error) {
+ 		reranker = request.Reranker
+ 	}
+ 	candidates = applySemanticScores(request.Question, candidates, reranker)
++	if err := ctx.Err(); err != nil {
++		return Packet{}, err
++	}
+ 	packet, err = Pack(request, candidates, service.Estimator)
+ 	if err != nil {
+ 		return Packet{}, err
+ 	}
++	if len(candidates) == 0 {
++		packet.Next = append(packet.Next, "No indexed evidence matched. Try find <name>, a broader query, or exact grep/glob before concluding the feature is absent.")
++	}
+ 	packet.TraceID = newTraceID()
+-	return packet, nil
++	_, err = EncodeBounded(&packet, service.Estimator, func(packet Packet) ([]byte, error) { return json.Marshal(packet) })
++	return packet, err
+ }
+ 
+ // Get fetches selected IDs with the same budget and packet contract.
+-func (service *Service) Get(request Request) (packet Packet, err error) {
++func (service *Service) Get(ctx context.Context, request Request) (packet Packet, err error) {
++	if err := ctx.Err(); err != nil {
++		return Packet{}, err
++	}
+ 	release, err := service.beginRead()
+ 	if err != nil {
+ 		return Packet{}, err
+@@ -162,9 +181,11 @@ func (service *Service) Get(request Request) (packet Packet, err error) {
+ 	}
+ 	if missing > 0 {
+ 		packet.Omitted["not_found"] = missing
++		packet.Next = append(packet.Next, "Some IDs are missing or stale; rerun search/find to obtain current evidence.")
+ 	}
+ 	packet.TraceID = newTraceID()
+-	return packet, nil
++	_, err = EncodeBounded(&packet, service.Estimator, func(packet Packet) ([]byte, error) { return json.Marshal(packet) })
++	return packet, err
+ }
+ 
+ func (service *Service) recordTrace(request Request, packet *Packet, operationErr *error, started time.Time) {
+@@ -182,6 +203,9 @@ func (service *Service) recordTrace(request Request, packet *Packet, operationEr
+ }
+ 
+ func (service *Service) sourceByID(id string) (Candidate, bool, error) {
++	if strings.HasPrefix(id, "symbol:") {
++		return service.symbolByID(id)
++	}
+ 	if service.Store == nil || !strings.HasPrefix(id, "source:") {
+ 		return Candidate{}, false, nil
+ 	}
+diff --git a/internal/paengine/internal/context/symbol.go b/internal/paengine/internal/context/symbol.go
+new file mode 100644
+index 00000000..23716bc7
+--- /dev/null
++++ b/internal/paengine/internal/context/symbol.go
+@@ -0,0 +1,106 @@
++package context
++
++import (
++	"crypto/sha256"
++	"fmt"
++	"strconv"
++	"strings"
++	"unicode"
++
++	indexquery "github.com/neur0map/prowl/internal/paengine/internal/query"
++	"github.com/neur0map/prowl/internal/paengine/internal/store"
++)
++
++func symbolCandidates(target *store.Store, root, question string) ([]Candidate, error) {
++	if target == nil {
++		return nil, nil
++	}
++	var out []Candidate
++	querier := indexquery.New(target)
++	terms := queryTerms(question)
++	seen := map[int64]bool{}
++	for _, name := range preciseNames(question) {
++		hits, err := target.SymbolsByName(name, 12)
++		if err != nil {
++			return nil, err
++		}
++		for _, hit := range hits {
++			if seen[hit.ID] {
++				continue
++			}
++			seen[hit.ID] = true
++			definition, err := querier.Definition(root, strconv.FormatInt(hit.ID, 10))
++			if err != nil {
++				return nil, err
++			}
++			out = append(out, definitionCandidate(hit.ID, definition, terms))
++			if len(out) == 12 {
++				return out, nil
++			}
++		}
++	}
++	return out, nil
++}
++
++func preciseNames(question string) []string {
++	var names []string
++	add := func(name string) {
++		name = strings.Trim(name, "`\"'.,:;!?()[]{}")
++		for i, r := range name {
++			if !unicode.IsLetter(r) && r != '_' && (i == 0 || !unicode.IsDigit(r)) {
++				return
++			}
++		}
++		if name != "" {
++			names = append(names, name)
++		}
++	}
++	words := strings.Fields(question)
++	if len(words) == 1 {
++		add(words[0])
++	}
++	for i, quoted := range strings.Split(question, "`") {
++		if i%2 == 1 {
++			add(quoted)
++		}
++	}
++	for _, word := range words {
++		for i, r := range word {
++			if r == '_' || i > 0 && unicode.IsUpper(r) {
++				add(word)
++				break
++			}
++		}
++	}
++	return uniqueStrings(names)
++}
++
++func definitionCandidate(id int64, definition indexquery.Definition, terms []string) Candidate {
++	candidate := sourceCandidate(definition.File, definition.LineStart, definition.LineEnd, definition.Signature, definition.Code, terms, "exact named symbol")
++	digest := sha256.Sum256([]byte(definition.File + ":" + strconv.Itoa(definition.LineStart) + "\n" + definition.Code))
++	candidate.ID = fmt.Sprintf("symbol:%d:%x", id, digest[:16])
++	candidate.Title += "#" + definition.Name
++	candidate.DirectMatch = true
++	if definition.Truncated {
++		last := definition.LineStart + strings.Count(definition.Code, "\n")
++		candidate.WhySelected = append(candidate.WhySelected, fmt.Sprintf("Source excerpt ends at line %d; recover remaining lines with peek %s:%d-%d", last, definition.File, last+1, definition.LineEnd))
++	}
++	return candidate
++}
++
++func (service *Service) symbolByID(id string) (Candidate, bool, error) {
++	parts := strings.SplitN(id, ":", 3)
++	if len(parts) != 3 || service.Store == nil {
++		return Candidate{}, false, nil
++	}
++	number, err := strconv.ParseInt(parts[1], 10, 64)
++	if err != nil || number <= 0 {
++		return Candidate{}, false, nil
++	}
++	definition, err := indexquery.New(service.Store).Definition(service.Root, parts[1])
++	if err != nil {
++		return Candidate{}, false, err
++	}
++	candidate := definitionCandidate(number, definition, nil)
++	return candidate, candidate.ID == id, nil
++}
+diff --git a/internal/paengine/internal/docs/ingest.go b/internal/paengine/internal/docs/ingest.go
+index def2d851..a21ae78e 100644
+--- a/internal/paengine/internal/docs/ingest.go
++++ b/internal/paengine/internal/docs/ingest.go
+@@ -115,7 +115,7 @@ func Remove(ctx stdctx.Context, home, name string) (Source, error) {
+ // Search runs budget-bounded, cited retrieval over the docs corpus with the same
+ // engine prowl uses for code. It requires no model; without an embedder it uses
+ // lexical retrieval.
+-func Search(home, question string, budgetTokens int) (contextpacket.Packet, error) {
++func Search(ctx stdctx.Context, home, question string, budgetTokens int) (contextpacket.Packet, error) {
+ 	if budgetTokens <= 0 {
+ 		budgetTokens = 1800
+ 	}
+@@ -128,7 +128,7 @@ func Search(home, question string, budgetTokens int) (contextpacket.Packet, erro
+ 	if emb, e := embed.LoadDocs(); e == nil {
+ 		svc.Embedder = emb
+ 	}
+-	return svc.Search(contextpacket.Request{Question: question, Mode: contextpacket.ModeCompact, BudgetTokens: budgetTokens})
++	return svc.Search(ctx, contextpacket.Request{Question: question, Mode: contextpacket.ModeCompact, BudgetTokens: budgetTokens})
+ }
+ 
+ // reindex rebuilds the docs store from the sources tree. Indexing is incremental
+diff --git a/internal/paengine/internal/docs/semantic_test.go b/internal/paengine/internal/docs/semantic_test.go
+index 9d5b35b8..92871e16 100644
+--- a/internal/paengine/internal/docs/semantic_test.go
++++ b/internal/paengine/internal/docs/semantic_test.go
+@@ -6,9 +6,10 @@ import (
+ 	"path/filepath"
+ 	"testing"
+ 
++	"github.com/stretchr/testify/require"
++
+ 	"github.com/neur0map/prowl/internal/paengine/internal/embed"
+ 	"github.com/neur0map/prowl/internal/paengine/internal/store"
+-	"github.com/stretchr/testify/require"
+ )
+ 
+ // TestDocsEmbedderLoads verifies the dedicated documentation model is bundled and
+@@ -46,7 +47,7 @@ func TestDocsSemanticSearch(t *testing.T) {
+ 	require.True(t, s.VectorsReady(), "docs vectors must be ready after ingest")
+ 
+ 	// Semantic search returns the relevant document.
+-	packet, err := Search(home, "how do containers talk to each other over the network", 1800)
++	packet, err := Search(t.Context(), home, "how do containers talk to each other over the network", 1800)
+ 	require.NoError(t, err)
+ 	require.NotEmpty(t, packet.Items, "expected at least one result")
+ 
+diff --git a/internal/paengine/internal/doctor/doctor.go b/internal/paengine/internal/doctor/doctor.go
+index 1fd0f649..8dcfc178 100644
+--- a/internal/paengine/internal/doctor/doctor.go
++++ b/internal/paengine/internal/doctor/doctor.go
+@@ -277,8 +277,10 @@ func checkCycles(s *store.Store, _ Options) ([]Finding, error) {
+ 			continue
+ 		}
+ 		seen[key] = true
+-		out = append(out, Finding{Check: "cyclic_include", Severity: SevError, File: c[0],
+-			Detail: "include cycle: " + strings.Join(append(c, c[0]), " -> ")})
++		out = append(out, Finding{
++			Check: "cyclic_include", Severity: SevError, File: c[0],
++			Detail: "include cycle: " + strings.Join(append(c, c[0]), " -> "),
++		})
+ 	}
+ 	return out, nil
+ }
+@@ -291,8 +293,10 @@ func checkFan(s *store.Store, opt Options) ([]Finding, error) {
+ 	}
+ 	for _, r := range in {
+ 		if r.In >= opt.FanInThreshold {
+-			out = append(out, Finding{Check: "fan_in_risk", Severity: SevWarn, File: r.File,
+-				Detail: fmt.Sprintf("%d files depend on this; edits ripple widely", r.In)})
++			out = append(out, Finding{
++				Check: "fan_in_risk", Severity: SevWarn, File: r.File,
++				Detail: fmt.Sprintf("%d files depend on this; edits ripple widely", r.In),
++			})
+ 		}
+ 	}
+ 	o, err := s.FanOut(100, "pkg")
+@@ -301,8 +305,10 @@ func checkFan(s *store.Store, opt Options) ([]Finding, error) {
+ 	}
+ 	for _, r := range o {
+ 		if r.In >= opt.FanOutThreshold {
+-			out = append(out, Finding{Check: "fan_out_risk", Severity: SevWarn, File: r.File,
+-				Detail: fmt.Sprintf("references %d other files; a monolithic config", r.In)})
++			out = append(out, Finding{
++				Check: "fan_out_risk", Severity: SevWarn, File: r.File,
++				Detail: fmt.Sprintf("references %d other files; a monolithic config", r.In),
++			})
+ 		}
+ 	}
+ 	return out, nil
+@@ -318,8 +324,10 @@ func checkOversized(s *store.Store, opt Options) ([]Finding, error) {
+ 		if isDataFile(x.File) || x.Lines < opt.OversizedLines {
+ 			continue // data files (translations, indexes) are not splittable configs
+ 		}
+-		out = append(out, Finding{Check: "oversized_file", Severity: SevWarn, File: x.File,
+-			Detail: fmt.Sprintf("%d lines; consider splitting", x.Lines)})
++		out = append(out, Finding{
++			Check: "oversized_file", Severity: SevWarn, File: x.File,
++			Detail: fmt.Sprintf("%d lines; consider splitting", x.Lines),
++		})
+ 	}
+ 	return out, nil
+ }
+@@ -357,8 +365,10 @@ func checkDuplicateKeybinds(s *store.Store, _ Options) ([]Finding, error) {
+ 		for _, k := range ks {
+ 			locs = append(locs, fmt.Sprintf("%s:%d", k.File, k.Line))
+ 		}
+-		out = append(out, Finding{Check: "duplicate_keybind", Severity: SevWarn, File: ks[0].File, Line: ks[0].Line,
+-			Detail: fmt.Sprintf("key %q bound %d times: %s", key, len(ks), strings.Join(locs, ", "))})
++		out = append(out, Finding{
++			Check: "duplicate_keybind", Severity: SevWarn, File: ks[0].File, Line: ks[0].Line,
++			Detail: fmt.Sprintf("key %q bound %d times: %s", key, len(ks), strings.Join(locs, ", ")),
++		})
+ 	}
+ 	return out, nil
+ }
+@@ -386,8 +396,10 @@ func checkBrokenCommands(s *store.Store, _ Options) ([]Finding, error) {
+ 		}
+ 		seen[cmd] = true
+ 		if _, err := exec.LookPath(cmd); err != nil {
+-			out = append(out, Finding{Check: "broken_command", Severity: SevWarn, File: e.File, Line: e.Line,
+-				Detail: "command not on PATH: " + cmd})
++			out = append(out, Finding{
++				Check: "broken_command", Severity: SevWarn, File: e.File, Line: e.Line,
++				Detail: "command not on PATH: " + cmd,
++			})
+ 		}
+ 	}
+ 	return out, nil
+@@ -411,8 +423,10 @@ func checkOrphanScripts(s *store.Store, _ Options) ([]Finding, error) {
+ 		if strings.HasPrefix(o.RelPath, "bin/") {
+ 			continue // a user-invoked command suite, not config-referenced scripts
+ 		}
+-		out = append(out, Finding{Check: "orphan_script", Severity: SevWarn, File: o.RelPath,
+-			Detail: "script not referenced by any config or keybind"})
++		out = append(out, Finding{
++			Check: "orphan_script", Severity: SevWarn, File: o.RelPath,
++			Detail: "script not referenced by any config or keybind",
++		})
+ 	}
+ 	return out, nil
+ }
+@@ -434,8 +448,10 @@ func checkDangling(s *store.Store, _ Options) ([]Finding, error) {
+ 		if !repoRelative(e.Raw) {
+ 			continue // skip runtime (~), system (/), vars, URLs, and external modules
+ 		}
+-		out = append(out, Finding{Check: "dangling_reference", Severity: SevError, File: e.File, Line: e.Line,
+-			Detail: e.Kind + ": " + e.Raw})
++		out = append(out, Finding{
++			Check: "dangling_reference", Severity: SevError, File: e.File, Line: e.Line,
++			Detail: e.Kind + ": " + e.Raw,
++		})
+ 	}
+ 	return out, nil
+ }
+@@ -532,8 +548,10 @@ func checkHardcodedColors(s *store.Store, _ Options) ([]Finding, error) {
+ 	for _, r := range res {
+ 		if r.Name == "" && r.Value != "" {
+ 			if name, ok := declByValue[r.Value]; ok {
+-				out = append(out, Finding{Check: "hardcoded_color", Severity: SevInfo, File: r.File, Line: r.Line,
+-					Detail: r.Value + " duplicates variable " + name})
++				out = append(out, Finding{
++					Check: "hardcoded_color", Severity: SevInfo, File: r.File, Line: r.Line,
++					Detail: r.Value + " duplicates variable " + name,
++				})
+ 			}
+ 		}
+ 	}
+@@ -556,8 +574,10 @@ func checkForbidden(s *store.Store, rules config.Rules) ([]Finding, error) {
+ 				if name == "" {
+ 					name = "forbidden crossing"
+ 				}
+-				out = append(out, Finding{Check: "forbidden_crossing", Severity: SevError, File: e.SrcFile, Line: e.Line,
+-					Detail: name + ": " + e.SrcFile + " -> " + e.DstFile})
++				out = append(out, Finding{
++					Check: "forbidden_crossing", Severity: SevError, File: e.SrcFile, Line: e.Line,
++					Detail: name + ": " + e.SrcFile + " -> " + e.DstFile,
++				})
+ 			}
+ 		}
+ 	}
+@@ -621,8 +641,10 @@ func checkChurn(s *store.Store, opt Options) []Finding {
+ 		if i >= 10 {
+ 			break
+ 		}
+-		findings = append(findings, Finding{Check: "churn_hotspot", Severity: SevInfo, File: c.file,
+-			Detail: fmt.Sprintf("changed %d times recently; review for stability", c.n)})
++		findings = append(findings, Finding{
++			Check: "churn_hotspot", Severity: SevInfo, File: c.file,
++			Detail: fmt.Sprintf("changed %d times recently; review for stability", c.n),
++		})
+ 	}
+ 	return findings
+ }
+diff --git a/internal/paengine/internal/knowledge/anchor.go b/internal/paengine/internal/knowledge/anchor.go
+index c79ef376..d850965b 100644
+--- a/internal/paengine/internal/knowledge/anchor.go
++++ b/internal/paengine/internal/knowledge/anchor.go
+@@ -186,35 +186,25 @@ func anchorRegion(a Anchor, data []byte, resolve SymbolResolver) (int, int, bool
+ 	return 0, 0, false
+ }
+ 
+-// FillMissingAnchorHashes computes content_hash for any anchor that omits it,
+-// reading the current source under sourceRoot. An anchor may pin its region by
+-// symbol name (resolved via resolve, tracking the symbol across line shifts) or
+-// by explicit line range. Authoring knowledge is about the code as it stands
+-// now, so the hash is computed from the current region; drift is detected later.
+-// This removes the need to hash the region by hand -- the friction that
+-// otherwise leaves anchors untracked and permanently reported stale. An
+-// unreadable path or unresolved region is left empty for lint to report.
+-func FillMissingAnchorHashes(doc *Document, sourceRoot string, resolve SymbolResolver) {
++// FillMissingAnchorHashes captures current source hashes for new anchors and
++// verifies existing evidence. Unresolved or stale anchors cannot enter a
++// validated proposal; existing hashes are never silently refreshed.
++func FillMissingAnchorHashes(doc *Document, sourceRoot string, resolve SymbolResolver) error {
+ 	if doc == nil {
+-		return
++		return fmt.Errorf("knowledge document is required")
+ 	}
+ 	for i := range doc.Prowl.Anchors {
+-		a := &doc.Prowl.Anchors[i]
+-		if a.ContentHash != "" || a.Path == "" {
++		anchor := &doc.Prowl.Anchors[i]
++		check := CheckAnchorResolved(sourceRoot, *anchor, resolve)
++		if anchor.ContentHash == "" && check.Actual != "" {
++			anchor.ContentHash = check.Actual
+ 			continue
+ 		}
+-		data, err := os.ReadFile(filepath.Join(sourceRoot, filepath.FromSlash(a.Path)))
+-		if err != nil {
+-			continue
+-		}
+-		start, end, ok := anchorRegion(*a, data, resolve)
+-		if !ok {
+-			continue
+-		}
+-		if hash, err := HashRegion(data, start, end); err == nil {
+-			a.ContentHash = hash
++		if check.Status != AnchorCurrent && check.Status != AnchorMoved {
++			return fmt.Errorf("invalid evidence %s#%s: %s", anchor.Path, anchor.Symbol, check.Message)
+ 		}
+ 	}
++	return nil
+ }
+ 
+ // CheckAnchor checks a source anchor with no symbol resolution (explicit line
+@@ -255,7 +245,7 @@ func CheckAnchorResolved(sourceRoot string, anchor Anchor, resolve SymbolResolve
+ 		// The symbol name no longer resolves, but a renamed or moved symbol whose
+ 		// body is untouched still backs the note. Recover it by content when the
+ 		// anchor also recorded a line range to size the search.
+-		if anchor.LineStart >= 1 && anchor.LineEnd >= anchor.LineStart {
++		if anchor.ContentHash != "" && anchor.LineStart >= 1 && anchor.LineEnd >= anchor.LineStart {
+ 			ix := indexLines(data)
+ 			span := anchor.LineEnd - anchor.LineStart + 1
+ 			if movedStart, movedEnd, found := relocateRegion(ix, anchor.ContentHash, span, anchor.LineStart); found {
+@@ -278,6 +268,11 @@ func CheckAnchorResolved(sourceRoot string, anchor Anchor, resolve SymbolResolve
+ 		return result
+ 	}
+ 	result.Actual = actual
++	if anchor.ContentHash == "" {
++		result.Status = AnchorStale
++		result.Message = "anchor has no content hash"
++		return result
++	}
+ 	if actual == anchor.ContentHash {
+ 		result.Status = AnchorCurrent
+ 		return result
+diff --git a/internal/paengine/internal/knowledge/decision.go b/internal/paengine/internal/knowledge/decision.go
+index 32eb0f68..753d7326 100644
+--- a/internal/paengine/internal/knowledge/decision.go
++++ b/internal/paengine/internal/knowledge/decision.go
+@@ -215,6 +215,7 @@ func (request DecisionRequest) validate() error {
+ func validDecisionField(value string) bool {
+ 	return value != "" && len(value) <= maxDecisionFieldBytes && utf8.ValidString(value) && strings.IndexFunc(value, unicode.IsControl) < 0 && !strings.ContainsAny(value, `/\`)
+ }
++
+ func validStoredDecisionAudit(audit DecisionAudit, proposal Proposal, version string) error {
+ 	request := DecisionRequest{
+ 		ProposalID:      audit.ProposalID,
+diff --git a/internal/paengine/internal/knowledge/proposal.go b/internal/paengine/internal/knowledge/proposal.go
+index 1d5dafe8..2c8c0c24 100644
+--- a/internal/paengine/internal/knowledge/proposal.go
++++ b/internal/paengine/internal/knowledge/proposal.go
+@@ -60,7 +60,9 @@ func (inbox *ReviewInbox) Propose(candidateFile, targetPath, author, sourceRoot
+ 	if err != nil {
+ 		return nil, "", err
+ 	}
+-	FillMissingAnchorHashes(doc, sourceRoot, resolve)
++	if err := FillMissingAnchorHashes(doc, sourceRoot, resolve); err != nil {
++		return nil, "", err
++	}
+ 	normalized, err := inbox.Repository.Codec.Marshal(doc)
+ 	if err != nil {
+ 		return nil, "", err
+diff --git a/internal/paengine/internal/knowledge/proposal_test.go b/internal/paengine/internal/knowledge/proposal_test.go
+new file mode 100644
+index 00000000..119a80f8
+--- /dev/null
++++ b/internal/paengine/internal/knowledge/proposal_test.go
+@@ -0,0 +1,54 @@
++package knowledge_test
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/neur0map/prowl/internal/paengine/internal/knowledge"
++	"github.com/neur0map/prowl/internal/paengine/internal/knowledge/okfv01"
++	"github.com/neur0map/prowl/internal/paengine/internal/parse/extract"
++)
++
++func TestProposalRejectsUnresolvedAndStaleEvidence(t *testing.T) {
++	t.Parallel()
++	root := t.TempDir()
++	source := filepath.Join(root, "ledger.go")
++	require.NoError(t, os.WriteFile(source, []byte("package ledger\n\nfunc AddCost(total, charge float64) float64 { return total + charge }\n"), 0o600))
++	repo := knowledge.NewRepository(filepath.Join(root, "knowledge"), okfv01.Codec{})
++	require.NoError(t, repo.Init())
++	inbox := knowledge.NewReviewInbox(filepath.Join(root, "proposals"), repo)
++	candidatePath := filepath.Join(root, "candidate.md")
++	candidate := func(symbol string) {
++		t.Helper()
++		data, err := okfv01.BuildCandidate(okfv01.CaptureInput{
++			Type: "Claim", Title: "Cumulative cost", Body: "Charges add to the running total.",
++			Anchors: []knowledge.Anchor{{Path: "ledger.go", Symbol: symbol}},
++		})
++		require.NoError(t, err)
++		require.NoError(t, os.WriteFile(candidatePath, data, 0o600))
++	}
++
++	candidate("DoesNotExist")
++	_, _, err := inbox.Propose(candidatePath, "lessons/cost.md", "test", root, extract.SymbolRange, time.Now())
++	require.Error(t, err)
++	pending, err := inbox.List()
++	require.NoError(t, err)
++	require.Empty(t, pending)
++
++	candidate("AddCost")
++	valid, _, err := inbox.Propose(candidatePath, "lessons/cost.md", "test", root, extract.SymbolRange, time.Now())
++	require.NoError(t, err)
++	captured := filepath.Join(inbox.Root, filepath.FromSlash(valid.CandidatePath))
++	require.NoError(t, os.WriteFile(source, []byte("package ledger\n\nfunc AddCost(total, charge float64) float64 { return charge }\n"), 0o600))
++	_, _, err = inbox.Propose(captured, "lessons/cost.md", "test", root, extract.SymbolRange, time.Now())
++	require.Error(t, err)
++	pending, err = inbox.List()
++	require.NoError(t, err)
++	require.Len(t, pending, 1)
++	_, err = os.Stat(filepath.Join(repo.Root, "lessons", "cost.md"))
++	require.True(t, os.IsNotExist(err), "proposal validation must never install accepted knowledge")
++}
+diff --git a/internal/paengine/internal/mcp/context_budget_test.go b/internal/paengine/internal/mcp/context_budget_test.go
+new file mode 100644
+index 00000000..2892949a
+--- /dev/null
++++ b/internal/paengine/internal/mcp/context_budget_test.go
+@@ -0,0 +1,40 @@
++package mcp
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	contextpacket "github.com/neur0map/prowl/internal/paengine/internal/context"
++)
++
++func TestContextBudgetCoversMCPContentAndStructuredOutput(t *testing.T) {
++	t.Parallel()
++	packet := contextpacket.Packet{
++		SchemaVersion: contextpacket.PacketSchemaVersion,
++		Summary:       "Selected source evidence.",
++		Budget:        contextpacket.Budget{RequestedTokens: 500, RequestedBytes: 2000},
++		Omitted:       map[string]int{}, Next: []string{},
++	}
++	for i := range 6 {
++		packet.Items = append(packet.Items, contextpacket.Item{
++			ID: fmt.Sprintf("source:%d", i), Kind: "source", Title: fmt.Sprintf("owner%d.go", i),
++			Summary:        strings.Repeat("quoted \"évidence\" <&> ", 5),
++			DetailResource: fmt.Sprintf("prowl://workspace/current/source/owner%d.go", i),
++			Citations:      []contextpacket.Citation{{Path: fmt.Sprintf("owner%d.go", i), LineStart: 1, LineEnd: 5}},
++		})
++	}
++	result, packet, err := boundedPacketResult(packet, nil)
++	require.NoError(t, err)
++	encoded, err := json.Marshal(result)
++	require.NoError(t, err)
++	require.LessOrEqual(t, len(encoded), 2000)
++	require.Equal(t, len(encoded), packet.Budget.ExactBytes)
++	require.Equal(t, (len(encoded)+3)/4, packet.Budget.EstimatedTokens)
++	require.NotEmpty(t, packet.Items)
++	require.Equal(t, "owner0.go", packet.Items[0].Citations[0].Path)
++	require.Positive(t, packet.Omitted["budget"])
++}
+diff --git a/internal/paengine/internal/mcp/core_tools.go b/internal/paengine/internal/mcp/core_tools.go
+index 31998161..ca2a1439 100644
+--- a/internal/paengine/internal/mcp/core_tools.go
++++ b/internal/paengine/internal/mcp/core_tools.go
+@@ -11,6 +11,7 @@ import (
+ 	"time"
+ 
+ 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
++
+ 	"github.com/neur0map/prowl/internal/paengine/internal/capability"
+ 	contextpacket "github.com/neur0map/prowl/internal/paengine/internal/context"
+ 	"github.com/neur0map/prowl/internal/paengine/internal/docs"
+@@ -154,12 +155,11 @@ func (h *handlers) searchContext(ctx context.Context, request *sdk.CallToolReque
+ 	if in.Rerank && (h.context.Reranker == nil) && request != nil && sessionSupportsSampling(request.Session) {
+ 		searchRequest.Reranker = samplingReranker{ctx: ctx, session: request.Session}
+ 	}
+-	packet, err := h.context.Search(searchRequest)
++	packet, err := h.context.Search(ctx, searchRequest)
+ 	if err == nil && in.Synthesize {
+ 		packet = synthesizePacket(ctx, request, packet)
+ 	}
+-	packet = contextpacket.CanonicalProjection(packet)
+-	return packetResourceLinks(packet), packet, err
++	return boundedPacketResult(packet, err)
+ }
+ 
+ func (h *handlers) readSymbol(_ context.Context, _ *sdk.CallToolRequest, in readSymbolIn) (*sdk.CallToolResult, query.Definition, error) {
+@@ -295,7 +295,7 @@ func boundedText(value string, limit int) string {
+ 	return value[:limit] + "…"
+ }
+ 
+-func (h *handlers) getContext(_ context.Context, _ *sdk.CallToolRequest, in contextGetIn) (*sdk.CallToolResult, contextpacket.Packet, error) {
++func (h *handlers) getContext(ctx context.Context, _ *sdk.CallToolRequest, in contextGetIn) (*sdk.CallToolResult, contextpacket.Packet, error) {
+ 	if h.context == nil {
+ 		return nil, contextpacket.Packet{}, fmt.Errorf("context service unavailable")
+ 	}
+@@ -306,9 +306,8 @@ func (h *handlers) getContext(_ context.Context, _ *sdk.CallToolRequest, in cont
+ 	if in.BudgetTokens == 0 && in.BudgetBytes == 0 && mode != contextpacket.ModeFull {
+ 		in.BudgetTokens = 1800
+ 	}
+-	packet, err := h.context.Get(contextpacket.Request{IDs: in.IDs, Mode: mode, BudgetTokens: in.BudgetTokens, BudgetBytes: in.BudgetBytes})
+-	packet = contextpacket.CanonicalProjection(packet)
+-	return packetResourceLinks(packet), packet, err
++	packet, err := h.context.Get(ctx, contextpacket.Request{IDs: in.IDs, Mode: mode, BudgetTokens: in.BudgetTokens, BudgetBytes: in.BudgetBytes})
++	return boundedPacketResult(packet, err)
+ }
+ 
+ type docsSearchIn struct {
+@@ -316,7 +315,7 @@ type docsSearchIn struct {
+ 	BudgetTokens int    `json:"budget_tokens,omitempty" jsonschema:"estimated token budget (default 1800)"`
+ }
+ 
+-func (h *handlers) searchDocs(_ context.Context, _ *sdk.CallToolRequest, in docsSearchIn) (*sdk.CallToolResult, contextpacket.Packet, error) {
++func (h *handlers) searchDocs(ctx context.Context, _ *sdk.CallToolRequest, in docsSearchIn) (*sdk.CallToolResult, contextpacket.Packet, error) {
+ 	home, err := docs.Home()
+ 	if err != nil {
+ 		return nil, contextpacket.Packet{}, err
+@@ -325,12 +324,8 @@ func (h *handlers) searchDocs(_ context.Context, _ *sdk.CallToolRequest, in docs
+ 	if budget == 0 {
+ 		budget = 1800
+ 	}
+-	packet, err := docs.Search(home, in.Query, budget)
+-	if err != nil {
+-		return nil, contextpacket.Packet{}, err
+-	}
+-	packet = contextpacket.CanonicalProjection(packet)
+-	return packetResourceLinks(packet), packet, nil
++	packet, err := docs.Search(ctx, home, in.Query, budget)
++	return boundedPacketResult(packet, err)
+ }
+ 
+ func (h *handlers) analyzeChange(_ context.Context, _ *sdk.CallToolRequest, in pathIn) (*sdk.CallToolResult, query.BlastSummary, error) {
+@@ -424,6 +419,20 @@ func (h *handlers) searchCapabilities(_ context.Context, _ *sdk.CallToolRequest,
+ 	return resourceLinkResult(overviewLink()), capabilitiesOut{Capabilities: h.capabilities.Search(in.Query, in.Limit)}, nil
+ }
+ 
++func boundedPacketResult(packet contextpacket.Packet, err error) (*sdk.CallToolResult, contextpacket.Packet, error) {
++	if err != nil {
++		return nil, contextpacket.Packet{}, err
++	}
++	packet = contextpacket.CanonicalProjection(packet)
++	var result *sdk.CallToolResult
++	_, err = contextpacket.EncodeBounded(&packet, nil, func(packet contextpacket.Packet) ([]byte, error) {
++		result = packetResourceLinks(packet)
++		result.StructuredContent = packet
++		return json.Marshal(result)
++	})
++	return result, packet, err
++}
++
+ func packetResourceLinks(packet contextpacket.Packet) *sdk.CallToolResult {
+ 	links := make([]*sdk.ResourceLink, 0, len(packet.Items))
+ 	seen := map[string]bool{}
+diff --git a/internal/paengine/internal/mcp/server.go b/internal/paengine/internal/mcp/server.go
+index e30dac48..59c85c04 100644
+--- a/internal/paengine/internal/mcp/server.go
++++ b/internal/paengine/internal/mcp/server.go
+@@ -62,46 +62,86 @@ func NewServerWithOptions(q *query.Querier, st *store.Store, version string, rei
+ func newLegacyServer(h *handlers, version string) *sdk.Server {
+ 	s := sdk.NewServer(&sdk.Implementation{Name: "prowl-agent", Version: version}, nil)
+ 
+-	sdk.AddTool(s, &sdk.Tool{Name: "find_symbol",
+-		Description: "Find symbols (functions, settings, keybinds, components, ids) by name."}, tracked(h, h.findSymbol))
+-	sdk.AddTool(s, &sdk.Tool{Name: "find_references",
+-		Description: "Where a symbol (id from find_symbol) is used: config/resource reference edges, or cited file:line:text call sites for code symbols, each tagged with its enclosing (calling) function when the usage sits inside one."}, tracked(h, h.findReferences))
+-	sdk.AddTool(s, &sdk.Tool{Name: "find_callers",
+-		Description: "Configs/scripts that include, exec, or bind to a file."}, tracked(h, h.findCallers))
+-	sdk.AddTool(s, &sdk.Tool{Name: "find_callees",
+-		Description: "What a file includes, execs, or binds to."}, tracked(h, h.findCallees))
+-	sdk.AddTool(s, &sdk.Tool{Name: "file_relations",
+-		Description: "A file's defined symbols and include neighbors."}, tracked(h, h.fileRelations))
+-	sdk.AddTool(s, &sdk.Tool{Name: "blast_radius",
+-		Description: "Change impact of a file: total dependent count, a breakdown by subsystem (the hubs driving it), and the direct importers."}, tracked(h, h.blastRadius))
+-	sdk.AddTool(s, &sdk.Tool{Name: "entrypoints_for",
+-		Description: "Root files from which a file is reachable (its entry points)."}, tracked(h, h.entrypointsFor))
+-	sdk.AddTool(s, &sdk.Tool{Name: "tests_for",
+-		Description: "Test files covering a file: colocated tests or tests that import it (conventional match first). For a config/script with no tests, the configs/keybinds that launch it."}, tracked(h, h.testsFor))
+-	sdk.AddTool(s, &sdk.Tool{Name: "similar_code",
+-		Description: "Search file content. Hybrid vector and full-text when the semantic layer is enabled, else full-text. Returns cited snippets."}, tracked(h, h.similarCode))
+-	sdk.AddTool(s, &sdk.Tool{Name: "smart_search",
+-		Description: "Assist-augmented search: rewrites the query, runs hybrid retrieval, and reranks. Best for fuzzy/natural-language queries. Falls back to full-text when the semantic layer is off."}, tracked(h, h.smartSearch))
+-	sdk.AddTool(s, &sdk.Tool{Name: "search_docs",
+-		Description: "Search external documentation ingested via `prowl-agent docs add` (crawled library/framework docs or a local Markdown tree): a small, cited, budget-bounded context packet. For this repo's code use search_context or similar_code."}, tracked(h, h.searchDocs))
+-	sdk.AddTool(s, &sdk.Tool{Name: "architecture_violations",
+-		Description: "Dangling references, orphan scripts, and hardcoded colors."}, tracked(h, h.architectureViolations))
+-	sdk.AddTool(s, &sdk.Tool{Name: "repo_hotspots",
+-		Description: "Central files, largest files, largest functions, and most complex functions (cyclomatic)."}, tracked(h, h.repoHotspots))
+-	sdk.AddTool(s, &sdk.Tool{Name: "status",
+-		Description: "Index freshness, counts, languages, and AI status."}, tracked(h, h.status))
+-	sdk.AddTool(s, &sdk.Tool{Name: "overview",
+-		Description: "High-level map of the project: role breakdown, entrypoints, clusters, color palette, keybind count, languages, and hotspots. A good first call on a new project."}, tracked(h, h.overview))
+-	sdk.AddTool(s, &sdk.Tool{Name: "clusters",
+-		Description: "Group related files into subsystems (connected via includes, exec chains, and shared resources)."}, tracked(h, h.clusters))
+-	sdk.AddTool(s, &sdk.Tool{Name: "reindex",
+-		Description: "Re-scan the project and refresh the index incrementally."}, tracked(h, h.reindexTool))
+-	sdk.AddTool(s, &sdk.Tool{Name: "doctor",
+-		Description: "Health diagnostics: cyclic includes, fan-in/out risk, oversized files, duplicate keybinds, broken commands, orphan scripts, dangling references, hardcoded colors, hardcoded secrets, forbidden crossings, churn hotspots. Returns findings and a 0-100 score."}, tracked(h, h.doctorTool))
+-	sdk.AddTool(s, &sdk.Tool{Name: "investigate_wip",
+-		Description: "Investigate uncommitted work in progress: touched files with git status, the unfinished-work markers (TODO, FIXME, and friends) inside them, and the blast radius of each indexed file. A good first call when resuming a task.", Annotations: readOnlyAnnotations("Investigate WIP")}, tracked(h, h.investigateWip))
+-	sdk.AddTool(s, &sdk.Tool{Name: "sketch_ui",
+-		Description: "Sketch how a UI looks and behaves, from source, without a screenshot: QML and React (jsx/tsx) give the element tree with visual properties and behavior (handlers, animations, conditional rendering); a Go/lipgloss TUI gives the palette and named styles; CSS/SCSS gives design tokens and rules. Argument is a component name or file path. Read-only.", Annotations: readOnlyAnnotations("Sketch UI")}, tracked(h, h.sketchUI))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "find_symbol",
++		Description: "Find symbols (functions, settings, keybinds, components, ids) by name.",
++	}, tracked(h, h.findSymbol))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "find_references",
++		Description: "Where a symbol (id from find_symbol) is used: config/resource reference edges, or cited file:line:text call sites for code symbols, each tagged with its enclosing (calling) function when the usage sits inside one.",
++	}, tracked(h, h.findReferences))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "find_callers",
++		Description: "Configs/scripts that include, exec, or bind to a file.",
++	}, tracked(h, h.findCallers))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "find_callees",
++		Description: "What a file includes, execs, or binds to.",
++	}, tracked(h, h.findCallees))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "file_relations",
++		Description: "A file's defined symbols and include neighbors.",
++	}, tracked(h, h.fileRelations))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "blast_radius",
++		Description: "Change impact of a file: total dependent count, a breakdown by subsystem (the hubs driving it), and the direct importers.",
++	}, tracked(h, h.blastRadius))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "entrypoints_for",
++		Description: "Root files from which a file is reachable (its entry points).",
++	}, tracked(h, h.entrypointsFor))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "tests_for",
++		Description: "Test files covering a file: colocated tests or tests that import it (conventional match first). For a config/script with no tests, the configs/keybinds that launch it.",
++	}, tracked(h, h.testsFor))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "similar_code",
++		Description: "Search file content. Hybrid vector and full-text when the semantic layer is enabled, else full-text. Returns cited snippets.",
++	}, tracked(h, h.similarCode))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "smart_search",
++		Description: "Assist-augmented search: rewrites the query, runs hybrid retrieval, and reranks. Best for fuzzy/natural-language queries. Falls back to full-text when the semantic layer is off.",
++	}, tracked(h, h.smartSearch))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "search_docs",
++		Description: "Search external documentation ingested via `prowl-agent docs add` (crawled library/framework docs or a local Markdown tree): a small, cited, budget-bounded context packet. For this repo's code use search_context or similar_code.",
++	}, tracked(h, h.searchDocs))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "architecture_violations",
++		Description: "Dangling references, orphan scripts, and hardcoded colors.",
++	}, tracked(h, h.architectureViolations))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "repo_hotspots",
++		Description: "Central files, largest files, largest functions, and most complex functions (cyclomatic).",
++	}, tracked(h, h.repoHotspots))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "status",
++		Description: "Index freshness, counts, languages, and AI status.",
++	}, tracked(h, h.status))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "overview",
++		Description: "High-level map of the project: role breakdown, entrypoints, clusters, color palette, keybind count, languages, and hotspots. A good first call on a new project.",
++	}, tracked(h, h.overview))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "clusters",
++		Description: "Group related files into subsystems (connected via includes, exec chains, and shared resources).",
++	}, tracked(h, h.clusters))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "reindex",
++		Description: "Re-scan the project and refresh the index incrementally.",
++	}, tracked(h, h.reindexTool))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "doctor",
++		Description: "Health diagnostics: cyclic includes, fan-in/out risk, oversized files, duplicate keybinds, broken commands, orphan scripts, dangling references, hardcoded colors, hardcoded secrets, forbidden crossings, churn hotspots. Returns findings and a 0-100 score.",
++	}, tracked(h, h.doctorTool))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "investigate_wip",
++		Description: "Investigate uncommitted work in progress: touched files with git status, the unfinished-work markers (TODO, FIXME, and friends) inside them, and the blast radius of each indexed file. A good first call when resuming a task.", Annotations: readOnlyAnnotations("Investigate WIP"),
++	}, tracked(h, h.investigateWip))
++	sdk.AddTool(s, &sdk.Tool{
++		Name:        "sketch_ui",
++		Description: "Sketch how a UI looks and behaves, from source, without a screenshot: QML and React (jsx/tsx) give the element tree with visual properties and behavior (handlers, animations, conditional rendering); a Go/lipgloss TUI gives the palette and named styles; CSS/SCSS gives design tokens and rules. Argument is a component name or file path. Read-only.", Annotations: readOnlyAnnotations("Sketch UI"),
++	}, tracked(h, h.sketchUI))
+ 	return s
+ }
+ 
+@@ -134,10 +174,13 @@ type symbolsOut struct {
+ type edgesOut struct {
+ 	Edges []query.EdgeView `json:"edges"`
+ }
+-type entrypointsOut = query.EntrypointSet
+-type chunksOut struct {
+-	Matches []store.ChunkHit `json:"matches"`
+-}
++type (
++	entrypointsOut = query.EntrypointSet
++	chunksOut      struct {
++		Matches []store.ChunkHit `json:"matches"`
++	}
++)
++
+ type violationsOut struct {
+ 	Violations []query.Violation `json:"violations"`
+ }
+diff --git a/internal/paengine/internal/query/definition.go b/internal/paengine/internal/query/definition.go
+index 1eef075b..310b6f32 100644
+--- a/internal/paengine/internal/query/definition.go
++++ b/internal/paengine/internal/query/definition.go
+@@ -89,6 +89,9 @@ func (q *Querier) Definition(root, target string) (Definition, error) {
+ 	if end > len(lines) {
+ 		end = len(lines)
+ 	}
++	if start > len(lines) || end < start {
++		return Definition{}, fmt.Errorf("indexed span for %s no longer exists; rerun find after refreshing the index", hit.File)
++	}
+ 	start = extract.DocCommentStart(lines, start)
+ 	body := lines[start-1 : end]
+ 	truncated := false
+diff --git a/internal/paengine/internal/query/overview.go b/internal/paengine/internal/query/overview.go
+index 16162583..9e2ead12 100644
+--- a/internal/paengine/internal/query/overview.go
++++ b/internal/paengine/internal/query/overview.go
+@@ -494,10 +494,14 @@ func validateOverviewLimits(limits OverviewLimits) error {
+ 		value int
+ 		max   int
+ 	}{
+-		{"palette", limits.Palette, 16}, {"hotspots", limits.Hotspots, 5},
+-		{"languages", limits.Languages, 64}, {"roles", limits.Roles, 64},
+-		{"docs", limits.Docs, 8}, {"entrypoints", limits.Entrypoints, 20},
+-		{"clusters", limits.Clusters, 8}, {"string bytes", limits.StringBytes, 4096},
++		{"palette", limits.Palette, 16},
++		{"hotspots", limits.Hotspots, 5},
++		{"languages", limits.Languages, 64},
++		{"roles", limits.Roles, 64},
++		{"docs", limits.Docs, 8},
++		{"entrypoints", limits.Entrypoints, 20},
++		{"clusters", limits.Clusters, 8},
++		{"string bytes", limits.StringBytes, 4096},
+ 	}
+ 	for _, item := range values {
+ 		if item.value <= 0 {
+diff --git a/internal/paengine/internal/query/query.go b/internal/paengine/internal/query/query.go
+index 6ce4e9da..111a4aa4 100644
+--- a/internal/paengine/internal/query/query.go
++++ b/internal/paengine/internal/query/query.go
+@@ -447,8 +447,10 @@ func isIdentByte(b byte) bool {
+ // (an importer to every file of an imported package). calleeKinds omits "pkg":
+ // for "what does this file use" the direct edges are the answer, and the pkg
+ // fan-out would repeat every file of every imported package.
+-var depKinds = []string{"includes", "execs", "binds", "autostarts", "references", "instantiates", "uses", "pkg"}
+-var calleeKinds = []string{"includes", "execs", "binds", "autostarts", "references", "instantiates", "uses"}
++var (
++	depKinds    = []string{"includes", "execs", "binds", "autostarts", "references", "instantiates", "uses", "pkg"}
++	calleeKinds = []string{"includes", "execs", "binds", "autostarts", "references", "instantiates", "uses"}
++)
+ 
+ // EdgeView is the agent-facing shape of a dependency edge: the related file, the
+ // kind, the line, the literal target, and whether it resolved. It drops the
+@@ -889,7 +891,7 @@ var searchStopwords = map[string]bool{
+ // stem of each (downloader -> download), for matching against file paths.
+ func conceptTerms(text string) []string {
+ 	fields := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+-		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
++		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+ 	})
+ 	seen := map[string]bool{}
+ 	var out []string
+diff --git a/internal/paengine/internal/review/cohorts.go b/internal/paengine/internal/review/cohorts.go
+index fa9c10bf..dc7968ff 100644
+--- a/internal/paengine/internal/review/cohorts.go
++++ b/internal/paengine/internal/review/cohorts.go
+@@ -519,6 +519,7 @@ func stronglyConnected(files []string, adj map[string]map[string]bool) ([][]stri
+ func sortComponents(ids []int, components [][]string) {
+ 	sort.Slice(ids, func(i, j int) bool { return components[ids[i]][0] < components[ids[j]][0] })
+ }
++
+ func sortedComponentKeys(set map[int]bool, components [][]string) []int {
+ 	out := make([]int, 0, len(set))
+ 	for n := range set {
+@@ -527,6 +528,7 @@ func sortedComponentKeys(set map[int]bool, components [][]string) []int {
+ 	sortComponents(out, components)
+ 	return out
+ }
++
+ func sortedMapKeys(set map[string]bool) []string {
+ 	out := make([]string, 0, len(set))
+ 	for p := range set {
+@@ -554,6 +556,7 @@ func newPathUnion(paths []string) *pathUnion {
+ 	}
+ 	return u
+ }
++
+ func (u *pathUnion) find(p string) string {
+ 	parent := u.parent[p]
+ 	if parent != p {
+@@ -561,6 +564,7 @@ func (u *pathUnion) find(p string) string {
+ 	}
+ 	return u.parent[p]
+ }
++
+ func (u *pathUnion) union(a, b string) {
+ 	ra, rb := u.find(a), u.find(b)
+ 	if ra == rb {
+@@ -578,6 +582,7 @@ func sortedUniqueStrings(in []string) []string {
+ 	sort.Strings(out)
+ 	return compactStrings(out)
+ }
++
+ func compactStrings(in []string) []string {
+ 	if len(in) == 0 {
+ 		return nil
+@@ -590,6 +595,7 @@ func compactStrings(in []string) []string {
+ 	}
+ 	return out
+ }
++
+ func containsString(in []string, want string) bool {
+ 	for _, s := range in {
+ 		if s == want {
+@@ -598,6 +604,7 @@ func containsString(in []string, want string) bool {
+ 	}
+ 	return false
+ }
++
+ func subsystemOf(p string) string {
+ 	parts := strings.Split(p, "/")
+ 	if len(parts) >= 2 {
+@@ -608,6 +615,7 @@ func subsystemOf(p string) string {
+ 	}
+ 	return ""
+ }
++
+ func nearestCommonDir(files []string) string {
+ 	if len(files) == 0 {
+ 		return "."
+@@ -671,6 +679,7 @@ func isMechanicalPath(p string) bool {
+ 		strings.HasSuffix(base, ".lock") || base == "go.sum" || base == "package-lock.json" ||
+ 		base == "pnpm-lock.yaml" || base == "yarn.lock"
+ }
++
+ func isOperationsPath(p string) bool {
+ 	base, ext := path.Base(p), path.Ext(p)
+ 	return strings.Contains(p, "/migrations/") || strings.HasPrefix(p, "migrations/") || strings.Contains(p, "/deploy/") || strings.Contains(p, "/.github/") || strings.HasPrefix(base, "Dockerfile") || base == "Makefile" || base == "go.mod" || base == "package.json" || ext == ".yaml" || ext == ".yml" || ext == ".toml" || ext == ".ini" || ext == ".conf"
+diff --git a/internal/paengine/internal/review/plan.go b/internal/paengine/internal/review/plan.go
+index 5ff421f5..3c7584b6 100644
+--- a/internal/paengine/internal/review/plan.go
++++ b/internal/paengine/internal/review/plan.go
+@@ -135,12 +135,14 @@ func (p *Planner) lineCap() int {
+ 	}
+ 	return MaxUnitChangedLinesV1
+ }
++
+ func (p *Planner) mandatoryCap() int {
+ 	if p != nil && p.MaxMandatoryBytes > 0 {
+ 		return p.MaxMandatoryBytes
+ 	}
+ 	return MaxUnitMandatoryJSONBytesV1
+ }
++
+ func (p *Planner) version() string {
+ 	if p != nil && p.PlannerVersion != "" {
+ 		return p.PlannerVersion
+@@ -304,6 +306,7 @@ func makePackedUnit(scope Scope, defaultPathID, cohortID, layerID, kind string,
+ }
+ 
+ func placeholderID(prefix string, hexBytes int) string { return prefix + strings.Repeat("0", hexBytes) }
++
+ func fixedOrPlaceholder(value, prefix string, n int) string {
+ 	if len(value) == len(prefix)+n {
+ 		return value
+diff --git a/internal/paengine/internal/review/unit.go b/internal/paengine/internal/review/unit.go
+index b2ea19d7..bb2674f6 100644
+--- a/internal/paengine/internal/review/unit.go
++++ b/internal/paengine/internal/review/unit.go
+@@ -233,6 +233,7 @@ func optionalContextCandidates(in []contextpacket.Candidate) ([]contextpacket.Ca
+ 	}
+ 	return packable, omitted
+ }
++
+ func questionsForSignals(signals []AttentionSignal) []string {
+ 	present := map[string]bool{}
+ 	for _, signal := range signals {
+@@ -412,6 +413,7 @@ type memoGraph struct {
+ func newMemoGraph(base GraphQueries) *memoGraph {
+ 	return &memoGraph{base: base, relations: map[string]query.Relations{}, relationErr: map[string]error{}, blasts: map[string]query.BlastSummary{}, blastErr: map[string]error{}, entries: map[string]query.EntrypointSet{}, entryErr: map[string]error{}, tests: map[string]query.TestsResult{}, testErr: map[string]error{}}
+ }
++
+ func (m *memoGraph) Clusters() ([]query.Cluster, error) {
+ 	if !m.clusterSet {
+ 		m.clusterSet = true
+@@ -423,6 +425,7 @@ func (m *memoGraph) Clusters() ([]query.Cluster, error) {
+ 	}
+ 	return append([]query.Cluster(nil), m.clusters...), m.clusterErr
+ }
++
+ func (m *memoGraph) FileRelations(p string) (query.Relations, error) {
+ 	if v, ok := m.relations[p]; ok {
+ 		return v, m.relationErr[p]
+@@ -444,6 +447,7 @@ func (m *memoGraph) FileRelations(p string) (query.Relations, error) {
+ 	}
+ 	return v, err
+ }
++
+ func (m *memoGraph) BlastSummarize(p string) (query.BlastSummary, error) {
+ 	if v, ok := m.blasts[p]; ok {
+ 		return v, m.blastErr[p]
+@@ -465,6 +469,7 @@ func (m *memoGraph) BlastSummarize(p string) (query.BlastSummary, error) {
+ 	}
+ 	return v, err
+ }
++
+ func (m *memoGraph) EntrypointsFor(p string) (query.EntrypointSet, error) {
+ 	if v, ok := m.entries[p]; ok {
+ 		return v, m.entryErr[p]
+@@ -486,6 +491,7 @@ func (m *memoGraph) EntrypointsFor(p string) (query.EntrypointSet, error) {
+ 	}
+ 	return v, err
+ }
++
+ func (m *memoGraph) TestsFor(p string) (query.TestsResult, error) {
+ 	if v, ok := m.tests[p]; ok {
+ 		return v, m.testErr[p]
+@@ -614,6 +620,7 @@ func isPolicyPath(p string) bool {
+ 	base := strings.ToLower(path.Base(p))
+ 	return base == "agents.md" || base == "contributing.md" || base == "review.md" || strings.Contains(base, "pull_request_template") || strings.Contains(base, "instructions")
+ }
++
+ func changedPath(records []RawPathRecord, p string) bool {
+ 	for _, r := range records {
+ 		if r.NewPath == p || r.OldPath == p {
+@@ -622,6 +629,7 @@ func changedPath(records []RawPathRecord, p string) bool {
+ 	}
+ 	return false
+ }
++
+ func evidenceDigests(docs []evidenceDocument) (trusted, untrusted []Digest) {
+ 	for _, doc := range docs {
+ 		sum := Digest(sha256.Sum256(doc.content))
+@@ -855,6 +863,7 @@ func addReplayID(state *replayState, kind string, id StableID, canonical []byte)
+ 	state.stable[id.Public] = id
+ 	state.canonical[id.Public] = canonical
+ }
++
+ func rawHunkForUnit(capture Capture, unit UnitHunk) (StableID, bool) {
+ 	for _, r := range capture.Paths {
+ 		pid := PathID(capture.Scope.Digest, r)
+@@ -869,6 +878,7 @@ func rawHunkForUnit(capture Capture, unit UnitHunk) (StableID, bool) {
+ 	}
+ 	return StableID{}, false
+ }
++
+ func semanticCanonical(target SemanticTarget, pathID Digest) []byte {
+ 	content := target.Symbol.Signature
+ 	if content == "" {
+@@ -877,6 +887,7 @@ func semanticCanonical(target SemanticTarget, pathID Digest) []byte {
+ 	digest := Digest(sha256.Sum256([]byte(content)))
+ 	return Frame(Field{Name: "kind", Value: []byte(target.Kind)}, Field{Name: "path", Value: pathID[:]}, Field{Name: "side", Value: []byte(target.Side)}, Field{Name: "symbol_kind", Value: []byte(target.Symbol.Kind)}, Field{Name: "symbol_name", Value: []byte(target.Symbol.Name)}, Field{Name: "start", Value: u64(uint64(target.Symbol.StartLine))}, Field{Name: "end", Value: u64(uint64(target.Symbol.EndLine))}, Field{Name: "signature", Value: digest[:]})
+ }
++
+ func anyPathIn(paths, members []string) bool {
+ 	set := map[string]bool{}
+ 	for _, p := range members {
+@@ -889,6 +900,7 @@ func anyPathIn(paths, members []string) bool {
+ 	}
+ 	return false
+ }
++
+ func defaultCitationProof(capture Capture) CitationProof {
+ 	for _, r := range sortedPathRecords(capture.Paths) {
+ 		for _, h := range r.Hunks {
+@@ -980,6 +992,7 @@ func (s *Service) buildUnitCandidates(ctx context.Context, plan Plan, capture Ca
+ 	}
+ 	return out
+ }
++
+ func lineCount(content []byte) int {
+ 	if len(content) == 0 {
+ 		return 1
+diff --git a/internal/paengine/internal/revieweval/manifest.go b/internal/paengine/internal/revieweval/manifest.go
+index 6f1db736..72e01e89 100644
+--- a/internal/paengine/internal/revieweval/manifest.go
++++ b/internal/paengine/internal/revieweval/manifest.go
+@@ -440,6 +440,7 @@ func decodeStrictFile(path string, target any) error {
+ 	}
+ 	return decodeStrict(data, target)
+ }
++
+ func decodeStrict(data []byte, target any) error {
+ 	decoder := json.NewDecoder(bytes.NewReader(data))
+ 	decoder.DisallowUnknownFields()
+@@ -455,6 +456,7 @@ func decodeStrict(data []byte, target any) error {
+ 	}
+ 	return nil
+ }
++
+ func validateLocation(location Location) error {
+ 	if err := validateRelative(location.Path, "location path"); err != nil {
+ 		return err
+@@ -464,6 +466,7 @@ func validateLocation(location Location) error {
+ 	}
+ 	return nil
+ }
++
+ func validateRelative(value, label string) error {
+ 	if value == "" || filepath.IsAbs(value) || strings.Contains(value, "\\") {
+ 		return fmt.Errorf("%s %q must be a rooted relative path", label, value)
+@@ -474,9 +477,11 @@ func validateRelative(value, label string) error {
+ 	}
+ 	return nil
+ }
++
+ func safeSegment(value string) bool {
+ 	return value != "" && value != "." && value != ".." && !strings.ContainsAny(value, `/\\`)
+ }
++
+ func equalStrings(left, right []string) bool {
+ 	left = append([]string(nil), left...)
+ 	right = append([]string(nil), right...)
+@@ -484,6 +489,7 @@ func equalStrings(left, right []string) bool {
+ 	sort.Strings(right)
+ 	return fmt.Sprint(left) == fmt.Sprint(right)
+ }
++
+ func sameBoolSet(left, right map[string]bool) bool {
+ 	if len(left) != len(right) {
+ 		return false
+diff --git a/internal/paengine/internal/revieweval/prepare.go b/internal/paengine/internal/revieweval/prepare.go
+index dcaaede8..143e67c5 100644
+--- a/internal/paengine/internal/revieweval/prepare.go
++++ b/internal/paengine/internal/revieweval/prepare.go
+@@ -52,8 +52,10 @@ const (
+ 	CandidateSourcePublicHistoryClean = "public_history_clean"
+ )
+ 
+-var requiredCategories = []string{"local_logic", "deletion_invariant", "cross_file_contract", "producer_consumer", "configuration_migration", "dependency", "test_gap", "clean"}
+-var requiredLanguages = []string{"Go", "TypeScript/JavaScript", "Python", "Java", "Rust"}
++var (
++	requiredCategories = []string{"local_logic", "deletion_invariant", "cross_file_contract", "producer_consumer", "configuration_migration", "dependency", "test_gap", "clean"}
++	requiredLanguages  = []string{"Go", "TypeScript/JavaScript", "Python", "Java", "Rust"}
++)
+ 
+ var nonPublicDestinationPrefixes = func() []netip.Prefix {
+ 	values := []string{
+@@ -104,8 +106,10 @@ type ChangedRange struct {
+ 	EndLine   int    `json:"end_line"`
+ }
+ 
+-const AuditEvidenceRecordSchema = "review.eval-audit-evidence-record.v2"
+-const AuditEvidenceOutputSchema = "review.eval-audit-evidence-output.v1"
++const (
++	AuditEvidenceRecordSchema = "review.eval-audit-evidence-record.v2"
++	AuditEvidenceOutputSchema = "review.eval-audit-evidence-output.v1"
++)
+ 
+ type AuditEvidenceSpec struct {
+ 	ID           string `json:"id"`
+@@ -1946,6 +1950,7 @@ func validVerificationEvidenceSet(provenance *CleanProvenance, expected string)
+ 	digest, err := CanonicalVerificationStateDigest(provenance)
+ 	return err == nil && digest == expected
+ }
++
+ func stringSet(values []string) map[string]bool {
+ 	result := make(map[string]bool, len(values))
+ 	for _, value := range values {
+@@ -2136,6 +2141,7 @@ func ValidateScoringFreezeIntegrity(freeze ScoringFreeze, sourcesManifestSHA256,
+ 	}
+ 	return nil
+ }
++
+ func ScoringFreezeReadinessBlockers(freeze ScoringFreeze) []string {
+ 	blockers := make([]string, 0, len(freeze.FreezeBlockers)+8)
+ 	for _, blocker := range freeze.FreezeBlockers {
+@@ -2498,6 +2504,7 @@ func preparationReport(sources SourcesManifest, pool CandidatePoolManifest, tuni
+ 		SourcePayloadHash: digestBytes([]byte(strings.Join(payloadHashes, "\n"))),
+ 	}
+ }
++
+ func preparationCoverageDeficits(records []CandidatePoolRecord, tuning, heldOut FrozenCorpus) []string {
+ 	deficits := mechanicalCoverageDeficits(records)
+ 	categoryCounts := map[string]int{}
+@@ -2602,6 +2609,7 @@ func verifyFrozenCasesGit(ctx context.Context, cacheRoot string, offline bool, p
+ 	}
+ 	return nil
+ }
++
+ func verifyCandidateRangeSemanticsGit(ctx context.Context, repositoryPath string, record CandidatePoolRecord) error {
+ 	if record.CandidateSource != CandidateSourceAACR {
+ 		return nil
+@@ -2613,6 +2621,7 @@ func verifyCandidateRangeSemanticsGit(ctx context.Context, repositoryPath string
+ 	}
+ 	return nil
+ }
++
+ func verifyCandidateClaimsGit(ctx context.Context, repositoryPath string, record CandidatePoolRecord, capture review.Capture) error {
+ 	if record.CandidateSource != CandidateSourceAACR {
+ 		return nil
+@@ -3348,6 +3357,7 @@ func verifyHydratedCase(frozen, hydrated PreparedCase) error {
+ 	}
+ 	return nil
+ }
++
+ func VerifyPreparedTripleGit(ctx context.Context, repositoryPath string, cases []PreparedCase, triple PreparedTriple) error {
+ 	wanted := stringSet(append([]string{
+ 		triple.BeginningCaseID, triple.MiddleCaseID, triple.EndCaseID,
+@@ -3524,8 +3534,10 @@ func safeRepositorySegment(value string) bool {
+ 	return true
+ }
+ 
+-const gitHydrationProofSchema = "review.eval-git-hydration-proof.v1"
+-const gitHydrationAlgorithm = "exact-fetch-head-and-commit-object-v1"
++const (
++	gitHydrationProofSchema = "review.eval-git-hydration-proof.v1"
++	gitHydrationAlgorithm   = "exact-fetch-head-and-commit-object-v1"
++)
+ 
+ type gitHydrationProof struct {
+ 	Schema            string `json:"schema"`
+diff --git a/internal/paengine/internal/revieweval/prepare_candidates.go b/internal/paengine/internal/revieweval/prepare_candidates.go
+index 6389c895..0088e3d6 100644
+--- a/internal/paengine/internal/revieweval/prepare_candidates.go
++++ b/internal/paengine/internal/revieweval/prepare_candidates.go
+@@ -663,6 +663,7 @@ func validateAuditPacketClaims(packet CandidateAuditPacket, row CandidateSourceR
+ 	}
+ 	return nil
+ }
++
+ func expectedClaimBlockers(claim CandidateClaim, sourceBaseSHA, nativeBaseSHA string, pathExists, inChangedRange bool) []MechanicalBlocker {
+ 	var blockers []MechanicalBlocker
+ 	if !pathExists {
+diff --git a/internal/paengine/internal/revieweval/run.go b/internal/paengine/internal/revieweval/run.go
+index 8583d683..da51a33d 100644
+--- a/internal/paengine/internal/revieweval/run.go
++++ b/internal/paengine/internal/revieweval/run.go
+@@ -1118,6 +1118,7 @@ func jsonDigest(value any) (string, error) {
+ 	sum := sha256.Sum256(data)
+ 	return hex.EncodeToString(sum[:]), nil
+ }
++
+ func validateCollection(collection TrialCollection, set string, manifest Manifest, scoring ScoringConfig, cases []Case, order []TrialSpec, production bool) error {
+ 	if collection.Schema != CollectionSchema {
+ 		return fmt.Errorf("collection schema must be %q", CollectionSchema)
+@@ -1184,6 +1185,7 @@ func validateCollection(collection TrialCollection, set string, manifest Manifes
+ 	}
+ 	return nil
+ }
++
+ func selectedTriples(all []MetamorphicTriple, ids []string) []MetamorphicTriple {
+ 	if len(ids) == 0 {
+ 		return nil
+diff --git a/internal/paengine/internal/revieweval/score.go b/internal/paengine/internal/revieweval/score.go
+index b8bf20da..319e4df5 100644
+--- a/internal/paengine/internal/revieweval/score.go
++++ b/internal/paengine/internal/revieweval/score.go
+@@ -194,6 +194,7 @@ func ratio(numerator, denominator int) float64 {
+ 	}
+ 	return float64(numerator) / float64(denominator)
+ }
++
+ func f1(tp, fp, fn int) float64 {
+ 	denominator := 2*tp + fp + fn
+ 	if denominator == 0 {
+diff --git a/internal/paengine/internal/setup/service.go b/internal/paengine/internal/setup/service.go
+index eafc0f27..56a2536b 100644
+--- a/internal/paengine/internal/setup/service.go
++++ b/internal/paengine/internal/setup/service.go
+@@ -1097,9 +1097,16 @@ func writeAtomicInRoot(root *os.Root, rel string, data []byte, mode os.FileMode)
+ 
+ func DetectIntegrations(root string) []string {
+ 	checks := []struct{ name, path string }{
+-		{IntegrationAgents, "AGENTS.md"}, {IntegrationGeneric, ".mcp.json"}, {IntegrationCursor, ".cursor"},
+-		{IntegrationVSCode, ".vscode"}, {IntegrationOMP, ".omp"}, {IntegrationFactory, ".factory"},
+-		{IntegrationOpenCode, "opencode.json"}, {IntegrationNeovim, ".nvim"}, {IntegrationHelix, ".helix"}, {IntegrationClaude, ".claude"},
++		{IntegrationAgents, "AGENTS.md"},
++		{IntegrationGeneric, ".mcp.json"},
++		{IntegrationCursor, ".cursor"},
++		{IntegrationVSCode, ".vscode"},
++		{IntegrationOMP, ".omp"},
++		{IntegrationFactory, ".factory"},
++		{IntegrationOpenCode, "opencode.json"},
++		{IntegrationNeovim, ".nvim"},
++		{IntegrationHelix, ".helix"},
++		{IntegrationClaude, ".claude"},
+ 		{IntegrationAgentSkills, ".agents"},
+ 	}
+ 	out := make([]string, 0, len(checks))
+@@ -1256,17 +1263,22 @@ func InjectEditor(root string) error {
+ 	return service.applyReviewedPlan(context.Background(), plan, "inject-editor:"+plan.Hash)
+ }
+ 
+-const agentsMarker = "<!-- prowl-agent -->"
+-const agentsEndMarker = "<!-- /prowl-agent -->"
++const (
++	agentsMarker    = "<!-- prowl-agent -->"
++	agentsEndMarker = "<!-- /prowl-agent -->"
++)
+ 
+-const AgentsMarker = agentsMarker
+-const AgentsEndMarker = agentsEndMarker
++const (
++	AgentsMarker    = agentsMarker
++	AgentsEndMarker = agentsEndMarker
++)
+ 
+ // The map block is written by the CLI (overview/init) but removed here, so its
+ // markers are canonical in the setup package.
+-const AgentsMapMarker = "<!-- prowl-agent:map -->"
+-const AgentsMapEndMarker = "<!-- /prowl-agent:map -->"
+-const agentsBlock = agentsMarker + `
++const (
++	AgentsMapMarker    = "<!-- prowl-agent:map -->"
++	AgentsMapEndMarker = "<!-- /prowl-agent:map -->"
++	agentsBlock        = agentsMarker + `
+ ## Prowl project context
+ 
+ This repo has a Prowl index of its files, symbols, and how they connect. For any
+@@ -1293,6 +1305,7 @@ output is token-lean TOON by default; add --format human|toon|json|markdown. If
+ your harness also wires Prowl as an MCP server, the same index is reachable
+ there; the CLI needs no server and is the first choice.
+ <!-- /prowl-agent -->`
++)
+ 
+ // rulesBlock is Prowl's sticky rule, installed as .omp/RULES.md for the omp
+ // integration. omp re-injects RULES.md near every turn (unlike AGENTS.md, which
+@@ -1555,6 +1568,7 @@ func helixConfig() string {
+ 	}
+ 	return b.String()
+ }
++
+ func injectNeovim(root *os.Root, rel string) error {
+ 	return writeRootFile(root, rel, []byte(nvimConfig), 0o644)
+ }
+diff --git a/internal/paengine/pkg/embedded/embedded.go b/internal/paengine/pkg/embedded/embedded.go
+index cbfc9e3d..4d1b173e 100644
+--- a/internal/paengine/pkg/embedded/embedded.go
++++ b/internal/paengine/pkg/embedded/embedded.go
+@@ -11,9 +11,9 @@
+ package embedded
+ 
+ import (
++	"context"
+ 	"io"
+ 	"os"
+-	"sync"
+ 
+ 	"github.com/spf13/cobra"
+ 
+@@ -24,17 +24,23 @@ import (
+ // host may override it at startup to match the bundled build.
+ var Version = "embedded"
+ 
+-// mu serializes in-process executions because the command tree relies on the
+-// process working directory.
+-var mu sync.Mutex
++// executionGate serializes commands that temporarily change the process cwd.
++var executionGate = make(chan struct{}, 1)
+ 
+ // Execute runs a prowl-agent command in-process against workdir and writes the
+ // command's output to stdout/stderr. args is the argument vector without the
+ // program name (e.g. []string{"find", "NewGui", "--format", "toon"}). A nil or
+ // empty workdir runs against the current process directory.
+-func Execute(workdir string, args []string, stdout, stderr io.Writer) error {
+-	mu.Lock()
+-	defer mu.Unlock()
++func Execute(ctx context.Context, workdir string, args []string, stdout, stderr io.Writer) error {
++	select {
++	case executionGate <- struct{}{}:
++		defer func() { <-executionGate }()
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++	if err := ctx.Err(); err != nil {
++		return err
++	}
+ 
+ 	if workdir != "" {
+ 		prev, err := os.Getwd()
+@@ -58,5 +64,5 @@ func Execute(workdir string, args []string, stdout, stderr io.Writer) error {
+ 	root.SetArgs(args)
+ 	root.SetOut(stdout)
+ 	root.SetErr(stderr)
+-	return root.Execute()
++	return root.ExecuteContext(ctx)
+ }
+-- 
+2.56.1
+

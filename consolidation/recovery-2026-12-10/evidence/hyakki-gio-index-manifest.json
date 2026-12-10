@@ -1,0 +1,128 @@
+{
+  "label": "hyakki-gio-index",
+  "source": "/home/nero/Work/hyakki(GIO)/app/internal/index",
+  "comparison": "/home/nero/Work/prowl-engine/consolidation/hyakki-index/index",
+  "skipped": [],
+  "files": [
+    {
+      "path": "bm25.go",
+      "sha256": "4bb4391edb408b30bde03966fcb809e219e60f14353f27bc86e40a7dd279f8c2",
+      "bytes": 2402
+    },
+    {
+      "path": "embed/bundle.go",
+      "sha256": "fd5f3c905b919ca005b86435b22bdcf3b346bd2e6efa3f26bc6f94221e6c3a69",
+      "bytes": 678
+    },
+    {
+      "path": "embed/embed.go",
+      "sha256": "87e7cd2e65e7542f775433ad7743bf9390e84a4a5b4acd5ef91f5c862a700f0c",
+      "bytes": 3543
+    },
+    {
+      "path": "embed/embed_test.go",
+      "sha256": "2df23bc5f8964a43092d5ba43b76e890ae6f69a53eb1d574cb98c50008784cdd",
+      "bytes": 1914
+    },
+    {
+      "path": "embed/model/model.safetensors",
+      "sha256": "2a182d50aa4fef774601691e64d618024c705f3ee007f3d811ed7b67f2e03449",
+      "bytes": 16569606
+    },
+    {
+      "path": "embed/model/tokenizer.json",
+      "sha256": "8e84217af15e70e8127c855435fc3d8a4cd91d7bbe686f72e75f188118ec78ae",
+      "bytes": 1041917
+    },
+    {
+      "path": "embed/safetensors.go",
+      "sha256": "de9718d6abf86d611a3dea4954b32681ed2696bc9a816eb2096e66996aecae6b",
+      "bytes": 3916
+    },
+    {
+      "path": "embed/wordpiece.go",
+      "sha256": "c8441c54643b70579b5f2fb448361d09ef693f9cfe69e9881e2ff9d82adafec0",
+      "bytes": 2634
+    },
+    {
+      "path": "embedding.go",
+      "sha256": "b8c480a6e490a10f1db97dfe545b3540910ab02dc054277469845310868eac3a",
+      "bytes": 5038
+    },
+    {
+      "path": "engine.go",
+      "sha256": "8635885b471e85a772fd44a1ac8a66622926fe5e1c18ce7cfd8a0d720939035e",
+      "bytes": 21302
+    },
+    {
+      "path": "extract/cfamily.go",
+      "sha256": "87d543ebe5d6403b00e7f958f3c9924dddfcb34f64cfe0b3e6fbca5218354800",
+      "bytes": 21990
+    },
+    {
+      "path": "extract/chunk.go",
+      "sha256": "421d610a0e4f314e58bd107b14dc15c8c51394ab2d31b3aed0fe9835458f6123",
+      "bytes": 3023
+    },
+    {
+      "path": "extract/extract_test.go",
+      "sha256": "b3d91588db40b9351297567c1ff7d3250daad4d8b5c1f259d89abc05b20d45ec",
+      "bytes": 10765
+    },
+    {
+      "path": "extract/go.go",
+      "sha256": "0bc586553726bb3adb51ac3e4833538653b3fdd86f61877e3e092ad7fcfbecc7",
+      "bytes": 3164
+    },
+    {
+      "path": "extract/lines.go",
+      "sha256": "b770e86412f6e471a2111d374ecf019607f6c6c5e83c8a0be938964b08cae7fa",
+      "bytes": 13735
+    },
+    {
+      "path": "extract/types.go",
+      "sha256": "a5f27dfec35e1998d442124d417233f0a05c676d356052cc7f18411f234e2974",
+      "bytes": 2478
+    },
+    {
+      "path": "git.go",
+      "sha256": "b33e85dc9c15ffe3639d62e5a1c1eeceb809b07f41f836ef43cf77e5bee8e1be",
+      "bytes": 5272
+    },
+    {
+      "path": "graph.go",
+      "sha256": "924f9f4c329dde75c3f673db47eab68c9059267161240ceac632cabca6c4449c",
+      "bytes": 9346
+    },
+    {
+      "path": "index_test.go",
+      "sha256": "a2bd5742f8296895676771bfadcc07a391d7b43abbbd437c0b40a85a7f6bd1d8",
+      "bytes": 39882
+    },
+    {
+      "path": "query.go",
+      "sha256": "26829527b6a2275f80e148b8f385fdd454943a38e2f27bf87c76558d1351d2b3",
+      "bytes": 11828
+    },
+    {
+      "path": "registry.go",
+      "sha256": "cb72cbf9ac283fd2d94c20f6411e5804084dab1d87ac2a646f0a9382b32824bb",
+      "bytes": 2855
+    },
+    {
+      "path": "search.go",
+      "sha256": "6cfda369d7f8f0b22333c37cc9575d5df8ca001c59addaf07ed198020d07474e",
+      "bytes": 3820
+    },
+    {
+      "path": "store.go",
+      "sha256": "5a947faa3125cf7bb73cc566a3273e9f45ffc5e61e19cf83cfdd586ddff454d0",
+      "bytes": 18836
+    },
+    {
+      "path": "walk.go",
+      "sha256": "aee9f969e66691bee5191b0ced5d23c297ccede5c2730296b207f5033fe49797",
+      "bytes": 9180
+    }
+  ]
+}
