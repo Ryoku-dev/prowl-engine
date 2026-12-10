@@ -80,6 +80,11 @@ func reducePacket(packet *Packet) bool {
 			return true
 		}
 	}
+	if len(packet.OmittedIDs) > 1 {
+		packet.OmittedIDs = packet.OmittedIDs[:len(packet.OmittedIDs)-1]
+		packet.Omitted["recovery_ids"]++
+		return true
+	}
 	if len(packet.Items) == 0 {
 		return false
 	}
