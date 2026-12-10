@@ -21,31 +21,56 @@ import (
 // receipt makes retry idempotent without replaying old retained output rows.
 const receiptTable = `_prowl_workspace_migration`
 
+// Anchor legacy reads at the filesystem volume, not the database's parent:
+// every parent component must pass the same no-follow walk as the file itself.
+// EvalSymlinks spelling is not a link test on Windows (it expands 8.3 names).
+func legacyFileRoot(path string) (*os.Root, string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, "", err
+	}
+	volume := filepath.VolumeName(abs) + string(filepath.Separator)
+	name, err := filepath.Rel(volume, abs)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(volume)
+	return root, name, err
+}
+
 func legacyFileInfo(path string) (os.FileInfo, error) {
 	if path == "" {
 		return nil, nil
 	}
-	parent, err := canonicalDirectory(filepath.Dir(path))
+	root, name, err := legacyFileRoot(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !samePath(parent, filepath.Dir(path)) {
-		return nil, boundedio.ErrSymlink
-	}
+	defer root.Close()
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if err := checkRegular(path + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+		file, err := boundedio.OpenRegularNoFollow(root, name+suffix)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := file.Close(); err != nil {
 			return nil, err
 		}
 	}
-	if err := checkRegular(path); errors.Is(err, os.ErrNotExist) {
+	file, err := boundedio.OpenRegularNoFollow(root, name)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return nil, err
 	}
-	return os.Lstat(path)
+	defer file.Close()
+	return file.Stat()
 }
 
 func legacyDatabase(ctx context.Context, path string, immutable bool) (*sql.DB, os.FileInfo, error) {
@@ -97,7 +122,12 @@ func preflightLegacy(ctx context.Context, path string) error {
 // SQLite mode=ro still writes reader marks to SHM and may create WAL/SHM for a
 // closed WAL database. Inspect a stable private copy when a journal exists;
 // immutable is safe only when there are no journal contents to observe.
-func preflightLegacySource(ctx context.Context, path string) (os.FileInfo, error) {
+func preflightLegacySource(ctx context.Context, path string) (result os.FileInfo, err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("preflight legacy database %s: %w", path, err)
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -105,13 +135,12 @@ func preflightLegacySource(ctx context.Context, path string) (os.FileInfo, error
 	if err != nil || original == nil {
 		return nil, err
 	}
-	parent := filepath.Dir(path)
-	root, err := os.OpenRoot(parent)
+	root, name, err := legacyFileRoot(path)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	rootInfo, err := root.Stat(".")
+	rootInfo, err := root.Stat(filepath.Dir(name))
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +159,7 @@ func preflightLegacySource(ctx context.Context, path string) (os.FileInfo, error
 	}()
 	needsSnapshot := false
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		file, err := boundedio.OpenRegularNoFollow(root, filepath.Base(path)+suffix)
+		file, err := boundedio.OpenRegularNoFollow(root, name+suffix)
 		if errors.Is(err, os.ErrNotExist) && suffix != "" {
 			inputs = append(inputs, input{suffix: suffix})
 			continue
@@ -152,20 +181,21 @@ func preflightLegacySource(ctx context.Context, path string) (os.FileInfo, error
 		}
 	}
 	revalidate := func() error {
-		canonical, err := canonicalDirectory(parent)
-		if err != nil || !samePath(canonical, parent) {
-			return errors.Join(boundedio.ErrChangedIdentity, err)
-		}
-		currentRoot, err := os.Stat(parent)
+		currentRoot, err := root.Stat(filepath.Dir(name))
 		if err != nil || !os.SameFile(rootInfo, currentRoot) {
 			return errors.Join(boundedio.ErrChangedIdentity, err)
 		}
 		for _, input := range inputs {
-			current, err := root.Lstat(filepath.Base(path) + input.suffix)
+			file, err := boundedio.OpenRegularNoFollow(root, name+input.suffix)
 			if input.info == nil && errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			if err != nil || input.info == nil || !os.SameFile(input.info, current) {
+			if err != nil {
+				return errors.Join(boundedio.ErrChangedIdentity, err)
+			}
+			current, statErr := file.Stat()
+			closeErr := file.Close()
+			if err := errors.Join(statErr, closeErr); err != nil || input.info == nil || !os.SameFile(input.info, current) {
 				return errors.Join(boundedio.ErrChangedIdentity, err)
 			}
 			// SHM reader marks can change without a database commit. It is

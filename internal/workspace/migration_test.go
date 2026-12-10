@@ -447,3 +447,65 @@ func TestManagedFutureDerivedSchemaIsRefusedWithoutTouchingBytes(t *testing.T) {
 		t.Fatal("future managed database or sidecars modified")
 	}
 }
+
+func TestLegacyPreflightMissingSourceAndUnsafeAncestors(t *testing.T) {
+	base, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(base, "source", Dir)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(parent, "index.db")
+	for _, missing := range []string{path, filepath.Join(base, "absent", Dir, "index.db")} {
+		if info, err := preflightLegacySource(context.Background(), missing); err != nil || info != nil {
+			t.Fatalf("missing source %s: info=%v err=%v", missing, info, err)
+		}
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("missing-source preflight wrote state: entries=%v err=%v", entries, err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(filepath.Dir(parent), alias); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	for _, name := range []string{"missing.db", "index.db"} {
+		if name == "index.db" {
+			if err := os.WriteFile(path, []byte("not opened through alias"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		unsafe := filepath.Join(alias, Dir, name)
+		if _, err := preflightLegacySource(context.Background(), unsafe); !errors.Is(err, boundedio.ErrSymlink) {
+			t.Fatalf("symlink ancestor for %s not refused: %v", name, err)
+		}
+	}
+}
+
+func TestLegacyFileInfoReturnsVerifiedFileIdentity(t *testing.T) {
+	parent, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(parent, "index.db")
+	if err := os.WriteFile(path, []byte("source bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := legacyFileInfo(path)
+	if err != nil || info == nil || !os.SameFile(original, info) {
+		t.Fatalf("verified source identity lost: %v %v", info, err)
+	}
+	link := filepath.Join(parent, "linked.db")
+	if err := os.Symlink(path, link); err != nil {
+		t.Skipf("file symlinks unavailable: %v", err)
+	}
+	if _, err := legacyFileInfo(link); !errors.Is(err, boundedio.ErrSymlink) {
+		t.Fatalf("final source symlink not refused: %v", err)
+	}
+}
