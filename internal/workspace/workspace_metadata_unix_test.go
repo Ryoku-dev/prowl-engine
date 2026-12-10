@@ -11,6 +11,7 @@ import (
 )
 
 func TestResolveRejectsFIFOCommondirWithoutBlocking(t *testing.T) {
+	isolateBrain(t)
 	primary := filepath.Join(t.TempDir(), "primary")
 	admin := filepath.Join(primary, ".git", "worktrees", "linked")
 	linked := filepath.Join(primary, ".worktrees", "linked")
@@ -50,6 +51,7 @@ func TestResolveRejectsFIFOCommondirWithoutBlocking(t *testing.T) {
 }
 
 func TestResolveRejectsSymlinkedCommondir(t *testing.T) {
+	isolateBrain(t)
 	primary := filepath.Join(t.TempDir(), "primary")
 	admin := filepath.Join(primary, ".git", "worktrees", "linked")
 	linked := filepath.Join(primary, ".worktrees", "linked")
@@ -81,6 +83,7 @@ func TestResolveRejectsSymlinkedCommondir(t *testing.T) {
 }
 
 func TestResolveTreatsUnsupportedGitMarkerAsBoundary(t *testing.T) {
+	isolateBrain(t)
 	outer := t.TempDir()
 	if _, err := Create(outer); err != nil {
 		t.Fatal(err)

@@ -11,6 +11,7 @@ import (
 )
 
 func TestCreateResolve(t *testing.T) {
+	isolateBrain(t)
 	root := t.TempDir()
 	w, err := Create(root)
 	if err != nil {
@@ -42,6 +43,7 @@ func TestCreateResolve(t *testing.T) {
 }
 
 func TestResolveLinkedWorktreeUsesActiveRootSharedCanonicalAndIsolatedDerivedState(t *testing.T) {
+	isolateBrain(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
@@ -91,7 +93,8 @@ func TestResolveLinkedWorktreeUsesActiveRootSharedCanonicalAndIsolatedDerivedSta
 	if resolved.Path != shared.Path || resolved.Knowledge != shared.Knowledge || resolved.Proposals != shared.Proposals {
 		t.Fatalf("resolved shared state = %+v, want canonical state %+v", resolved, shared)
 	}
-	firstDerived := filepath.Join(primary, ".git", "worktrees", "linked", "prowl")
+	home, _ := BrainHome()
+	firstDerived := filepath.Join(home, "indexes", resolved.ProjectID, resolved.WorktreeID)
 	if resolved.Derived != firstDerived || resolved.DB != filepath.Join(firstDerived, "index.db") || resolved.Cache != filepath.Join(firstDerived, "cache") || resolved.Logs != filepath.Join(firstDerived, "logs") {
 		t.Fatalf("first linked derived paths = %+v, want root %q", resolved, firstDerived)
 	}
@@ -109,7 +112,7 @@ func TestResolveLinkedWorktreeUsesActiveRootSharedCanonicalAndIsolatedDerivedSta
 	if resolvedTwo.Path != shared.Path || resolvedTwo.Knowledge != shared.Knowledge || resolvedTwo.Proposals != shared.Proposals {
 		t.Fatalf("second resolved shared state = %+v, want canonical state %+v", resolvedTwo, shared)
 	}
-	secondDerived := filepath.Join(primary, ".git", "worktrees", "linked-two", "prowl")
+	secondDerived := filepath.Join(home, "indexes", resolvedTwo.ProjectID, resolvedTwo.WorktreeID)
 	if resolvedTwo.Derived != secondDerived || resolvedTwo.DB != filepath.Join(secondDerived, "index.db") || resolvedTwo.Cache != filepath.Join(secondDerived, "cache") || resolvedTwo.Logs != filepath.Join(secondDerived, "logs") {
 		t.Fatalf("second linked derived paths = %+v, want root %q", resolvedTwo, secondDerived)
 	}
@@ -131,12 +134,13 @@ func TestResolveLinkedWorktreeUsesActiveRootSharedCanonicalAndIsolatedDerivedSta
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved.Root != linked || resolved.Path != local.Path || resolved.Derived != local.Derived {
+	if resolved.Root != linked || resolved.Path != local.Path || resolved.Derived != firstDerived {
 		t.Fatalf("resolved local state = %+v, want linked state %+v", resolved, local)
 	}
 }
 
 func TestResolveRejectsForgedLinkedWorktreeBacklink(t *testing.T) {
+	isolateBrain(t)
 	primary := filepath.Join(t.TempDir(), "primary")
 	admin := filepath.Join(primary, ".git", "worktrees", "registered")
 	linked := filepath.Join(primary, ".worktrees", "forged")
@@ -166,6 +170,7 @@ func TestResolveRejectsForgedLinkedWorktreeBacklink(t *testing.T) {
 }
 
 func TestResolveRejectsNestedLinkedAdminDirectory(t *testing.T) {
+	isolateBrain(t)
 	primary := filepath.Join(t.TempDir(), "primary")
 	admin := filepath.Join(primary, ".git", "worktrees", "group", "nested")
 	linked := filepath.Join(primary, ".worktrees", "nested")
@@ -194,6 +199,7 @@ func TestResolveRejectsNestedLinkedAdminDirectory(t *testing.T) {
 }
 
 func TestResolveTreatsBareRepositoryAsBoundary(t *testing.T) {
+	isolateBrain(t)
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
@@ -214,6 +220,7 @@ func TestResolveTreatsBareRepositoryAsBoundary(t *testing.T) {
 }
 
 func TestResolveContextHonorsCancellation(t *testing.T) {
+	isolateBrain(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	workspace, err := ResolveContext(ctx, t.TempDir())
@@ -223,6 +230,7 @@ func TestResolveContextHonorsCancellation(t *testing.T) {
 }
 
 func TestRegistry(t *testing.T) {
+	isolateBrain(t)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	indexedRoot := func() string {
 		t.Helper()
@@ -247,15 +255,15 @@ func TestRegistry(t *testing.T) {
 	if err := Register(rootA, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := Register(t.TempDir(), true); err != nil { // no index: stale
+	if err := Register(t.TempDir(), true); err != nil { // explicit markerless attachment
 		t.Fatal(err)
 	}
 	list, err := List()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 2 {
-		t.Fatalf("entries = %d, want only the 2 live indexes", len(list))
+	if len(list) != 3 {
+		t.Fatalf("entries = %d, want all 3 explicit attachments", len(list))
 	}
 	for _, entry := range list {
 		if entry.Root == rootB && entry.AI {

@@ -169,6 +169,9 @@ func LoadContext(ctx context.Context, dir string) (Config, error) {
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return c, nil
+		}
 		return c, err
 	}
 	defer root.Close()

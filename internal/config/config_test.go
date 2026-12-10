@@ -96,3 +96,24 @@ func TestLoadContextBoundsAndValidatesConfigInput(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadContextMissingManagedSettingsAndMalformedLegacyConfig(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "not-created", "settings")
+	got, err := LoadContext(context.Background(), dir)
+	if err != nil || !got.AI.Enabled {
+		t.Fatalf("absent managed settings = %+v %v", got, err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("config read created settings: %v", err)
+	}
+	legacy := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacy, configName), []byte("[broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadContext(context.Background(), legacy); err == nil {
+		t.Fatal("malformed config silently defaulted")
+	}
+	if _, err := Load(legacy); err == nil {
+		t.Fatal("ordinary load silently defaulted malformed config")
+	}
+}
