@@ -596,6 +596,27 @@ func LookupContext(ctx context.Context, projectID, worktreeID string) (*Workspac
 	return managedWorkspace(home, r), nil
 }
 
+// WorktreeInfoContext reads one registered owner and its current policy without
+// enumerating other projects, initializing derived state, or scanning source.
+func WorktreeInfoContext(ctx context.Context, projectID, worktreeID string) (ProjectInfo, error) {
+	db, _, closeAll, err := openCatalog(ctx, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return ProjectInfo{}, ErrNotFound
+	}
+	if err != nil {
+		return ProjectInfo{}, err
+	}
+	defer closeAll()
+	record, err := scanRecord(db.QueryRowContext(ctx, recordQuery+` WHERE p.project_id=? AND w.worktree_id=? AND w.registered=1`, projectID, worktreeID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ProjectInfo{}, ErrNotFound
+	}
+	if err != nil {
+		return ProjectInfo{}, err
+	}
+	return record.ProjectInfo, nil
+}
+
 // EnsureDerivedContext prepares/migrates an already located identity. It does
 // not discover or register unrelated projects.
 func EnsureDerivedContext(ctx context.Context, projectID, worktreeID string) (*Workspace, error) {

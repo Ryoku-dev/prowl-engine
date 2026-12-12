@@ -12,9 +12,10 @@ import (
 
 // Document kinds in an evaluation corpus.
 const (
-	KindCode   = "code"
-	KindProse  = "prose"
-	KindMemory = "memory"
+	KindCode     = "code"
+	KindProse    = "prose"
+	KindMemory   = "memory"
+	KindResearch = "research"
 )
 
 // Doc is one retrievable document.
@@ -115,7 +116,12 @@ func (c Corpus) Kinds() []string {
 // external data), so its numbers compare models against each other on Prowl's
 // own mix; they are not a benchmark of general model quality.
 func BuiltinCorpus() Corpus {
-	return Corpus{Name: "prowl-companion-mini-v1", Docs: builtinDocs, Queries: builtinQueries}
+	docs := append(slices.Clone(builtinDocs), efficiencyResearchDocs...)
+	queries := append(slices.Clone(builtinQueries), efficiencyResearchQueries...)
+	for i := range queries {
+		queries[i].Relevant = slices.Clone(queries[i].Relevant)
+	}
+	return Corpus{Name: "prowl-companion-mini-v2", Docs: docs, Queries: queries}
 }
 
 var builtinDocs = []Doc{

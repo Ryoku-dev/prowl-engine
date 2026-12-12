@@ -95,7 +95,7 @@ func newModelsCmd() *cobra.Command {
 	}}
 	evaluate.Flags().StringSliceVar(&specs, "models", []string{"bundled"}, "installed names or local directories, comma separated")
 	evaluate.Flags().StringVar(&corpusPath, "corpus", "", "local labeled JSON corpus (default: small built-in experiment)")
-	command.AddCommand(list, status, info, install, verify, remove, evaluate)
+	command.AddCommand(list, status, info, install, verify, remove, evaluate, newModelsCacheCmd())
 	command.Long = fmt.Sprintf("Local model management. Bundled Potion code embeddings remain the default. Optional static models run in Go without a daemon or gateway. Downloads happen only with models install --accept-license. Default remote source: %s", companion.DefaultBaseURL)
 	return command
 }

@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/neur0map/prowl/internal/application"
 	"github.com/neur0map/prowl/internal/docs"
+	"github.com/neur0map/prowl/internal/netpolicy"
 )
 
 func newDocsCmd() *cobra.Command {
@@ -18,27 +21,31 @@ func newDocsCmd() *cobra.Command {
 		Long: "Ingest documentation sites (or local Markdown trees) into a shared, " +
 			"indexed corpus and search it with the same bounded, cited retrieval used for code.",
 	}
+	nativeFlags(command)
 	command.AddCommand(newDocsAddCmd(), newDocsListCmd(), newDocsRemoveCmd(), newDocsSearchCmd())
 	return command
 }
 
 func newDocsAddCmd() *cobra.Command {
 	var name string
-	var depth, maxPages int
+	var depth, maxPages, maxRequests, maxFrontier, maxSitemaps int
+	var maxBytes int64
+	var maxDuration time.Duration
+	var selectors []string
 	var rate float64
-	var local, noLLMS bool
+	var local, noLLMS, allowPartial, allowPrivate bool
 	command := &cobra.Command{
 		Use:   "add <url-or-path>",
 		Short: "Crawl a docs site or ingest a local Markdown tree",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
+			ctx := nativeContext(command)
 			home, err := docs.Home()
 			if err != nil {
 				return err
 			}
 			target := args[0]
 			isURL := strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://")
-			out := command.OutOrStdout()
 			if isURL && !local {
 				u, err := url.Parse(target)
 				if err != nil {
@@ -46,34 +53,31 @@ func newDocsAddCmd() *cobra.Command {
 				}
 				cfg := docs.CrawlConfig{
 					MaxDepth: depth, MaxPages: maxPages, Rate: rate, SamePathPrefix: true, NoLLMS: noLLMS,
+					MaxRequests: maxRequests, MaxFrontier: maxFrontier, MaxBytes: maxBytes,
+					MaxDuration: maxDuration, MaxSitemaps: maxSitemaps, Selectors: selectors,
+					AllowPartial: allowPartial, Policy: netpolicy.Policy{AllowPrivate: allowPrivate},
 					Progress: func(pages, quarantined int, _ string) {
 						if pages%10 == 0 && pages > 0 {
 							fmt.Fprintf(command.ErrOrStderr(), "\rcrawled %d pages (%d quarantined)...", pages, quarantined)
 						}
 					},
 				}
-				res, err := docs.AddRemote(command.Context(), home, name, u, cfg)
+				res, err := docs.AddRemote(ctx, home, name, u, cfg)
 				if err != nil {
 					return err
 				}
 				fmt.Fprintf(command.ErrOrStderr(), "\r")
-				fmt.Fprintf(out, "Added docs source %q: %d pages indexed", res.Source.Name, res.Source.Pages)
-				if res.Source.Quarantined > 0 {
-					fmt.Fprintf(out, " (%d quarantined)", res.Source.Quarantined)
-				}
-				fmt.Fprintln(out)
-				return nil
+				return writeDocsAdd(command, res)
 			}
-			res, err := docs.AddLocal(command.Context(), home, name, target)
+			target, err = application.ResolvePath(ctx, target)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(out, "Ingested docs source %q: %d files indexed", res.Source.Name, res.Source.Pages)
-			if res.Source.Quarantined > 0 {
-				fmt.Fprintf(out, " (%d quarantined)", res.Source.Quarantined)
+			res, err := docs.AddLocal(ctx, home, name, target)
+			if err != nil {
+				return err
 			}
-			fmt.Fprintln(out)
-			return nil
+			return writeDocsAdd(command, res)
 		},
 	}
 	command.Flags().StringVar(&name, "name", "", "source name (default: host or directory name)")
@@ -82,7 +86,23 @@ func newDocsAddCmd() *cobra.Command {
 	command.Flags().Float64Var(&rate, "rate", 5, "requests per second (remote only)")
 	command.Flags().BoolVar(&local, "local", false, "treat the argument as a local directory")
 	command.Flags().BoolVar(&noLLMS, "no-llms", false, "skip the llms.txt / llms-full.txt fast path (remote only)")
+	command.Flags().IntVar(&maxRequests, "max-requests", 664, "maximum HTTP requests including discovery and redirects (remote only)")
+	command.Flags().IntVar(&maxFrontier, "max-frontier", 4096, "maximum unique discovered resource identities (remote only)")
+	command.Flags().Int64Var(&maxBytes, "max-bytes", 64<<20, "maximum shared received and cached body bytes (remote only)")
+	command.Flags().DurationVar(&maxDuration, "max-duration", 2*time.Minute, "total refresh deadline including publication (remote only)")
+	command.Flags().IntVar(&maxSitemaps, "max-sitemaps", 32, "maximum sitemap resources (remote only)")
+	command.Flags().StringArrayVar(&selectors, "selector", nil, "preferred content selector, repeat in priority order (remote only)")
+	command.Flags().BoolVar(&allowPartial, "allow-partial", false, "publish usable pages after scope or budget exhaustion with incomplete coverage (remote only)")
+	command.Flags().BoolVar(&allowPrivate, "allow-private", false, "explicitly allow local/private network addresses; credential endpoints remain denied (remote only)")
 	return command
+}
+
+func writeDocsAdd(command *cobra.Command, result docs.AddResult) error {
+	return writeNative(command, struct {
+		Source   docs.Source     `json:"source"`
+		Indexed  int             `json:"indexed"`
+		Coverage docs.CrawlStats `json:"coverage"`
+	}{Source: result.Source, Indexed: result.Indexed, Coverage: result.Coverage})
 }
 
 func newDocsListCmd() *cobra.Command {

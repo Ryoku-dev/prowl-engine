@@ -1,0 +1,19 @@
+name: inspect-git-evidence
+title: Inspect pinned Git history and provenance
+description: Read committed source, search a historical snapshot, trace changes or blame lines, and compare parsed definitions without source indexing or network.
+triggers: [historical search, git history, git blame, compare revisions, branches, worktrees, pickaxe, provenance]
+requires: [local git repository, research or all surface for MCP]
+outputs: [immutable revisions, exact source citations, complete or incomplete coverage, unavailable reasons]
+privacy: local-only; no checkout, fetch, hooks, filters or inferred authorship
+read_only: true
+version: "1"
+prompts: []
+resources: []
+tools: [inspect_git]
+commands:
+  - prowl git inspect --ref <ref>
+  - prowl git search --ref <ref> --path <path> --pattern <literal>
+  - prowl git read --ref <commit> --path <path> --start-line <line> --end-line <line>
+  - prowl git history --ref <ref> --path <path> --pattern <literal>
+  - prowl git blame --ref <ref> --path <path> --symbol <name>
+  - prowl git compare --base <base> --ref <head> --path <path>

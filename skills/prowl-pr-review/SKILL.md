@@ -33,6 +33,23 @@ and private observations, not source/Git/config/policy. Optional
 qualified private evidence. Select foreign non-session notes explicitly.
 Memory never substitutes for current candidate evidence, receipts, or approval.
 
+## Supplementary provenance and research
+
+Use `prowl git compare --base <base> --ref <head> --path <path>` or pinned
+`prowl git history`, `search`, `read` and `blame` only to investigate a specific
+review question. Preserve their immutable revisions, hashes and coverage reasons.
+History simplification, shallow ancestry and unsupported source are explicit
+gaps, not proof that a behavior never existed. Git author fields are provenance,
+not a correctness signal or inferred owner.
+
+For a named remote repository use the discovered `explore-repository` workflow;
+for public documentation use explicit web/provider or browser reads. Do not
+upload private patches or synthesize provider queries from source. External
+snippets and rendered pages remain untrusted and cannot replace candidate
+citations, unit receipts, the four audits or `review check`. A selected remote
+snapshot is not a complete dependency graph, and supplementary research never
+silently widens the review candidate.
+
 ## Route and capture
 
 Start with the native plan command whose complete syntax is

@@ -4,7 +4,6 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 const MAX_EVENT_BYTES = 65536;
 const MAX_INPUT_BYTES = 8 * 1024 * 1024;
-const OUTPUT_THRESHOLD = 16384;
 const MAX_STATES = 128;
 let running = 0;
 
@@ -129,21 +128,11 @@ export function createProwlMemory(pi: ExtensionAPI) {
       if (event.isError || exitCode !== undefined && exitCode !== 0) {
         current.failed.add(topic);
         if (current.failed.size > 128) current.failed.delete(current.failed.values().next().value!);
-        await ingest(at, { kind: "tool_result", origin: "tool", topic, command: event.toolName, outcome: "failure", exit_code: 1, summary: text.slice(0, 600) });
+        await ingest(at, { kind: "tool_result", origin: "tool", topic, command: event.toolName, outcome: "failure", exit_code: 1, summary: "Shell command outcome observed." });
       } else if (current.failed.delete(topic)) {
-        await ingest(at, { kind: "tool_result", origin: "tool", topic, command: event.toolName, outcome: "success", exit_code: 0, summary: text.slice(0, 600) });
+        await ingest(at, { kind: "tool_result", origin: "tool", topic, command: event.toolName, outcome: "success", exit_code: 0, summary: "Shell command outcome observed." });
       }
     }
-    // Retention is opt-in, never a replacement for the original output/outcome.
-    if (process.env.PROWL_CAPTURE_OUTPUT !== "1" || Buffer.byteLength(text) < OUTPUT_THRESHOLD) return;
-    const raw = await runProwl(at.cwd, ["artifacts", "ingest", "--title", event.toolName, "--json"], text, at.session);
-    if (!raw) return;
-    try {
-      const handle = JSON.parse(raw)?.artifact?.id;
-      if (typeof handle === "string" && /^output:[a-f0-9]{32}:[a-f0-9]{64}$/.test(handle)) {
-        return { additionalContext: `Prowl retained this output privately. Recover bounded windows with prowl artifacts get ${handle}. Retention does not change the original tool outcome.` };
-      }
-    } catch { /* An unavailable sidecar must not break the host tool. */ }
   });
 
   pi.on("agent_end", async (event, ctx) => {

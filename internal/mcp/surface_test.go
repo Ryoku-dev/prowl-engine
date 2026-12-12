@@ -14,7 +14,7 @@ import (
 )
 
 func TestParseSurfaceRejectsUnknownValues(t *testing.T) {
-	for _, value := range []string{"legacy", "core", "all"} {
+	for _, value := range []string{"legacy", "core", "research", "all"} {
 		surface, err := ParseSurface(value)
 		if err != nil || string(surface) != value {
 			t.Fatalf("ParseSurface(%q) = %q, %v", value, surface, err)

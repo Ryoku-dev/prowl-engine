@@ -102,6 +102,7 @@ type Project struct {
 	vectorProgress func(index.VectorPass)
 	vectorBudget   index.VectorBudget
 	closeOnce      sync.Once
+	modelProfiles  *modelProfiles
 	closeErr       error
 	closed         atomic.Bool
 	// beforeIndex and afterIndex are package-private deterministic test seams.
@@ -193,7 +194,11 @@ func assembleProject(
 		return nil, err
 	}
 	var memory *brain.Catalog
+	var profiles *modelProfiles
 	fail := func(err error) (*Project, error) {
+		if profiles != nil {
+			err = errors.Join(err, profiles.close())
+		}
 		if memory != nil {
 			err = errors.Join(err, memory.Close())
 		}
@@ -215,9 +220,19 @@ func assembleProject(
 		return fail(fmt.Errorf("open project brain: %w", err))
 	}
 
+	if opts.EnableAI && cfg.AI.Enabled {
+		profiles, err = newModelProfiles(ctx, state)
+		if err != nil {
+			return fail(err)
+		}
+	}
 	var inferencer assist.Inferencer
 	if opts.EnableAI && opts.InferencerProvider != nil {
 		inferencer = opts.InferencerProvider(ctx, cfg)
+		if composite, ok := inferencer.(assist.Composite); ok && profiles != nil {
+			composite.Emb = profiles.wrap(composite.Emb)
+			inferencer = composite
+		}
 	}
 
 	catalog, err := capability.BuiltinCatalog()
@@ -232,7 +247,7 @@ func assembleProject(
 	readGuard := sourceReadGuard(state.Root, rootIdentity, generationReadGuard(filepath.Join(state.Derived, "index-refresh.lock")))
 	querier.RequirePublishedGeneration().WithReadGuard(readGuard)
 	contextService := &contextpacket.Service{Store: database, Knowledge: knowledgeRepo, Root: state.Root, Tracer: contextpacket.StoreTracer{Store: database}, RequirePublished: true, ReadGuard: readGuard}
-	if err := configureContextMemory(ctx, state, cfg, contextService, memory, inferencer, opts.EnableAI); err != nil {
+	if err := configureContextMemory(ctx, state, cfg, contextService, memory, inferencer, opts.EnableAI, profiles); err != nil {
 		return fail(fmt.Errorf("load learning config: %w", err))
 	}
 	if !contextService.IgnoreAutomatic {
@@ -256,6 +271,7 @@ func assembleProject(
 	}
 	project := &Project{
 		Workspace:      state,
+		modelProfiles:  profiles,
 		Config:         cfg,
 		Store:          database,
 		Capabilities:   catalog,
@@ -543,6 +559,9 @@ func (p *Project) Close() error {
 		}
 		if p.Brain != nil {
 			p.closeErr = errors.Join(p.closeErr, p.Brain.Close())
+		}
+		if p.modelProfiles != nil {
+			p.closeErr = errors.Join(p.closeErr, p.modelProfiles.close())
 		}
 	})
 	return p.closeErr

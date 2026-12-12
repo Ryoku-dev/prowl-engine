@@ -22,6 +22,16 @@ func (m *Model) tokenizeIDs(text string) []int {
 }
 
 func (m *Model) tokenizeIDsContext(ctx context.Context, text string) ([]int, error) {
+	if m.tokens == nil {
+		return m.tokenizeUncached(ctx, text)
+	}
+	key := m.cacheKey("tokens", text)
+	return m.tokens.Get(ctx, key, func(work context.Context) ([]int, error) {
+		return m.tokenizeUncached(work, text)
+	})
+}
+
+func (m *Model) tokenizeUncached(ctx context.Context, text string) ([]int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

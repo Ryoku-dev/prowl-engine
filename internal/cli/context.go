@@ -28,7 +28,8 @@ func newContextSearchCmd() *cobra.Command {
 		Short: "Retrieve bounded context for a question",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
-			service, closeStore, err := openContextService(command.Context())
+			ctx := commandSession(command)
+			service, closeStore, err := openContextService(ctx)
 			if err != nil {
 				return err
 			}
@@ -36,7 +37,7 @@ func newContextSearchCmd() *cobra.Command {
 			request := contextpacket.Request{Question: args[0], Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes}
 			request.ResponseBytes, _ = command.Flags().GetInt("response-bytes")
 			request.ResponseTokens, _ = command.Flags().GetInt("response-tokens")
-			packet, err := service.Search(request)
+			packet, err := service.SearchContext(ctx, request)
 			if err != nil {
 				return err
 			}
@@ -56,7 +57,8 @@ func newContextGetCmd() *cobra.Command {
 		Short: "Fetch selected context IDs within a budget",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
-			service, closeStore, err := openContextService(command.Context())
+			ctx := commandSession(command)
+			service, closeStore, err := openContextService(ctx)
 			if err != nil {
 				return err
 			}
@@ -64,7 +66,7 @@ func newContextGetCmd() *cobra.Command {
 			request := contextpacket.Request{IDs: args, Mode: contextpacket.Mode(mode), BudgetTokens: budgetTokens, BudgetBytes: budgetBytes}
 			request.ResponseBytes, _ = command.Flags().GetInt("response-bytes")
 			request.ResponseTokens, _ = command.Flags().GetInt("response-tokens")
-			packet, err := service.Get(request)
+			packet, err := service.GetContext(ctx, request)
 			if err != nil {
 				return err
 			}
@@ -133,6 +135,7 @@ func newContextTracesCmd() *cobra.Command {
 }
 
 func addContextFlags(command *cobra.Command, mode *string, budgetTokens, budgetBytes *int, asJSON *bool) {
+	command.Flags().String("session", "", "exact memory and research session (defaults to PROWL_SESSION_ID)")
 	command.Flags().StringVar(mode, "mode", string(contextpacket.ModeCompact), "detail mode: compact, standard, or full")
 	command.Flags().IntVar(budgetTokens, "budget-tokens", 1800, "estimated token budget")
 	command.Flags().IntVar(budgetBytes, "budget-bytes", 0, "byte budget (enforced with token budget when both are set)")

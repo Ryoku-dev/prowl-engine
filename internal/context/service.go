@@ -32,6 +32,7 @@ type Service struct {
 	// MemorySession resolves transport-specific session defaults at the request
 	// boundary. Retrieval itself never reads environment variables.
 	MemorySession        func(context.Context) string
+	Research             CachedResearch
 	brainSnapshot        *brainSnapshot
 	Estimator            CostEstimator
 	Tracer               Tracer
@@ -174,9 +175,18 @@ func (service *Service) SearchContext(ctx context.Context, request Request) (pac
 		reranker = request.Reranker
 	}
 	candidates = applySemanticScores(request.Question, candidates, reranker)
+	external, researchMore, err := service.researchCandidates(ctx, request)
+	if err != nil {
+		return Packet{}, err
+	}
+	candidates = append(candidates, external...)
 	packet, err = Pack(request, candidates, service.Estimator)
 	if err != nil {
 		return Packet{}, err
+	}
+	if researchMore {
+		packet.Omitted["research_scan"]++
+		packet.Next = append(packet.Next, "More scoped untrusted research may match; use prowl research recall.")
 	}
 	if more {
 		packet.Omitted["memory_scan"]++
@@ -235,6 +245,19 @@ func (service *Service) GetContext(ctx context.Context, request Request) (packet
 	var memoryOmittedIDs []string
 	memoryBudget := 0
 	for _, id := range request.IDs {
+		if strings.HasPrefix(id, "research:") {
+			candidate, ok, getErr := service.researchByID(ctx, id)
+			if getErr != nil {
+				return Packet{}, getErr
+			}
+			if !ok {
+				missing++
+				continue
+			}
+			candidate.DirectMatch = true
+			candidates = append(candidates, candidate)
+			continue
+		}
 		if strings.HasPrefix(id, "brain:") {
 			candidate, ok, getErr := service.brainByID(ctx, request, id)
 			if errors.Is(getErr, errBrainBudget) {

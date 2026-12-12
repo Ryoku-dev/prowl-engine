@@ -1,6 +1,6 @@
 name: discover-capabilities
 title: Discover Prowl workflows
-description: Search token-lean workflow metadata before fetching a manifest; recognized projects need no init, and brain discovery avoids source/model startup.
+description: Search token-lean workflow metadata before fetching one matching manifest; discovery launches no source model, browser or provider and needs no knowledge init.
 triggers: [what can prowl do, find workflow, discover tool, capability search]
 requires: []
 outputs: [capability summaries, manifest references]

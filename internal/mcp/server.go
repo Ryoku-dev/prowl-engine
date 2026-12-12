@@ -37,6 +37,8 @@ type handlers struct {
 	brain         *brain.Catalog
 	source        *sourceState
 	memoryContext *contextpacket.Service
+	nativeStart   string
+	native        NativeOptions
 }
 
 // Empty is the input type for tools that take no arguments.
@@ -50,7 +52,7 @@ func NewServer(q *query.Querier, st *store.Store, version string, reindex Reinde
 // NewServerWithOptions builds legacy, core, or combined MCP surfaces.
 func NewServerWithOptions(q *query.Querier, st *store.Store, version string, reindex ReindexFunc, doctorFn DoctorFunc, onCall func(), options ServerOptions) *sdk.Server {
 	options.normalize()
-	h := &handlers{q: q, store: st, reindex: reindex, doctor: doctorFn, onCall: onCall, beforeCall: options.BeforeCall, context: options.Context, knowledge: options.Knowledge, capabilities: options.Capabilities, root: options.Root, workspace: options.Workspace, brain: options.Brain}
+	h := &handlers{q: q, store: st, reindex: reindex, doctor: doctorFn, onCall: onCall, beforeCall: options.BeforeCall, context: options.Context, knowledge: options.Knowledge, capabilities: options.Capabilities, root: options.Root, workspace: options.Workspace, brain: options.Brain, nativeStart: options.NativeStart, native: options.Native}
 	if h.workspace != nil {
 		h.root = h.workspace.Root
 	}
@@ -74,6 +76,12 @@ func NewServerWithOptions(q *query.Querier, st *store.Store, version string, rei
 	}
 	if options.Surface == SurfaceCore || options.Surface == SurfaceAll {
 		registerCoreTools(server, h)
+	}
+	if options.Surface == SurfaceResearch {
+		registerCapabilityDiscovery(server, h)
+	}
+	if options.Surface == SurfaceResearch || options.Surface == SurfaceAll {
+		registerResearchTools(server, h)
 	}
 	registerResources(server, h)
 	registerPrompts(server)

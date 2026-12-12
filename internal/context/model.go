@@ -41,11 +41,16 @@ type Request struct {
 
 // Citation points to deterministic evidence.
 type Citation struct {
-	URI         string        `json:"uri"`
-	Path        string        `json:"path,omitempty"`
-	LineStart   int           `json:"line_start,omitempty"`
-	LineEnd     int           `json:"line_end,omitempty"`
-	ContentHash string        `json:"content_hash,omitempty"`
+	URI         string `json:"uri"`
+	Path        string `json:"path,omitempty"`
+	LineStart   int    `json:"line_start,omitempty"`
+	LineEnd     int    `json:"line_end,omitempty"`
+	ContentHash string `json:"content_hash,omitempty"`
+	ByteOffset  int    `json:"byte_offset,omitempty"`
+	ByteEnd     int    `json:"byte_end,omitempty"`
+	// HashLineEnd narrows ContentHash to an upstream excerpt starting at
+	// LineStart. Zero means the hash covers the complete cited range.
+	HashLineEnd int           `json:"hash_line_end,omitempty"`
 	Origin      *brain.Origin `json:"origin,omitempty"`
 }
 

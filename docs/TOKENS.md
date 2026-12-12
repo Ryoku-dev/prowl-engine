@@ -56,6 +56,35 @@ and reference repeated evidence instead of duplicating it. See
 [context](CONTEXT.md) for the wire contract and
 [agent intelligence](AGENT_INTELLIGENCE.md) for output retention and model choices.
 
+## Context tokens are not model cache compute
+
+Smaller encoded replies can reduce agent input tokens; they do not by themselves
+prove better answers, lower peak memory or faster embedding. Token counts here
+are estimates, not a generative model's exact tokenizer or billing record.
+
+Prowl's static embedding engine caches bounded derived vectors and token IDs,
+not transformer attention/KV state. Immutable model weights can be shared while
+owner/worktree/session cache profiles isolate private derived data. Keys include
+model content, preprocessing, operation and input identity. Equal misses may
+share computation; canceled/cleared work cannot republish into a cleared cache.
+Input strings are not retained as cache keys, but derived data is not anonymous.
+
+Default caches are memory-only and disappear with a one-shot CLI process.
+Optional encrypted vector disk storage requires explicit host configuration or
+`PROWL_MODEL_CACHE_DIR` plus `PROWL_MODEL_CACHE_KEY_FILE`, never automatic
+installation. Scope, key, private storage and current policy are required; token
+IDs stay memory-only. `prowl models cache status|clear` affects the invoking
+process's RAM and configured disk scope, not another process's live RAM.
+Other authorized processes can refill disk after clear. Cache byte counters
+charge retained entries, not process RSS.
+Companion residency bounds loader-held references, not live callers' total RAM.
+No MLX runtime, generative model or oMLX/KV-cache implementation is bundled.
+
+Measure cold/warm query latency, allocations and retrieval quality separately.
+The companion mini corpus includes synthetic research cases, but is not a held-out
+general benchmark or evidence to change defaults. Existing historical numbers
+do not establish benefits for the expanded corpus or the new caches.
+
 ## Check it yourself, by hand
 
 Pick a project and a word that names a real feature in it (a widget, a script, a

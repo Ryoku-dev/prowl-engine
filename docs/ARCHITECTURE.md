@@ -44,6 +44,14 @@ internal/context     hybrid recall, pinned evidence, shared batches, and complet
 internal/artifact    scoped retained output and exact bounded recovery
 internal/traverse    bounded typed relationships and structural community orientation
 internal/companion   pinned optional static models, license gates, and local evaluation
+internal/modelcache  bounded derived-data caches and explicitly enabled encrypted vector storage
+internal/netpolicy   shared HTTP/DNS/actual-dial destination and credential-endpoint policy
+internal/evidence    shared provenance, hash and coverage DTOs; never authorization
+internal/research    temporary external evidence, exact recovery, replay barriers and linked lesson purge
+internal/remotegit   bounded native Git v2 snapshots, scoped object cache and explicit materialization
+internal/gitevidence immutable local Git source/history/provenance and parsed comparisons
+internal/browser     isolated browser lifecycle, typed actions and guarded network proxy
+internal/docs        shared HTML extraction, bounded crawler and atomic documentation generations
 ```
 
 ## How it works
@@ -142,6 +150,45 @@ open reader memory are outside that erasure claim.
 See [the brain guide](KNOWLEDGE.md) for controls, scope, migration, and privacy.
 
 
+
+## Native external evidence boundary
+
+CLI, MCP and embedded callers share typed application operations rather than
+launching generated shell commands. Request boundaries resolve the host's
+workspace and exact session, honor root overrides and apply current policy.
+Native metadata, Git, research and browser work never opens source services;
+only actual source requests or explicit remote semantic indexing do so.
+
+Research stores raw and normalized representations with independent SHA-256
+hashes and external-untrusted provenance. A request captures its in-process
+ingress ticket before asynchronous work; clear, forget or policy changes can
+reject publication without issuing a fresh ticket. Qualified refs locate
+evidence but do not authorize access. Explicit stateless reads neither access
+old caches nor require project identity.
+
+The OMP capture bridge is a bounded local per-tool child, not a provider or
+daemon. It begins before the host request and admits known `web_search` and URL
+`read` result shapes only. Captured cwd/session/tool-call identity survives host
+context changes; clear/switch/shutdown cancels pending work. Eval stdout, shell
+output, browser sessions, prompts, auth headers and arbitrary files are not
+automatic research inputs. Browser evidence uses explicit `prowl browser read`.
+
+Remote Git verifies tree membership at a pinned commit even on cache hits.
+Selected materialization does not imply complete semantic coverage. Local Git
+evidence reads raw immutable objects with fixed safe operations and no network.
+Browser reads use fresh isolated profiles and the shared actual-dial network
+policy, never existing user sessions. Top-level rendered DOM, raw HTTP and
+normalized Markdown are different representations, not interchangeable hashes.
+
+Remote protocol/object primitives adapt MIT-licensed
+[ExploreRepo](https://github.com/autowert66/explorerepo) code at the pinned revision
+recorded in `NOTICE.md`. The notice remains authoritative for copied code and
+upstream copyright; architecture references do not replace license notices.
+
+Derived embedding/token caches share immutable weights but not owner/session
+profiles. Reuse predicates do not authorize source access; policy must apply
+before private inputs reach a model. Vector disk persistence is explicit and
+encrypted; no new generative runtime or attention/KV cache is present.
 
 ## Native change review
 

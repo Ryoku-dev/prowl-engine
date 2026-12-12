@@ -25,7 +25,7 @@ func Register(root *cobra.Command, version string, managedBy string, opts ...Opt
 	root.AddCommand(newInitCmd(version), newStatusCmd(version), newDoctorCmd(version), newKnowledgeCmd(), newContextCmd(), newCapabilitiesCmd(), newReviewCmd(), newServeCmd(version), newLSPCmd(version), newUpdateCmd(version, managedBy, cfg.embedded), newRestartCmd(version), newVersionCmd(version), newSkillsCmd(version), newSearchAdvisoryCmd())
 	root.AddCommand(newBrainCmd(), newLearnCmd(), newBatchCmd(), newModelsCmd(), newArtifactsCmd(), newTraverseCmd(), newOrientCmd(), newAgentCmd(version))
 	root.AddCommand(newAgentHookCmd())
-	root.AddCommand(newGitCmd())
+	root.AddCommand(newGitCmd(), newWebCmd(), newResearchCmd(), newBrowserCmd())
 	// Read-only query commands: the CLI-first path. Any agent can shell out to
 	// these (token-lean TOON output) with no MCP server and no `serve`.
 	root.AddCommand(

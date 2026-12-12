@@ -181,6 +181,7 @@ func TestUserSkillPlanOMPDestinations(t *testing.T) {
 		".omp/agent/agents/code-scout.md":        false,
 		".omp/agent/extensions/prowl-routing.ts": false,
 		".omp/agent/lib/prowl-memory.ts":         false,
+		".omp/agent/lib/prowl-research.ts":       false,
 		".omp/agent/skills/code-search/SKILL.md": false,
 	}
 	for _, action := range plan.Actions {
@@ -195,6 +196,47 @@ func TestUserSkillPlanOMPDestinations(t *testing.T) {
 		if !seen {
 			t.Errorf("plan missing OMP destination %s", dest)
 		}
+	}
+}
+
+func TestOMPResearchHelperOwnership(t *testing.T) {
+	opts := newUserOpts(t)
+	opts.Clients = []string{IntegrationOMP}
+	mustApply(t, opts)
+	const dest = ".omp/agent/lib/prowl-research.ts"
+	path := filepath.Join(opts.Home, filepath.FromSlash(dest))
+	installed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := loadUserManifest(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var owned bool
+	for _, entry := range manifest.Assets {
+		if entry.Destination == dest && entry.Client == IntegrationOMP {
+			owned = entry.Checksum == sha256Hex(string(installed))
+		}
+	}
+	if !owned {
+		t.Fatal("research helper is not checksum-owned by the OMP installation")
+	}
+	// A user-modified helper must survive upgrades. Importing it from the
+	// routing extension grants no ownership over the user's replacement.
+	const custom = "// User-maintained research helper.\n"
+	if err := os.WriteFile(path, []byte(custom), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts.Version = "10.0.0"
+	plan := mustPlan(t, opts)
+	if _, ok := conflictByDest(plan, dest); !ok {
+		t.Fatal("modified helper was not reported as a conflict")
+	}
+	mustApply(t, opts)
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != custom {
+		t.Fatalf("upgrade replaced a user helper: %q, %v", got, err)
 	}
 }
 

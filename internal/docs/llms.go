@@ -1,122 +1,65 @@
 package docs
 
 import (
-	"context"
-	"net/http"
+	"crypto/sha256"
+	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
-	"time"
 )
 
-// The llms.txt convention (https://llmstxt.org) lets a docs site publish an
-// agent-friendly entry point: llms-full.txt is the entire documentation as one
-// Markdown file, and llms.txt is a curated Markdown index of the pages worth
-// reading. Preferring these avoids crawling navigation chrome and is far cheaper
-// for an agent than fetching many HTML pages, so the crawler tries them first.
+const minLLMSFullBytes = 2000
 
-const minLLMSFullBytes = 2000 // ignore stub/placeholder llms-full.txt files
+// This expression discovers Markdown links only. It is not a trust classifier.
+var mdLinkRe = regexp.MustCompile(`\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)`)
 
-var mdLinkRe = regexp.MustCompile(`\[[^\]]*\]\((https?://[^)\s]+)\)`)
-
-// tryLLMSFull fetches <host>/llms-full.txt. It returns the Markdown and true
-// only when the file exists, is substantial, and carries no prompt injection.
-func tryLLMSFull(ctx context.Context, client *http.Client, start *url.URL, ua string) (string, bool) {
-	u := &url.URL{Scheme: start.Scheme, Host: start.Host, Path: "/llms-full.txt"}
-	body, ctype, ok := fetch(ctx, client, u, ua)
-	if !ok || strings.Contains(ctype, "text/html") || len(body) < minLLMSFullBytes {
-		return "", false
+func (s *crawlSession) llms(robots robotsRules) (*Document, []string, error) {
+	fullURL := &url.URL{Scheme: s.cfg.Start.Scheme, Host: s.cfg.Start.Host, Path: "/llms-full.txt"}
+	if !robots.disallowed(fullURL.EscapedPath()) && (!s.cfg.SamePathPrefix || underPrefix(fullURL.Path, strings.TrimSuffix(s.cfg.Start.Path, "/"))) {
+		body, meta, status, err := s.get(fullURL, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		if status == 200 && !strings.Contains(meta.ContentType, "text/html") && len(body) >= minLLMSFullBytes && !looksLikeInjection(string(body)) {
+			md := strings.TrimSpace(string(body))
+			return &Document{Title: s.cfg.Start.Host + " documentation", URL: fullURL.String(), Markdown: md, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(md))), Flags: []string{"external-untrusted"}}, nil, nil
+		}
 	}
-	md := string(body)
-	if looksLikeInjection(md) {
-		return "", false
+	indexURL := &url.URL{Scheme: s.cfg.Start.Scheme, Host: s.cfg.Start.Host, Path: "/llms.txt"}
+	if robots.disallowed(indexURL.EscapedPath()) {
+		return nil, nil, nil
 	}
-	return md, true
-}
-
-// tryLLMSIndex fetches <host>/llms.txt and returns the absolute, same-host links
-// it lists. These are a curated seed set the crawler fetches directly instead of
-// discovering pages by breadth-first traversal.
-func tryLLMSIndex(ctx context.Context, client *http.Client, start *url.URL, ua string) ([]string, bool) {
-	u := &url.URL{Scheme: start.Scheme, Host: start.Host, Path: "/llms.txt"}
-	body, ctype, ok := fetch(ctx, client, u, ua)
-	if !ok || strings.Contains(ctype, "text/html") {
-		return nil, false
+	body, meta, status, err := s.get(indexURL, true)
+	if err != nil {
+		return nil, nil, err
 	}
-	seen := map[string]bool{}
+	if status != 200 || strings.Contains(meta.ContentType, "text/html") {
+		return nil, nil, nil
+	}
 	var links []string
-	for _, m := range mdLinkRe.FindAllStringSubmatch(string(body), -1) {
-		ref, err := url.Parse(m[1])
+	seen := make(map[string]bool)
+	matches := mdLinkRe.FindAllSubmatch(body, s.cfg.MaxFrontier+1)
+	if len(matches) > s.cfg.MaxFrontier {
+		return nil, nil, fmt.Errorf("%w: llms link discovery limit", ErrIncomplete)
+	}
+	for _, match := range matches {
+		ref, err := url.Parse(strings.Trim(string(match[1]), "<>"))
 		if err != nil {
 			continue
 		}
-		abs := start.ResolveReference(ref)
-		abs.Fragment = ""
-		if abs.Host != start.Host {
+		u := indexURL.ResolveReference(ref)
+		if !s.inScope(u) {
 			continue
 		}
-		s := abs.String()
-		if !seen[s] {
-			seen[s] = true
-			links = append(links, s)
+		canonical := u.String()
+		if seen[canonical] {
+			continue
 		}
+		seen[canonical] = true
+		if len(links) >= s.cfg.MaxFrontier {
+			return nil, nil, fmt.Errorf("%w: llms frontier limit", ErrIncomplete)
+		}
+		links = append(links, canonical)
 	}
-	return links, len(links) > 0
-}
-
-// writeLLMSFull stores llms-full.txt as a single indexed page.
-func writeLLMSFull(cfg CrawlConfig, md string) (CrawlStats, error) {
-	src := &url.URL{Scheme: cfg.Start.Scheme, Host: cfg.Start.Host, Path: "/llms-full.txt"}
-	pg := page{title: cfg.Start.Host + " (llms-full)", markdown: strings.TrimSpace(md)}
-	if err := writePage(cfg.OutputDir, src, pg, false); err != nil {
-		return CrawlStats{}, err
-	}
-	if cfg.Progress != nil {
-		cfg.Progress(1, 0, src.String())
-	}
-	return CrawlStats{Pages: 1}, nil
-}
-
-// crawlSeeds fetches a curated list of URLs directly (no link discovery),
-// applying the same rate limiting, robots rules, injection quarantine, and
-// Markdown conversion as the breadth-first crawler.
-func crawlSeeds(ctx context.Context, client *http.Client, robots robotsRules, cfg CrawlConfig, links []string) (CrawlStats, error) {
-	interval := time.Duration(float64(time.Second) / cfg.Rate)
-	visited := map[string]bool{}
-	var stats CrawlStats
-	for _, l := range links {
-		if stats.Pages >= cfg.MaxPages {
-			break
-		}
-		if err := ctx.Err(); err != nil {
-			return stats, err
-		}
-		u, err := url.Parse(l)
-		if err != nil || visited[u.String()] {
-			continue
-		}
-		visited[u.String()] = true
-		if robots.disallowed(u.Path) {
-			continue
-		}
-		time.Sleep(interval)
-		body, ok := fetchHTML(ctx, client, u, cfg.UserAgent)
-		if !ok {
-			continue
-		}
-		pg, err := extractPage(body, u)
-		if err != nil || strings.TrimSpace(pg.markdown) == "" {
-			continue
-		}
-		if looksLikeInjection(pg.markdown) {
-			_ = writePage(cfg.QuarantineDir, u, pg, true)
-			stats.Quarantined++
-		} else if writePage(cfg.OutputDir, u, pg, false) == nil {
-			stats.Pages++
-		}
-		if cfg.Progress != nil {
-			cfg.Progress(stats.Pages, stats.Quarantined, u.String())
-		}
-	}
-	return stats, nil
+	return nil, links, nil
 }

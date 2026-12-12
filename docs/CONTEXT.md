@@ -61,6 +61,30 @@ they do not grant session access. For cross-project commands and privacy control
 see [knowledge](KNOWLEDGE.md). `PROWL_LEARNING=off` excludes automatic candidates,
 not explicit durable notes or accepted policy.
 
+## External evidence in code context
+
+Where policy permits, context may include scoped cached research as the separate
+`research` kind, always external-untrusted. It ranks after local items, occupies
+at most 25% of search evidence budget, and is excluded from semantic reranking
+and provider calls. It is never a verified definition or accepted decision.
+Owner/worktree/exact-session, privacy and expiry filters apply before selection.
+For `context search` and `context get`, use `--session` to select the exact
+session captured by the host, or leave it unset to use `PROWL_SESSION_ID`.
+
+Research items preserve the qualified ref, full normalized-text hash,
+`byte_offset` and `byte_end`, provenance and recovery window, not a fabricated
+source citation. Recover with `prowl research show <ref> --representation text
+--hash <hash> --offset <byte_offset> --limit <bytes>`. Memory-only research
+operations bypass source/model initialization; code context retains normal
+source freshness checks.
+
+Compact named source hits preserve complete signatures even when bodies do not
+fit. A synopsis or an upstream partial body is explicitly incomplete and keeps
+its recovery span; a larger budget cannot manufacture missing source. When a
+citation has `hash_line_end`, its hash covers only that excerpt while `line_end`
+still identifies the full recovery span. Never hash the unavailable tail or
+attach a primary digest to unrelated secondary citations.
+
 ## MCP surfaces
 
 `prowl serve` retains the historical surface by default:
@@ -68,14 +92,17 @@ not explicit durable notes or accepted policy.
 ```bash
 prowl serve --mcp-surface legacy  # compatible legacy tools
 prowl serve --mcp-surface core    # focused code-intelligence and memory tools
-prowl serve --mcp-surface all     # legacy plus core
+prowl serve --mcp-surface research # optional native evidence tools
+prowl serve --mcp-surface all     # legacy, core and research
 ```
 
 Starting the server, advertising tools, and using memory-only tools do not index
 source, migrate a large legacy source database, load a model, or invoke a helper.
 The first code request lazily opens the real source services and refreshes the
 current project; subsequent source requests retain freshness checks and boundary
-errors. This applies to the legacy, core, and all discovery surfaces.
+errors. This applies to legacy, core, research and all discovery surfaces.
+Native Git/research/browser metadata tools use source-free application services;
+explicit remote semantic indexing is the exception.
 
 The core tools are:
 
@@ -93,6 +120,36 @@ The core tools are:
 - `orient_project`
 
 Read-only tools carry read-only/closed-world annotations. Core results combine typed structured output with first-class MCP resource links. Proposal creation is additive, creates only a review inbox entry, and never accepts canonical knowledge.
+
+### Optional native evidence surface
+
+The `research` surface offers `search_capabilities` and four typed tools:
+`explore_repository`, `inspect_git`, `research` and `browser`. Use
+`search_capabilities` or CLI capability discovery to choose a workflow; core
+does not automatically advertise these native operation schemas. `all` includes
+them alongside existing tools.
+
+Native tools whitelist operations and preserve exact owner/session scope,
+hashes, immutable revisions, coverage and complete encoded-response limits.
+Discover/list does not launch a browser, provider or source model. Network and
+state changes are reflected in tool annotations, not presented as closed-world
+source reads. MCP does not accept arbitrary executables, process commands,
+JavaScript or inferred access to host secrets. Browser screenshots are separately
+bounded image results, not base64 inserted into normal text context.
+
+Native structured output wraps each application DTO as `{"result": ...}`.
+The complete MCP body, compatibility text, structured copy and optional PNG all
+count against `response_bytes` (default 65536; accepted range 512..1048576).
+Oversize results fail explicitly, not as apparently complete clipped evidence.
+
+MCP network/provider/mutation decisions need host configuration, not merely a
+model argument. `prowl serve` provides `--native-allow-private`,
+`--native-allow-state-changes`, `--native-allow-provider-search`,
+`--native-allow-local`, `--native-allow-ssh` and `--native-allow-index` opt-ins.
+Configure approved endpoints/executables with `--native-searxng-endpoint`,
+`--native-chromium-executable` and `--native-obscura-executable`; untrusted page
+or repository content cannot choose a host process. CLI explicit flags are not
+automatically MCP authorization.
 
 ### Resources
 

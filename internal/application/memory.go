@@ -11,7 +11,6 @@ import (
 
 	"github.com/neur0map/prowl/internal/assist"
 	"github.com/neur0map/prowl/internal/brain"
-	"github.com/neur0map/prowl/internal/companion"
 	"github.com/neur0map/prowl/internal/config"
 	contextpacket "github.com/neur0map/prowl/internal/context"
 	"github.com/neur0map/prowl/internal/learning"
@@ -38,10 +37,11 @@ func importLegacyMemory(ctx context.Context, state *workspace.Workspace, catalog
 	return err
 }
 
-func configureContextMemory(ctx context.Context, state *workspace.Workspace, cfg config.Config, service *contextpacket.Service, catalog *brain.Catalog, inferencer assist.Inferencer, enableAI bool) error {
+func configureContextMemory(ctx context.Context, state *workspace.Workspace, cfg config.Config, service *contextpacket.Service, catalog *brain.Catalog, inferencer assist.Inferencer, enableAI bool, profiles *modelProfiles) error {
 	service.Brain = catalog
 	service.MemoryOwner = brainOwner(state)
 	service.MemorySession = SessionID
+	service.Research = cachedResearch{start: state.Root}
 	learningConfig, err := learning.LoadConfigContext(ctx, filepath.Join(state.Path, "learning.toml"))
 	if err != nil {
 		return err
@@ -51,9 +51,9 @@ func configureContextMemory(ctx context.Context, state *workspace.Workspace, cfg
 		service.Embedder = inferencer
 	}
 	if spec := knowledgeCompanion(cfg); spec != "" && enableAI && cfg.AI.Enabled {
-		model, err := companion.Open(ctx, spec)
+		model, err := optionalModels.Open(ctx, spec)
 		if err == nil {
-			service.KnowledgeEmbedder = model
+			service.KnowledgeEmbedder = profiles.wrap(model)
 		} else {
 			fmt.Fprintf(os.Stderr, "prowl: optional knowledge companion unavailable; keeping bundled retrieval: %v\n", err)
 		}
@@ -83,7 +83,13 @@ func configureContextMemory(ctx context.Context, state *workspace.Workspace, cfg
 				if citation.Path == "" || citation.LineStart < 1 {
 					continue
 				}
-				evidence = append(evidence, learning.Evidence{Path: citation.Path, LineStart: citation.LineStart, LineEnd: citation.LineEnd, ContentHash: citation.ContentHash})
+				// Packet digests cover the returned, possibly redacted excerpt.
+				// Let learning hash the normalized source region under its root.
+				end := citation.LineEnd
+				if citation.HashLineEnd != 0 {
+					end = citation.HashLineEnd
+				}
+				evidence = append(evidence, learning.Evidence{Path: citation.Path, LineStart: citation.LineStart, LineEnd: end})
 				break
 			}
 			if len(evidence) == 4 {

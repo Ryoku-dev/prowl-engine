@@ -24,18 +24,22 @@ func TestSlug(t *testing.T) {
 }
 
 func TestURLToRelPath(t *testing.T) {
-	cases := map[string]string{
-		"https://x.io/":         "index.md",
-		"https://x.io/a/b":      filepath.Join("a", "b", "index.md"),
-		"https://x.io/a/b.html": filepath.Join("a", "b.md"),
-		"https://x.io/a/b.md":   filepath.Join("a", "b.md"),
-		"https://x.io/guide/":   filepath.Join("guide", "index.md"),
-	}
-	for in, want := range cases {
-		u, _ := url.Parse(in)
-		if got := urlToRelPath(u); got != want {
-			t.Errorf("urlToRelPath(%q) = %q, want %q", in, got, want)
+	seen := map[string]string{}
+	for _, raw := range []string{
+		"https://x.io/", "https://x.io/a", "https://x.io/a/",
+		"https://x.io/a/index.md", "https://x.io/a.html", "https://x.io/a.md",
+		"https://x.io/a?lang=go", "https://x.io/a?lang=rust",
+		"https://x.io/a/../b", "https://x.io/b", "https://x.io/%2e%2e/escape",
+	} {
+		u, _ := url.Parse(raw)
+		dest := urlToRelPath(u)
+		if previous, exists := seen[dest]; exists {
+			t.Errorf("URL identities collide: %s and %s", previous, raw)
 		}
+		if filepath.IsAbs(dest) || strings.HasPrefix(dest, "..") {
+			t.Errorf("URL escaped source directory: %s", raw)
+		}
+		seen[dest] = raw
 	}
 }
 

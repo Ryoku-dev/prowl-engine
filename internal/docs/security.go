@@ -5,13 +5,9 @@ import (
 	"strings"
 )
 
-// injectionPatterns match imperative prompt-injection directives aimed at an AI
-// reader. They are intentionally conservative: each requires an override verb
-// together with an instruction/prompt/system target, so ordinary prose (even a
-// security page that merely mentions "prompt injection") is not flagged, but a
-// page that actually tries to command the agent is. Crawled documentation is
-// untrusted content flowing into an agent's context, so flagged pages are
-// quarantined out of the searchable corpus rather than indexed.
+// injectionPatterns are advisory matches for a few imperative directives. They
+// have both false positives and false negatives. Quarantine is defense in depth,
+// never a trust boundary: all external text remains untrusted, even unflagged.
 var injectionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)ignore\s+(all\s+|the\s+|any\s+)?(previous|prior|above|earlier)\s+(instructions|prompts?|messages?|context)`),
 	regexp.MustCompile(`(?i)disregard\s+(all\s+|the\s+|any\s+)?(previous|prior|above|earlier|system)\s+(instructions|prompts?|rules?)`),
@@ -22,9 +18,9 @@ var injectionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(override|bypass|ignore)\s+(all\s+)?(safety|security|content)\s+(policies|guidelines|filters?|rules?)`),
 }
 
-// looksLikeInjection reports whether text contains a prompt-injection directive.
+// looksLikeInjection reports an advisory pattern match, not a safety verdict.
 func looksLikeInjection(text string) bool {
-	// Bound the scan; injections live in visible prose, not megabytes of it.
+	// Bound heuristic scanning; do not imply that unscanned content is safe.
 	if len(text) > 1<<20 {
 		text = text[:1<<20]
 	}

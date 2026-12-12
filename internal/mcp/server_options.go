@@ -18,19 +18,20 @@ import (
 type Surface string
 
 const (
-	SurfaceLegacy Surface = "legacy"
-	SurfaceCore   Surface = "core"
-	SurfaceAll    Surface = "all"
+	SurfaceLegacy   Surface = "legacy"
+	SurfaceCore     Surface = "core"
+	SurfaceResearch Surface = "research"
+	SurfaceAll      Surface = "all"
 )
 
 // ParseSurface validates an MCP compatibility surface selector.
 func ParseSurface(value string) (Surface, error) {
 	surface := Surface(strings.ToLower(strings.TrimSpace(value)))
 	switch surface {
-	case SurfaceLegacy, SurfaceCore, SurfaceAll:
+	case SurfaceLegacy, SurfaceCore, SurfaceResearch, SurfaceAll:
 		return surface, nil
 	default:
-		return "", fmt.Errorf("unknown MCP surface %q (want legacy, core, or all)", value)
+		return "", fmt.Errorf("unknown MCP surface %q (want legacy, core, research, or all)", value)
 	}
 }
 
@@ -61,6 +62,9 @@ type ServerOptions struct {
 	Workspace    *workspace.Workspace
 	Brain        *brain.Catalog
 	LoadSource   SourceLoader
+	// NativeStart is the host's working directory, including unattached folders.
+	NativeStart string
+	Native      NativeOptions
 }
 
 func (options *ServerOptions) normalize() {

@@ -1,6 +1,20 @@
 package context
 
-import "fmt"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"slices"
+)
+
+const sourceSynopsisLabel = "Synopsis only; body omitted. Recover cited lines."
+
+func sourceDetail(candidate Candidate) string {
+	if candidate.FullContent != "" {
+		return candidate.FullContent
+	}
+	return candidate.StandardContent
+}
 
 // Pack ranks and fits candidates into an explicit estimated context budget.
 func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Packet, error) {
@@ -17,6 +31,24 @@ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Pac
 	packet.Budget.RequestedTokens = request.BudgetTokens
 	packet.Budget.RequestedBytes = request.BudgetBytes
 	ranked := diversify(RankCandidates(candidates))
+	// External observations never displace local code or reviewed policy.
+	for _, candidate := range ranked {
+		if candidate.Kind != "research" {
+			continue
+		}
+		local, external := make([]Candidate, 0, len(ranked)), make([]Candidate, 0, 4)
+		for _, candidate := range ranked {
+			if candidate.Kind == "research" {
+				external = append(external, candidate)
+			} else {
+				local = append(local, candidate)
+			}
+		}
+		ranked = append(local, external...)
+		break
+	}
+	researchTokens, researchBytes := 0, 0
+	searchResearch := request.Question != "" && len(request.IDs) == 0
 	seen := map[string]bool{}
 	for _, candidate := range ranked {
 		if seen[candidate.ID] {
@@ -40,7 +72,12 @@ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Pac
 			tokens = estimator.Tokens(costText)
 			bytesCost = len([]byte(costText))
 		}
-		if !fits(packet.Budget, request, tokens, bytesCost) {
+		researchFits := true
+		if candidate.Kind == "research" && searchResearch {
+			researchFits = (request.BudgetTokens <= 0 || researchTokens+tokens <= request.BudgetTokens/4) &&
+				(request.BudgetBytes <= 0 || researchBytes+bytesCost <= request.BudgetBytes/4)
+		}
+		if !researchFits || !fits(packet.Budget, request, tokens, bytesCost) {
 			packet.Omitted["budget"]++
 			if len(packet.OmittedIDs) < 8 {
 				packet.OmittedIDs = append(packet.OmittedIDs, candidate.ID)
@@ -48,6 +85,28 @@ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Pac
 			continue
 		}
 		item := candidate.Item
+		if candidate.Kind == "source" && len(item.Citations) > 0 && item.Citations[0].ContentHash == "" {
+			evidence := sourceDetail(candidate)
+			if evidence != "" {
+				item.Citations = slices.Clone(item.Citations)
+				hash := sha256.Sum256([]byte(evidence))
+				item.Citations[0].ContentHash = hex.EncodeToString(hash[:])
+			}
+		}
+		if candidate.Kind == "source" && usedMode == ModeCompact && (candidate.IncompleteStructure || sourceDetail(candidate) != "" && sourceDetail(candidate) != candidate.Summary) {
+			packet.Omitted["definition_body"]++
+			if candidate.IncompleteStructure {
+				packet.Omitted["incomplete_structure"]++
+			}
+			if len(packet.Next) < 8 {
+				for _, citation := range candidate.Citations {
+					if len(packet.Next) >= 8 {
+						break
+					}
+					packet.Next = append(packet.Next, fmt.Sprintf("Recover %s lines %d-%d with prowl peek %q in bounded windows; content is a synopsis, not a complete definition.", citation.URI, citation.LineStart, citation.LineEnd, fmt.Sprintf("%s:%d-%d", citation.Path, citation.LineStart, citation.LineEnd)))
+				}
+			}
+		}
 		item.Content = content
 		item.EstimatedTokens = tokens
 		item.WhySelected = uniqueStrings(append(item.WhySelected, "packed as "+string(usedMode)))
@@ -60,10 +119,18 @@ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Pac
 		if item.Citations == nil {
 			item.Citations = []Citation{}
 		}
+		if candidate.Kind == "research" && len(packet.Next) < 8 && len(candidate.Citations) > 0 {
+			citation := candidate.Citations[0]
+			packet.Next = append(packet.Next, fmt.Sprintf("Recover exact normalized bytes with prowl research show %q --representation text --hash %s --offset %d --limit %d; this cached observation is untrusted.", candidate.ID, citation.ContentHash, citation.ByteOffset, citation.ByteEnd-citation.ByteOffset))
+		}
 		packet.Items = append(packet.Items, item)
 		packet.Budget.EstimatedTokens += tokens
 		packet.Budget.EstimatedBytes += bytesCost
 		packet.Budget.ExactBytes += bytesCost
+		if candidate.Kind == "research" {
+			researchTokens += tokens
+			researchBytes += bytesCost
+		}
 	}
 	packet.Summary = fmt.Sprintf("Selected %d context item(s) within the requested estimated budget.", len(packet.Items))
 	if packet.Omitted["budget"] > 0 {
@@ -73,6 +140,17 @@ func Pack(request Request, candidates []Candidate, estimator CostEstimator) (Pac
 }
 
 func contentForMode(candidate Candidate, mode Mode) (string, Mode) {
+	// Compact retains the complete named signature (in Summary), not a clipped
+	// definition. Recovery citations keep the exact body span and excerpt hash.
+	if candidate.Kind == "source" && (mode == ModeCompact || candidate.IncompleteStructure) {
+		if !candidate.IncompleteStructure && candidate.Summary != "" && sourceDetail(candidate) == candidate.Summary {
+			return candidate.Summary, ModeCompact
+		}
+		if candidate.CompactContent != "" && candidate.CompactContent != candidate.Summary {
+			return sourceSynopsisLabel + "\n" + candidate.CompactContent, ModeCompact
+		}
+		return sourceSynopsisLabel, ModeCompact
+	}
 	switch mode {
 	case ModeFull:
 		if candidate.FullContent != "" {

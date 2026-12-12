@@ -28,6 +28,10 @@ func readOnlyAnnotations(title string) *sdk.ToolAnnotations {
 	return &sdk.ToolAnnotations{Title: title, ReadOnlyHint: true, OpenWorldHint: &falseHint}
 }
 
+func registerCapabilityDiscovery(server *sdk.Server, h *handlers) {
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "search_capabilities", Description: "List Prowl's built-in workflows and their metadata (token-lean) before fetching full details. Use to discover what Prowl offers; to search your code use search_context instead.", Annotations: readOnlyAnnotations("Search capabilities")}), memoryTracked(h, (*handlers).searchCapabilities))
+}
+
 func registerCoreTools(server *sdk.Server, h *handlers) {
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "search_context", Description: "Answer a 'where is X / how does X work / which files implement feature Y' question about this repo with a small, cited context packet (file:line evidence) instead of grepping and reading whole files. It ranks the whole repo by relevance, so it locates a feature, module, or concept even when the term is scattered across many files -- prefer it over grep for finding code. Prowl reindexes changed files before answering, so results reflect the current working tree. Set rerank=true on a relevance-sensitive question to have your own model reorder candidates (one extra model call, no local model needed). Then call get_context for a chosen item.", Annotations: readOnlyAnnotations("Search context")}), tracked(h, (*handlers).searchContext))
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "find", Description: "Locate where a symbol is defined -- a function, type, class, component, setting, keybind, or id -- by name (exact or fuzzy), ranked and cited to file:line. Your first move for 'where is X defined' or 'which file defines X', instead of globbing filenames or grepping the tree. Returns matching definitions, not file contents; read one with read_symbol or a file's shape with outline. For a feature or concept rather than a named symbol, use search_context. Read-only.", Annotations: readOnlyAnnotations("Find symbol")}), tracked(h, (*handlers).findSymbol))
@@ -36,10 +40,10 @@ func registerCoreTools(server *sdk.Server, h *handlers) {
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "analyze_change", Description: "Report the structural blast radius of a project-relative file: which files and subsystems depend on it and would be affected if you change it. Use before editing to size the risk. Read-only; returns dependents, not file contents.", Annotations: readOnlyAnnotations("Analyze change")}), tracked(h, (*handlers).analyzeChange))
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "propose_knowledge_change", Description: "Propose durable project knowledge for human review (an OKF proposal); a person approves it later. This never writes accepted knowledge. Use to record a lasting architecture fact or decision, not transient notes.", Annotations: &sdk.ToolAnnotations{Title: "Propose knowledge change", ReadOnlyHint: false, DestructiveHint: &falseHint, OpenWorldHint: &falseHint}}), tracked(h, (*handlers).proposeKnowledge))
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "validate_knowledge", Description: "Check that stored project knowledge is well-formed: evidence anchors still resolve, links are valid, and entries are current. Use before relying on or proposing knowledge. Read-only.", Annotations: readOnlyAnnotations("Validate knowledge")}), tracked(h, (*handlers).validateKnowledge))
-	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "search_capabilities", Description: "List Prowl's built-in workflows and their metadata (token-lean) before fetching full details. Use to discover what Prowl offers; to search your code use search_context instead.", Annotations: readOnlyAnnotations("Search capabilities")}), memoryTracked(h, (*handlers).searchCapabilities))
+	registerCapabilityDiscovery(server, h)
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "read_symbol", Description: "Read one symbol's source (its signature and body), cited and bounded, resolved by name or by a numeric id from a find result. Use it to read a single function, type, or component instead of the whole file. Read-only.", Annotations: readOnlyAnnotations("Read symbol")}), tracked(h, (*handlers).readSymbol))
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "span", Description: "Where a symbol currently is: its file, exact line range, and a content digest, resolved by name or by a numeric id from a find result. Use it to re-ground stale line numbers after your own edits and to detect drift before editing -- the digest hashes the symbol's current body bytes (not its position), so it stays the same when only surrounding lines move and changes when the body itself changes. When a name is ambiguous it returns every match so the choice is visible. Read-only.", Annotations: readOnlyAnnotations("Symbol span")}), tracked(h, (*handlers).span))
-	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "history", Description: "Commits that touched a symbol, newest first (short SHA, author, relative date, subject): the 'why is this code the way it is' lookup, resolved by name or by a numeric id from a find result, instead of running git log by hand. The range traced is the symbol's CURRENT location in the index, and because `git log -L` cannot follow renames, history stops at a rename of the file. When a name matches several symbols, every exact match is traced and each commit is tagged with its file. Read-only.", Annotations: readOnlyAnnotations("Symbol history")}), tracked(h, (*handlers).history))
+	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "history", Description: "Bounded commits that touched a symbol at pinned HEAD: full object ID, author, ISO date and subject. Resolves parser evidence by name or indexed numeric ID. Returns complete/reason plus commits; unavailable, shallow, cancelled and limited results are not authoritative empty history. Git line-walk merge/rename scope limits are explicit. Commits carry their file when a name matches several symbols. Read-only provenance, not ownership.", Annotations: readOnlyAnnotations("Symbol history")}), tracked(h, (*handlers).history))
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "outline", Description: "Show a file's structure: every symbol it defines with kind, signature, nesting depth, and line range, but no bodies. Use it to grasp a file from a handful of signature lines instead of reading the whole file (far cheaper on tokens), then read_symbol only the parts you need. Read-only.", Annotations: readOnlyAnnotations("Outline file")}), tracked(h, (*handlers).outline))
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "find_references", Description: "Find where a symbol is used across the repo: cited {file, line, text} call sites (and reference edges for config/resource symbols), resolved by name or by a numeric id. Use it for the callers of a function or the blast radius of changing a symbol, instead of grepping and reading files. Read-only; call sites are name-usage based, not a language call graph, so a comment or same-named symbol may slip in.", Annotations: readOnlyAnnotations("Find references")}), tracked(h, (*handlers).findReferencesByName))
 	sdk.AddTool(server, leanTool(&sdk.Tool{Name: "sketch_ui", Description: "Sketch how a UI looks and behaves, from source, without a screenshot or running it. QML and React (jsx/tsx) give the element tree with each element's visual properties (layout, color, text) and behavior (handlers, animations, conditional rendering); a Go/lipgloss TUI gives the color palette and named styles; CSS/SCSS gives design tokens and rules. QML token references are resolved to their literal values. Argument is a component name (resolved through the index) or a file path. Use it to understand or replicate a UI instead of reading the whole file. Read-only.", Annotations: readOnlyAnnotations("Sketch UI")}), tracked(h, (*handlers).sketchUI))
@@ -112,9 +116,7 @@ type historyIn struct {
 	Limit  int    `json:"limit,omitempty" jsonschema:"max commits per matching symbol (0 = default)"`
 }
 
-type historyOut struct {
-	Commits []query.SymbolCommit `json:"commits"`
-}
+type historyOut query.HistoryResult
 
 type outlineIn struct {
 	Path string `json:"path" jsonschema:"repo-relative file path"`
@@ -193,11 +195,11 @@ func (h *handlers) span(_ context.Context, _ *sdk.CallToolRequest, in spanIn) (*
 }
 
 func (h *handlers) history(ctx context.Context, _ *sdk.CallToolRequest, in historyIn) (*sdk.CallToolResult, historyOut, error) {
-	commits, err := h.q.History(ctx, h.root, in.Symbol, in.Limit)
+	result, err := h.q.History(ctx, h.root, in.Symbol, in.Limit)
 	if err != nil {
 		return nil, historyOut{}, err
 	}
-	return nil, historyOut{Commits: commits}, nil
+	return nil, historyOut(result), nil
 }
 
 func (h *handlers) outline(_ context.Context, _ *sdk.CallToolRequest, in outlineIn) (*sdk.CallToolResult, query.FileOutline, error) {

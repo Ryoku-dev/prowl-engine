@@ -83,9 +83,13 @@ func namedDefinitionCandidate(definition indexquery.Definition, terms []string) 
 	if summary == "" {
 		summary = firstParagraph([]byte(definition.Code))
 	}
-	candidate := Candidate{Item: Item{ID: id, Kind: "source", Title: definition.File + "#" + definition.Name, Summary: compactSynopsis(summary), WhySelected: []string{"exact named symbol"}, Freshness: "current", Confidence: 1, Audience: []string{"assistant", "user"}, Citations: []Citation{{URI: sourceResourceURI(definition.File), Path: definition.File, LineStart: definition.LineStart, LineEnd: definition.LineEnd}}, DetailResource: sourceResourceURI(definition.File)}, CompactContent: compactSynopsis(summary), StandardContent: definition.Code, FullContent: definition.Code, LexicalScore: lexicalScore(terms, definition.Code), DirectMatch: true, SymbolMatch: true}
+	candidate := Candidate{Item: Item{ID: id, Kind: "source", Title: definition.File + "#" + definition.Name, Summary: summary, WhySelected: []string{"exact named symbol"}, Freshness: "current", Confidence: 1, Audience: []string{"assistant", "user"}, Citations: []Citation{{URI: sourceResourceURI(definition.File), Path: definition.File, LineStart: definition.LineStart, LineEnd: definition.LineEnd}}, DetailResource: sourceResourceURI(definition.File)}, CompactContent: summary, StandardContent: definition.Code, FullContent: definition.Code, LexicalScore: lexicalScore(terms, definition.Code), DirectMatch: true, SymbolMatch: true}
+	excerptHash := sha256.Sum256([]byte(definition.Code))
+	candidate.Citations[0].ContentHash = hex.EncodeToString(excerptHash[:])
 	if definition.Truncated {
-		candidate.WhySelected = append(candidate.WhySelected, "definition excerpt; use peek for remaining lines")
+		candidate.IncompleteStructure = true
+		candidate.Citations[0].HashLineEnd = definition.LineStart + strings.Count(definition.Code, "\n")
+		candidate.WhySelected = append(candidate.WhySelected, "upstream definition incomplete; recover the complete cited range")
 	}
 	return candidate
 }

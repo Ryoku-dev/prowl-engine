@@ -170,6 +170,44 @@ event-v1 compatibility, not a second learner. See
 [agent intelligence](AGENT_INTELLIGENCE.md) for event input, learning settings,
 native hooks, output retention, and models.
 
+## Temporary research and canonical lessons
+
+Native web/search/browser/remote results may be captured automatically into a
+separate bounded research store, without manual save or knowledge init. Search
+snippets and external pages remain external-untrusted; they are not automatic
+canonical notes or accepted policy. Code context can surface eligible cached
+research separately from source citations.
+
+Use `prowl research recall "<question>"`, `list`, and `show <ref>` for
+source-free local retrieval. Show without a hash returns metadata; exact byte
+recovery requires the representation's hash. Expiry and forgotten refs are not
+silently replaced with a fresh page. `--no-retain` on an explicit fresh web read
+does not grant access to any old cache and works without a registered project.
+
+Research defaults to 24-hour expiry, 512 records, 32 MiB total and 2 MiB per
+record. Owner/worktree and exact nonempty session never widen implicitly.
+Privacy, learning settings and expiry are rechecked on every cached access and
+ingress. Disabled/sensitive/excluded projects or automatic-learning-off deny
+automatic capture and cached evidence, not an explicitly requested stateless
+network read. Deletion remains available without exposing cached text.
+
+`prowl research corroborate <ref> --summary <text> --evidence <json>` requires
+an actual user-confirmed or test-passed observation plus current hashed local
+anchors. The `--evidence` JSON uses lower snake_case field names and anchor
+`content_hash` values formatted as `sha256:<hex>`. Matching anchors establish
+source correspondence, not external truth or causality. Corroboration uses
+canonical automatic lessons, not durable notes or policy acceptance; session
+research cannot broaden to a project lesson.
+
+`prowl research forget <ref>` removes temporary descendants and linked canonical
+automatic lessons; `clear` invalidates in-flight ingress for the exact scope,
+even if it was empty. `maintain` retries pending canonical purge. Content replay
+barriers survive reopen. Human-edited canonical survivors and pending operations
+are reported, not silently deleted. These controls do not erase screenshot
+exports, separate remote caches, backups, disk snapshots or other processes'
+copies. See [agent intelligence](AGENT_INTELLIGENCE.md) for network and capture
+limitations.
+
 ## Privacy and opt-out
 
 Memory is enabled and private by default; cross-project reusable sharing is off.

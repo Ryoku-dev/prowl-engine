@@ -56,7 +56,7 @@ import routing from "./extensions/prowl-routing.ts";
 import {runProwl} from "./lib/prowl-memory.ts";
 function host() {
   const handlers = new Map();
-  routing({on(name,fn){const list=handlers.get(name)??[];list.push(fn);handlers.set(name,list)}});
+  routing({on(name,fn){const list=handlers.get(name)??[];list.push(fn);handlers.set(name,list)},getAllTools(){return ["web_search","read","bash","grep"].map(name=>({name,sourceInfo:{source:"builtin",path:"<builtin:"+name+">"}}))}});
   return async (name,event,ctx)=>{const results=[];for(const handler of handlers.get(name)??[]) results.push(await handler(event,ctx));return results};
 }
 function context(session="session-a",cwd=process.cwd(),leaf="user-1") {
@@ -128,7 +128,7 @@ const unchanged=await emit("tool_result",input,ctx);assert(unchanged.every(v=>!v
 assert.equal(calls().length,beforeCapture);
 process.env.PROWL_CAPTURE_OUTPUT="1";
 const retained=await emit("tool_result",input,ctx);
-assert(retained.some(v=>v?.additionalContext?.includes("prowl artifacts get output:")));
+assert(retained.every(v=>v===undefined));assert.equal(calls().length,beforeCapture);
 assert(retained.every(v=>!v?.content&&!v?.isError));assert.deepEqual(input,original);
 // The request's cwd/session must survive a host context switch while intake
 // awaits the subprocess; retained output must stay in the original identity.
@@ -140,9 +140,11 @@ const pending=emit("tool_result",switched,moving);
 moving.cwd=other.cwd;active="different-session";
 const failedOutput=await pending;
 assert.deepEqual(switched,originalFailure);
-assert(failedOutput.some(v=>v?.additionalContext));assert(failedOutput.every(v=>!v?.content&&!v?.isError));
+assert(failedOutput.every(v=>!v?.additionalContext&&!v?.content&&!v?.isError));
 assert.equal(events().at(-1).session,"request-session");
-assert(calls().at(-1).startsWith(ctx.cwd+"|request-session|artifacts ingest"));
+assert(calls().at(-1).startsWith(ctx.cwd+"|request-session|learn ingest"));
+assert(!calls().some(line=>line.includes("artifacts ingest")));
+assert(!JSON.stringify(events()).includes("Missing generated fixture"));
 const deniedCapture=calls().length;
 await emit("tool_result",{...input,content:[{type:"text",text:"User denied approval\n"+"x".repeat(20000)}]},ctx);
 assert.equal(calls().length,deniedCapture);
@@ -182,7 +184,7 @@ console.log("native replay, isolation, denial, output preservation, and bounded 
 	defer cancel()
 	command := exec.CommandContext(ctx, bun, "run", "test.ts")
 	command.Dir = root
-	command.Env = append(os.Environ(), "HOME="+root, "XDG_DATA_HOME="+filepath.Join(root, "data"), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "PROWL_TEST_EVENTS="+filepath.Join(root, "events.jsonl"), "PROWL_TEST_CALLS="+filepath.Join(root, "calls.log"), "PROWL_TEST_BOOT=", "PROWL_CAPTURE_OUTPUT=0", "PROWL_LEARNING=on", "PROWL_BRAIN_HOME="+filepath.Join(root, "brain"))
+	command.Env = append(os.Environ(), "HOME="+root, "XDG_DATA_HOME="+filepath.Join(root, "data"), "XDG_STATE_HOME="+filepath.Join(root, "state"), "XDG_CONFIG_HOME="+filepath.Join(root, "config"), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "PROWL_TEST_EVENTS="+filepath.Join(root, "events.jsonl"), "PROWL_TEST_CALLS="+filepath.Join(root, "calls.log"), "PROWL_TEST_BOOT=", "PROWL_CAPTURE_OUTPUT=0", "PROWL_LEARNING=on", "PROWL_BRAIN_HOME="+filepath.Join(root, "brain"))
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("native OMP runtime behavior: %v\n%s", err, output)
 	}

@@ -74,9 +74,15 @@ func reducePacket(packet *Packet) bool {
 		packet.Omitted = map[string]int{}
 	}
 	for i := len(packet.Items) - 1; i >= 0; i-- {
-		if packet.Items[i].Content != "" {
+		if packet.Items[i].Content != "" && packet.Items[i].Kind != "source" {
 			packet.Items[i].Content = ""
 			packet.Omitted["response_detail"]++
+			return true
+		}
+		if packet.Items[i].Kind == "source" && packet.Items[i].Content != "" && packet.Items[i].Content != sourceSynopsisLabel {
+			packet.Items[i].Content = sourceSynopsisLabel
+			packet.Omitted["response_detail"]++
+			packet.Next = uniqueStrings(append(packet.Next, "Recover complete source with the item's detail_resource and cited line range; the synopsis is not a complete definition."))
 			return true
 		}
 	}

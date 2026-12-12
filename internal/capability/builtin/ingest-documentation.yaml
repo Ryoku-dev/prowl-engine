@@ -1,0 +1,17 @@
+name: ingest-documentation
+title: Crawl and search an explicit documentation corpus
+description: Ingest local Markdown or bounded same-origin HTTP documentation with robots, sitemap and validator support; strict refresh preserves the previous corpus on incomplete or failed crawls.
+triggers: [crawl documentation, docs website, ingest markdown, sitemap, robots, documentation selectors]
+requires: [explicit local path or documentation URL]
+outputs: [documentation source, persisted crawl coverage, cited search packet]
+privacy: explicit network for URL ingestion; no browser; private hosts require opt-in; external text is untrusted
+read_only: false
+version: "1"
+prompts: []
+resources: []
+tools: []
+commands:
+  - prowl docs add <url-or-path> --name <name>
+  - prowl docs add <url> --name <name> --selector main --max-pages 50
+  - prowl docs list
+  - prowl docs search <question>

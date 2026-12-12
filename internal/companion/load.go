@@ -18,6 +18,7 @@ import (
 
 	"github.com/neur0map/prowl/internal/boundedio"
 	"github.com/neur0map/prowl/internal/embed"
+	"github.com/neur0map/prowl/internal/modelcache"
 )
 
 // Byte and shape limits for model files read from disk. They bound memory and
@@ -90,9 +91,6 @@ var (
 	bundledOnce sync.Once
 	bundledEmb  *Embedder
 	bundledErr  error
-
-	cacheMu sync.Mutex
-	cache   = map[string]*Embedder{}
 )
 
 // Bundled returns the model compiled into the binary, wrapped with its stored
@@ -137,10 +135,17 @@ func pinned(e Entry, name string) string {
 //     explicit path: absolute, or starting with ".", "~", or containing a path
 //     separator).
 //
-// Open never touches the network. Loads are cached per process by file
-// identity (resolved path, size, modification time), so repeated calls --
-// e.g. one per recalled memory record -- cost a stat, not a parse.
+// Open never touches the network. Optional models use a bounded process-wide
+// residency cache keyed by verified content, not mutable file metadata.
 func Open(ctx context.Context, spec string) (*Embedder, error) {
+	return defaultLoader.Open(ctx, spec)
+}
+
+// Open loads only explicitly selected, already installed static models.
+func (loader *Loader) Open(ctx context.Context, spec string) (*Embedder, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	spec = strings.TrimSpace(spec)
 	if spec == "" {
 		return nil, errors.New("companion model spec is empty")
@@ -163,7 +168,7 @@ func Open(ctx context.Context, spec string) (*Embedder, error) {
 			}
 			return nil, err
 		}
-		return openDir(ctx, dir, SourceInstalled, &entry)
+		return loader.openDir(ctx, dir, SourceInstalled, &entry)
 	}
 	if !isPathSpec(spec) {
 		return nil, fmt.Errorf("unknown companion model %q: not a catalog name ('prowl models list') or a directory path", spec)
@@ -172,7 +177,7 @@ func Open(ctx context.Context, spec string) (*Embedder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openDir(ctx, dir, SourcePath, nil)
+	return loader.openDir(ctx, dir, SourcePath, nil)
 }
 
 func isPathSpec(spec string) bool {
@@ -192,7 +197,7 @@ func expandPath(spec string) (string, error) {
 }
 
 // resolvedFile is a model file located through any symlinks (HuggingFace
-// caches link snapshot names to content blobs) and stat'ed for the cache key.
+// caches link snapshot names to content blobs) and stat'ed for admission bounds.
 type resolvedFile struct {
 	path string
 	info os.FileInfo
@@ -268,7 +273,13 @@ func readBounded(ctx context.Context, path string, limit int64) ([]byte, string,
 
 // openDir loads the static model in dir. expect, when set, pins the bytes to a
 // catalog entry and fails on any hash difference.
-func openDir(ctx context.Context, dir, source string, expect *Entry) (*Embedder, error) {
+func (loader *Loader) openDir(ctx context.Context, dir, source string, expect *Entry) (*Embedder, error) {
+	select {
+	case loader.reads <- struct{}{}:
+		defer func() { <-loader.reads }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -281,15 +292,10 @@ func openDir(ctx context.Context, dir, source string, expect *Entry) (*Embedder,
 	if err != nil {
 		return nil, fmt.Errorf("companion model %s: %w", dir, err)
 	}
-	key := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d\x00%d\x00%d", source, mf.path, tf.path,
-		mf.info.Size(), mf.info.ModTime().UnixNano(), tf.info.Size(), tf.info.ModTime().UnixNano())
-
-	cacheMu.Lock()
-	defer cacheMu.Unlock()
-	if e, ok := cache[key]; ok {
-		return e, nil
-	}
 	start := time.Now()
+	if residencyBytes(mf.info.Size()+tf.info.Size(), 0)+96 > loader.maxBytes {
+		return nil, ErrAdmission
+	}
 	if err := checkConfig(ctx, dir); err != nil {
 		return nil, err
 	}
@@ -309,41 +315,52 @@ func openDir(ctx context.Context, dir, source string, expect *Entry) (*Embedder,
 			return nil, fmt.Errorf("%s %s: %w (sha256 %s, pinned %s); run 'prowl models install %s --accept-license --force'", expect.Name, tokenizerFile, ErrHashMismatch, tokenizerSHA, want, expect.Name)
 		}
 	}
-	shape, err := checkSafetensors(matrix)
+	key := modelcache.NewKey(matrixSHA, tokenizerSHA+engineTag(), "load-static", "")
+	result, err := loader.cache.Get(ctx, key, func(work context.Context) (*Embedder, error) {
+		shape, err := checkSafetensors(matrix)
+		if err != nil {
+			return nil, fmt.Errorf("companion model %s: %w", dir, err)
+		}
+		if residencyBytes(int64(len(matrix)+len(tokenizer)), shape.rows)+96 > loader.maxBytes {
+			return nil, ErrAdmission
+		}
+		if err := checkTokenizer(tokenizer); err != nil {
+			return nil, fmt.Errorf("companion model %s: %w", dir, err)
+		}
+		m, err := embed.LoadStatic(matrix, tokenizer)
+		if err != nil {
+			return nil, fmt.Errorf("companion model %s: %w: %w", dir, ErrInvalidModel, err)
+		}
+		if err := probe(work, m); err != nil {
+			return nil, fmt.Errorf("companion model %s: %w", dir, err)
+		}
+		name, license := "local", ""
+		if entry, ok := matchContent(matrixSHA, tokenizerSHA); ok {
+			name, license = entry.Name, entry.License
+		}
+		e := &Embedder{Model: m, info: Info{
+			Name:            name,
+			Identity:        identity(name, matrixSHA, tokenizerSHA),
+			Source:          source,
+			Path:            dir,
+			Runtime:         RuntimeStatic,
+			License:         license,
+			Dim:             shape.dim,
+			Rows:            shape.rows,
+			MatrixDType:     shape.dtype,
+			MatrixSHA256:    matrixSHA,
+			TokenizerSHA256: tokenizerSHA,
+			SizeBytes:       int64(len(matrix) + len(tokenizer)),
+			LoadNS:          time.Since(start).Nanoseconds(),
+		}}
+		return e, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("companion model %s: %w", dir, err)
+		return nil, err
 	}
-	if err := checkTokenizer(tokenizer); err != nil {
-		return nil, fmt.Errorf("companion model %s: %w", dir, err)
-	}
-	m, err := embed.LoadStatic(matrix, tokenizer)
-	if err != nil {
-		return nil, fmt.Errorf("companion model %s: %w: %w", dir, ErrInvalidModel, err)
-	}
-	if err := probe(ctx, m); err != nil {
-		return nil, fmt.Errorf("companion model %s: %w", dir, err)
-	}
-	name, license := "local", ""
-	if entry, ok := matchContent(matrixSHA, tokenizerSHA); ok {
-		name, license = entry.Name, entry.License
-	}
-	e := &Embedder{Model: m, info: Info{
-		Name:            name,
-		Identity:        identity(name, matrixSHA, tokenizerSHA),
-		Source:          source,
-		Path:            dir,
-		Runtime:         RuntimeStatic,
-		License:         license,
-		Dim:             shape.dim,
-		Rows:            shape.rows,
-		MatrixDType:     shape.dtype,
-		MatrixSHA256:    matrixSHA,
-		TokenizerSHA256: tokenizerSHA,
-		SizeBytes:       int64(len(matrix) + len(tokenizer)),
-		LoadNS:          time.Since(start).Nanoseconds(),
-	}}
-	cache[key] = e
-	return e, nil
+	result.info.Path = dir
+	result.info.Source = source
+	return result, nil
 }
 
 // identity derives the stored-vector key from content hashes plus the engine
@@ -351,7 +368,7 @@ func openDir(ctx context.Context, dir, source string, expect *Entry) (*Embedder,
 // so a Prowl upgrade that changes tokenization re-embeds companion vectors too.
 func identity(name, matrixSHA, tokenizerSHA string) string {
 	h := sha256.Sum256([]byte("prowl-companion-v1\x00" + matrixSHA + "\x00" + tokenizerSHA))
-	return "static:" + name + "@sha256:" + hex.EncodeToString(h[:8]) + engineTag()
+	return "static:" + name + "@sha256:" + hex.EncodeToString(h[:]) + engineTag()
 }
 
 func engineTag() string {

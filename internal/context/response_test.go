@@ -24,8 +24,8 @@ func TestEncodedBudgetIncludesEnvelopeAndKeepsWholeCitations(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.Omitted["response_detail"] == 0 {
-		t.Fatal("lossy detail removal was not disclosed")
+	if decoded.Omitted["response_detail"]+decoded.Omitted["response_budget"] == 0 {
+		t.Fatal("loss of source bodies was not disclosed")
 	}
 	for _, item := range decoded.Items {
 		if len(item.Citations) != 1 || item.Citations[0].LineStart == 0 || item.Citations[0].LineEnd == 0 {

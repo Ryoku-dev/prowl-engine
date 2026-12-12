@@ -27,7 +27,7 @@ func TestCapabilityManifestToolsAreRegistered(t *testing.T) {
 	}
 	service := &contextpacket.Service{Store: database, Root: t.TempDir()}
 	server := NewServerWithOptions(query.New(database), database, "test", nil, nil, nil,
-		ServerOptions{Surface: SurfaceCore, Context: service, Capabilities: catalog})
+		ServerOptions{Surface: SurfaceAll, Context: service, Capabilities: catalog})
 
 	registered := map[string]bool{}
 	for _, tool := range listToolDescriptors(t, server) {
@@ -45,7 +45,7 @@ func TestCapabilityManifestToolsAreRegistered(t *testing.T) {
 	for _, manifest := range catalog.All() {
 		for _, tool := range manifest.Tools {
 			if !registered[tool] {
-				t.Errorf("capability %q routes to MCP tool %q, which the core surface does not register (have %v)",
+				t.Errorf("capability %q routes to MCP tool %q, which the combined surface does not register (have %v)",
 					manifest.Name, tool, available)
 			}
 		}

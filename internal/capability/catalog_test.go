@@ -18,6 +18,23 @@ func TestBuiltinCatalogSearchAndDetail(t *testing.T) {
 	if !ok || len(manifest.Tools) == 0 || manifest.Version != "1" {
 		t.Fatalf("manifest = %+v ok=%v", manifest, ok)
 	}
+	for _, test := range []struct {
+		query string
+		name  string
+	}{
+		{"remote repository filtered git", "explore-repository"},
+		{"historical search blame provenance", "inspect-git-evidence"},
+		{"web search cached page", "research-evidence"},
+		{"browser render obscura", "browser-evidence"},
+		{"crawl documentation sitemap", "ingest-documentation"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			hits := catalog.Search(test.query, 1)
+			if len(hits) != 1 || hits[0].Name != test.name {
+				t.Fatalf("intent %q routed to %+v, want %q", test.query, hits, test.name)
+			}
+		})
+	}
 	all := catalog.Search("", 20)
 	for index := 1; index < len(all); index++ {
 		if all[index-1].Name > all[index].Name {

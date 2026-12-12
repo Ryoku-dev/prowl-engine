@@ -11,7 +11,11 @@ var errGitPreflightBlocked = errors.New("Git preflight blocked; inspect the repo
 
 func newGitCmd() *cobra.Command {
 	command := &cobra.Command{Use: "git", Short: "Inspect exact Git state and preflight host actions without staging, committing, or networking", Args: cobra.NoArgs}
+	nativeFlags(command)
 	command.AddCommand(newGitStatusCmd(), newGitPreflightCmd())
+	for _, operation := range []string{"inspect", "history", "search", "read", "blame", "compare"} {
+		command.AddCommand(newGitEvidenceCmd(operation))
+	}
 	return command
 }
 func newGitStatusCmd() *cobra.Command {

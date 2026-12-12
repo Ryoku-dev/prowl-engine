@@ -7,7 +7,8 @@
 //
 // The model (minishlab/potion-code-16M, a code-tuned static model distilled from
 // bge-base-en-v1.5) is compiled into the binary; see bundle.go. There is no
-// download, no cache, and no network path. Embedding quality is far below a large
+// download or network path; derived token/vector caches stay in bounded memory.
+// Embedding quality is far below a large
 // neural model but far above lexical FTS: it captures meaning, so "how do I
 // refresh the widget" finds RefreshWidget even with no shared tokens. It is also
 // ~14x faster per chunk than a remote Ollama embed model, which is what keeps the
@@ -16,6 +17,8 @@ package embed
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -24,11 +27,21 @@ import (
 	"unicode/utf8"
 
 	"github.com/neur0map/prowl/internal/assist"
+	"github.com/neur0map/prowl/internal/modelcache"
 )
 
 // ModelName identifies the embedder in the store's vector metadata, so switching
 // embedding backends (e.g. to a local Ollama model) triggers a clean re-embed.
 const ModelName = "static:potion-code-16M:tokenizer-v2:windows-v1"
+
+func contentIdentity(matrix, tokenizer []byte) string {
+	a, b := sha256.Sum256(matrix), sha256.Sum256(tokenizer)
+	h := sha256.New()
+	h.Write([]byte(ModelName))
+	h.Write(a[:])
+	h.Write(b[:])
+	return "static:sha256:" + hex.EncodeToString(h.Sum(nil)) + ":" + ModelName
+}
 
 // Model is a loaded static embedder: a WordPiece vocabulary, a token->vector
 // lookup matrix, optional per-token weights (for weighted mean-pooling), an
@@ -47,13 +60,16 @@ type Model struct {
 	maxChars      int
 	maxTokens     int
 	maxInputRunes int
+	identity      string
+	vectors       *modelcache.Cache[[]float32]
+	tokens        *modelcache.Cache[[]int]
 }
 
 // Dim returns the embedding dimensionality.
 func (m *Model) Dim() int { return m.dim }
 
 // EmbedModelID reports the stable identity used to key stored vectors.
-func (m *Model) EmbedModelID() string { return ModelName }
+func (m *Model) EmbedModelID() string { return m.identity }
 
 // EmbeddingWindows tiles the source with UTF-8 byte ranges small enough for
 // the bundled tokenizer. The tokenizer is probed one token past its limit so
@@ -119,7 +135,10 @@ func (m *Model) EmbeddingWindows(ctx context.Context, text string) ([]assist.Tex
 	return windows, nil
 }
 
-// Embed returns one L2-normalized vector per input text.
+// Embed returns one L2-normalized vector per input text, in the supplied order.
+// Work is streamed one text at a time; large caller batches do not create a
+// parallel work queue or padding/sorting copies. Only the required output scales
+// with batch length.
 func (m *Model) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -129,7 +148,7 @@ func (m *Model) Embed(ctx context.Context, texts []string) ([][]float32, error) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		vector, err := m.embedOneContext(ctx, t)
+		vector, err := m.cachedVector(ctx, t)
 		if err != nil {
 			return nil, err
 		}
@@ -248,6 +267,9 @@ func loadModel(matrixBytes, tokenizerBytes []byte) (*Model, error) {
 		median = (median + lengths[len(lengths)/2-1]) / 2
 	}
 	return &Model{
+		identity:      contentIdentity(matrixBytes, tokenizerBytes),
+		vectors:       newVectorCache(),
+		tokens:        newTokenCache(),
 		vocab:         vocab,
 		matrix:        st.matrix,
 		quant:         st.quant,

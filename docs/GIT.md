@@ -2,8 +2,9 @@
 
 Prowl adds bounded, read-only evidence around an agent's Git workflow. It does
 not replace Git, lazygit, GitButler, Jujutsu, the host's selective commit API, or
-GitHub CLI. It never stages, commits, fetches, pushes, runs hooks, or grants
-permission to perform those operations.
+GitHub CLI. Local Git inspection/preflight never accesses the network. Explicit
+remote exploration fetches bounded immutable objects, not a checkout. Prowl never
+stages, commits, pushes, runs repository hooks or grants permission for mutations.
 
 ## Inspect first, without indexing
 
@@ -86,6 +87,95 @@ remote freshness. Have the host confirm the actual destination and run the
 explicit authorized operation. A successful local check says nothing about
 remote acceptance, branch protection, a PR merge, release availability, or a
 deployment. Verify each requested delivery milestone from its real result.
+
+## Pinned historical source and provenance
+
+```sh
+prowl git inspect --ref HEAD
+prowl git search --ref <commit> --path internal --pattern cancellation
+prowl git read --ref <commit> --path internal/service.go --start-line 40 --end-line 80
+prowl git history --ref <commit> --path internal/service.go --pattern cancellation
+prowl git blame --ref <commit> --path internal/service.go --symbol Run
+prowl git compare --base <base> --ref <head> --path internal/service.go
+```
+
+These operations resolve commits once and read immutable Git objects, never
+uncommitted worktree bytes. They need no source index/model and perform no
+network, checkout, filter or hook invocation. Repeat `--path` only for search
+and compare. Paths are literal, not Git pathspecs. `inspect` lists local and
+remote-tracking refs plus registered worktree metadata without opening other
+worktrees or establishing remote freshness.
+
+Snapshot `search` defaults to literal matching; `--regex` is Go RE2.
+History `--pattern` is literal occurrence-count pickaxe; history `--regex`
+selects Git extended-regexp changed-line pickaxe. These answer different
+questions. Line/symbol history cannot combine with a pattern. Blame requires
+explicit lines or a unique symbol and reports provenance, never inferred
+ownership or authority. Compare identifies parsed added/removed/modified
+definitions; unsupported files and changes outside definitions remain visible.
+Renames are deletion/addition, not guessed identity.
+
+Every result carries pinned revisions and coverage. Preserve `complete`, scope,
+counts and reasons such as `shallow`, `line_walk_scope`, `ambiguous_symbol`,
+`unsupported`, `limit` or `unavailable`; empty incomplete results do not prove
+absence. No continuation is invented when a fixed bound is exhausted. Narrow the
+scope instead. The source-backed `prowl history <symbol>` also reports complete
+or incomplete status, immutable revision and merge scope rather than only a
+commit list. It reparses at HEAD, not uncommitted indexed line coordinates.
+
+Recover search/definition citations through `git read` at the returned revision
+and inclusive line range. SHA-256 covers exact recovered source bytes, including
+line endings; displayed search text omits its LF delimiter and is not the hash
+input. Git author/time fields are recorded provenance, not causal proof.
+
+## Remote repositories
+
+The existing local `prowl explore <path>` remains unchanged. Remote operations
+are explicit:
+
+```sh
+prowl explore open <url> --ref refs/heads/main
+prowl explore tree <url> --ref <commit> --path src --recursive --limit 50
+prowl explore find <url> --ref <commit> --pattern '*.go'
+prowl explore read <url> --ref <commit> --path README.md --path src/main.go
+prowl explore search <url> --ref <commit> --path src --query Authenticate
+prowl explore refs <url> --prefix refs/tags/
+prowl explore log <url> --ref <commit> --limit 10
+prowl explore index <url> --ref <commit> --path src --question "request validation"
+```
+
+Default transport is native HTTPS Git v2. `--transport ssh` is explicit and uses
+existing authentication/host trust only; it never changes keys or known_hosts.
+`--transport local` explicitly selects a local Git source. There is no credential
+helper discovery, protocol fallback or unfiltered clone fallback. HTTPS
+authorization is opt-in with `--authorize` and the owner's explicit
+`PROWL_GIT_AUTHORIZATION`; it is not read from repository content.
+
+Use full `refs/...` names when heads/tags are ambiguous, then retain the resolved
+immutable commit. Trees/find read metadata; content search fetches entire blobs
+and scans locally. Line windows reduce returned text, not wire fetching.
+`--max-wire-bytes` bounds protocol transfer. Costs separately report wire,
+decompressed bytes, objects and blobs. Symlink targets are not followed; LFS
+pointers and submodules are not hydrated. A pattern without `/` matches basenames;
+find patterns use Go path matching, not Git recursive `**`.
+
+`index --path` is selected-scope semantic indexing. `index --full` is an explicit
+complete-snapshot request, not a guarantee that budgets or unsupported members
+allow complete coverage. Only actually complete indexed snapshots support a
+complete semantic graph claim. Remote settings, hooks and project commands are
+never activated. Temporary materialization and accepted/indexed counts remain
+distinct. `index --limit` controls the number of chunks embedded by Potion Code
+(default 512, maximum 4096), with a five-second vector build cap. Check
+`semantic.complete` and `semantic.remaining_chunks` as well as file coverage.
+The scratch index and its vectors are removed at the end of the request.
+
+The CLI uses temporary Git objects on every call. It can retain scoped research
+and a private key for pagination. Cursors are isolated by owner, session,
+repository and authorization identity. `--no-retain` or denied retention
+disables cross-invocation continuation. Use only returned `coverage.next` tokens,
+with the same snapshot and semantic request; missing tokens do not promise
+resumability. Preserve incomplete/skipped/cost metadata after response bounding.
+Research forget is not a claim to erase separate remote object caches or exports.
 
 ## Companion skills and review
 

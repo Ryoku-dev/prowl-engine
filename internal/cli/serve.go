@@ -126,12 +126,17 @@ func (s *serveSource) close() {
 // newServeCmd advertises tools and serves memory without opening source state.
 func newServeCmd(version string) *cobra.Command {
 	var surfaceName string
+	var native mcpserver.NativeOptions
 	command := &cobra.Command{Use: "serve", Short: "Run the MCP server over stdio (launched by coding agents)", Hidden: true, RunE: func(cmd *cobra.Command, _ []string) error {
 		surface, err := mcpserver.ParseSurface(surfaceName)
 		if err != nil {
 			return err
 		}
 		requestContext := cmd.Context()
+		if cmd.Flags().Changed("session") {
+			requestContext = commandSession(cmd)
+		}
+		cmd.SetContext(requestContext)
 		b, err := openCommandBrain(cmd)
 		if err != nil {
 			return err
@@ -147,12 +152,22 @@ func newServeCmd(version string) *cobra.Command {
 			source.root = b.Workspace.Root
 		}
 		defer source.close()
-		srv := mcpserver.NewServerWithOptions(nil, nil, version, nil, nil, nil, mcpserver.ServerOptions{Surface: surface, Workspace: b.Workspace, Brain: b.Catalog, Root: source.root, Capabilities: capabilities, LoadSource: source.load})
+		srv := mcpserver.NewServerWithOptions(nil, nil, version, nil, nil, nil, mcpserver.ServerOptions{Surface: surface, Workspace: b.Workspace, Brain: b.Catalog, Root: source.root, Capabilities: capabilities, LoadSource: source.load, NativeStart: ".", Native: native})
 		if err := mcpserver.Serve(cmd.Context(), srv); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "closing") {
 			return err
 		}
 		return nil
 	}}
-	command.Flags().StringVar(&surfaceName, "mcp-surface", string(mcpserver.SurfaceLegacy), "MCP tool surface: legacy, core, or all")
+	command.Flags().StringVar(&surfaceName, "mcp-surface", string(mcpserver.SurfaceLegacy), "MCP tool surface: legacy, core, research, or all")
+	command.Flags().String("session", "", "Pin the exact host session, including an explicitly empty session")
+	command.Flags().BoolVar(&native.AllowPrivate, "native-allow-private", false, "Authorize explicit research/browser private-network requests (credential endpoints remain denied)")
+	command.Flags().BoolVar(&native.AllowStateChanges, "native-allow-state-changes", false, "Authorize explicit typed browser mutations")
+	command.Flags().BoolVar(&native.AllowProviderSearch, "native-allow-provider-search", false, "Authorize explicit provider searches; Brave uses the host PROWL_BRAVE_API_KEY")
+	command.Flags().BoolVar(&native.AllowLocalRepositories, "native-allow-local", false, "Authorize local repository exploration")
+	command.Flags().BoolVar(&native.AllowSSH, "native-allow-ssh", false, "Authorize SSH repository transport")
+	command.Flags().BoolVar(&native.AllowIndex, "native-allow-index", false, "Authorize explicit remote semantic indexing")
+	command.Flags().StringVar(&native.SearXNGEndpoint, "native-searxng-endpoint", "", "Host-selected SearXNG search endpoint")
+	command.Flags().StringVar(&native.ChromiumExecutable, "native-chromium-executable", "", "Host-selected Chromium executable; empty discovers an installed browser")
+	command.Flags().StringVar(&native.ObscuraExecutable, "native-obscura-executable", "", "Authorize this explicit Obscura executable; no inherited executable or fallback")
 	return command
 }

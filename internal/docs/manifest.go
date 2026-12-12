@@ -1,6 +1,7 @@
 package docs
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"sort"
@@ -9,13 +10,14 @@ import (
 // Source records one ingested documentation set. URL is set for crawled sites;
 // Path is set for local ingests.
 type Source struct {
-	Name        string `json:"name"`
-	Slug        string `json:"slug"`
-	URL         string `json:"url,omitempty"`
-	Path        string `json:"path,omitempty"`
-	AddedAt     string `json:"added_at"`
-	Pages       int    `json:"pages"`
-	Quarantined int    `json:"quarantined,omitempty"`
+	Name        string     `json:"name"`
+	Slug        string     `json:"slug"`
+	URL         string     `json:"url,omitempty"`
+	Path        string     `json:"path,omitempty"`
+	AddedAt     string     `json:"added_at"`
+	Pages       int        `json:"pages"`
+	Quarantined int        `json:"quarantined,omitempty"`
+	Coverage    CrawlStats `json:"coverage"`
 }
 
 // Manifest is the list of ingested sources in the global docs cache.
@@ -25,6 +27,19 @@ type Manifest struct {
 
 // LoadManifest reads the manifest, returning an empty one when absent.
 func LoadManifest(home string) (*Manifest, error) {
+	unlock, err := lockHome(context.Background(), home, false)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	root, err := activeRoot(home)
+	if err != nil {
+		return nil, err
+	}
+	return loadManifestAt(root)
+}
+
+func loadManifestAt(home string) (*Manifest, error) {
 	data, err := os.ReadFile(manifestPath(home))
 	if os.IsNotExist(err) {
 		return &Manifest{}, nil
@@ -36,24 +51,36 @@ func LoadManifest(home string) (*Manifest, error) {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, err
 	}
+	for i := range m.Sources {
+		if m.Sources[i].Coverage == (CrawlStats{}) {
+			m.Sources[i].Coverage.Reason = "coverage not recorded by earlier ingestion"
+		}
+	}
 	return &m, nil
 }
 
 // Save writes the manifest atomically.
 func (m *Manifest) Save(home string) error {
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		return err
-	}
-	sort.Slice(m.Sources, func(i, j int) bool { return m.Sources[i].Name < m.Sources[j].Name })
-	data, err := json.MarshalIndent(m, "", "  ")
+	unlock, err := lockHome(context.Background(), home, true)
 	if err != nil {
 		return err
 	}
-	tmp := manifestPath(home) + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+	defer unlock()
+	root, err := activeRoot(home)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, manifestPath(home))
+	return m.saveAt(root)
+}
+
+func (m *Manifest) saveAt(home string) error {
+	copy := Manifest{Sources: append([]Source(nil), m.Sources...)}
+	sort.Slice(copy.Sources, func(i, j int) bool { return copy.Sources[i].Name < copy.Sources[j].Name })
+	data, err := json.MarshalIndent(&copy, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicFile(manifestPath(home), append(data, '\n'), 0o600)
 }
 
 // Upsert replaces any source with the same name, else appends.

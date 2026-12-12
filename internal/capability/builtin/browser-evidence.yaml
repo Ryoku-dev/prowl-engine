@@ -1,0 +1,17 @@
+name: browser-evidence
+title: Read rendered browser evidence with explicit actions
+description: Discover installed backend candidates without launch, then inspect rendered top-level pages in an isolated profile; typed actions require explicit state-change authorization.
+triggers: [browser render, javascript page, browser screenshot, accessibility tree, chromium, obscura, browser automation]
+requires: [installed selected browser for reads, explicit URL and network access, research or all surface for MCP]
+outputs: [rendered page evidence, actual backend capabilities, partial coverage, bounded events, optional screenshot export]
+privacy: isolated private profile; no user tabs or cookies; explicit private-network and mutation opt-ins; no arbitrary JavaScript
+read_only: false
+version: "1"
+prompts: []
+resources: []
+tools: [browser]
+commands:
+  - prowl browser capabilities
+  - prowl browser read <url> --no-retain
+  - prowl browser read <url> --backend obscura --executable <path> --accessibility
+  - prowl browser read <url> --screenshot <file>

@@ -7,8 +7,8 @@ import (
 
 // The embedder model ships inside the binary: potion-code-16M is a frozen, pinned
 // static model (it never receives remote updates), so embedding it removes the
-// last setup step -- no download, no daemon, no cache, no network. Semantic code
-// search works the instant the binary runs, even fully offline.
+// last setup step -- no download, daemon or network. Its derived caches are
+// bounded and memory-only. Semantic code search works fully offline.
 //
 //go:embed models/potion-code-16M/model.safetensors
 var bundledMatrix []byte
@@ -27,6 +27,10 @@ var (
 func Load() (*Model, error) {
 	loadOnce.Do(func() {
 		loaded, loadErr = loadModel(bundledMatrix, bundledTokenizer)
+		if loaded != nil {
+			// The bundled bytes and engine revision are pinned by the binary.
+			loaded.identity = ModelName
+		}
 	})
 	return loaded, loadErr
 }

@@ -25,10 +25,6 @@ func newExploreCmd() *cobra.Command {
 		Short: "Index a repo you do not own into a scratch index, answer, then clean up",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := resolveFormat(cmd, cmd.OutOrStdout())
-			if err != nil {
-				return err
-			}
 			root, err := filepath.Abs(args[0])
 			if err != nil {
 				return err
@@ -82,15 +78,12 @@ func newExploreCmd() *cobra.Command {
 				res = overview
 			}
 
-			str, err := formatValue(res, format)
-			if err != nil {
-				return err
-			}
-			_, err = fmt.Fprintln(cmd.OutOrStdout(), str)
-			return err
+			return writeNative(cmd, res)
 		},
 	}
 	c.Flags().StringVar(&question, "question", "", "build a bounded, cited context packet for this question")
 	c.Flags().IntVar(&budgetTokens, "budget-tokens", 1800, "estimated token budget for --question")
+	nativeFlags(c)
+	addRemoteExploreCommands(c)
 	return c
 }

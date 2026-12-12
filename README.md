@@ -53,8 +53,31 @@ Bare `prowl` prints command help.
 Additional tools include scoped automatic observations, recoverable
 tool-output artifacts, documentation indexing, reviewed knowledge proposals,
 Git-aware review plans, typed dependency traversal, structural communities,
-UI sketches, and symbol history. `prowl serve` provides MCP over stdio, and
-`prowl lsp` provides editor navigation.
+UI sketches, and symbol history. Native evidence workflows add pinned remote
+repository exploration, historical Git source recovery, explicit HTTP/provider
+research, and isolated browser inspection. Discover only the relevant workflow:
+
+```sh
+prowl capabilities search "remote repository"
+prowl capabilities get explore-repository
+prowl explore open https://github.com/neur0map/prowl-engine.git --ref refs/heads/main
+prowl git search --ref HEAD --path internal --pattern cancellation
+prowl web fetch https://example.org --no-retain
+prowl browser capabilities
+```
+
+Git inspection, web, research and browser requests do not index project source
+or load a model. `explore index` explicitly loads Potion Code for a temporary
+remote index. Network and providers are explicit; browser actions and private-network
+access are separate opt-ins. Permitted temporary research is captured locally
+without init or manual save; snippets and rendered pages remain untrusted.
+Keep immutable commits, hashes and incomplete coverage with results. Remote
+search downloads whole blobs; selected indexing is not a complete graph.
+
+`prowl serve` provides MCP over stdio; `--mcp-surface research` selects the small
+optional native evidence surface, while core discovery stays lean.
+`prowl lsp` provides editor navigation. See [agent intelligence](docs/AGENT_INTELLIGENCE.md),
+[Git evidence](docs/GIT.md) and [context](docs/CONTEXT.md) for scope and recovery.
 
 See [agent intelligence](docs/AGENT_INTELLIGENCE.md) for complete-response
 budgets, automatic memory, native OMP/Claude hooks, and optional static companion

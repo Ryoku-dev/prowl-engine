@@ -46,6 +46,37 @@ Only explicit owner action may reenable retired memory with its current
 generation; forged origins and replayed corrections cannot revive it.
 `PROWL_LEARNING=off` disables automatic intake/recall, not explicit owner controls.
 
+## Temporary external research is separate
+
+Explicit `prowl web fetch`, provider search, browser reads and remote inspection
+can retain permitted external evidence automatically. `prowl research recall
+"<question>"`, `list` and `show <ref>` inspect this temporary store without
+source/model startup. With `show`, no hash returns metadata; a matching `--hash`
+plus `--representation text|raw --offset N --limit N` recovers exact bytes.
+Do not treat a snippet, rendered page, stale ref or search rank as verified truth.
+
+Retention defaults to 24 hours and is bounded by owner/worktree/exact session.
+No init or manual save is required. `--no-retain` makes explicit fresh reads
+stateless; it does not authorize old cache access. Memory-off, sensitive,
+excluded and automatic-learning-off policy deny automatic capture and cached
+research access. Network/providers remain explicit, and private network access
+needs a separate opt-in; secret filtering is heuristic, not complete prevention.
+
+`prowl research forget <ref>` recursively removes selected temporary descendants
+and linked automatic lessons; `prowl research clear` clears the exact current
+scope and blocks old in-flight work from resurrecting it. `maintain` retries
+pending purge work. Human-edited canonical survivors and pending operations are
+reported. Exports, screenshot files, backups and other processes are outside
+that deletion claim.
+
+`prowl research corroborate <ref> --summary <text> --evidence <json>` requires
+actual user-confirmed or test-passed evidence and current local source anchors.
+Evidence JSON uses lower snake_case fields and anchor `content_hash` values of
+`sha256:<hex>`. This creates only a labeled automatic lesson, never accepted
+policy or a durable note; session evidence cannot be broadened into project
+lessons. Use canonical
+brain feedback for a linked lesson. Automatic capture never promotes by itself.
+
 ## Optional promotion into reviewed policy
 
 Only when a decision should become accepted project knowledge:

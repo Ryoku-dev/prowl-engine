@@ -1,0 +1,19 @@
+name: research-evidence
+title: Fetch and recover temporary external research
+description: Explicitly fetch HTTP pages or select a search provider; automatically retain permitted results locally and recover exact hash-bound windows without source or model startup.
+triggers: [web search, fetch url, external research, recall research, cached page, forget research, search snippets]
+requires: [explicit URL or public provider query for network work, recognized owner for retained evidence, research or all surface for MCP]
+outputs: [external-untrusted evidence, qualified research refs, hashes, expiry, bounded recovery]
+privacy: explicit network/provider; no implicit source upload; exact owner/session retention; no-retain fresh reads need no project
+read_only: false
+version: "1"
+prompts: []
+resources: []
+tools: [research]
+commands:
+  - prowl web fetch <url> --no-retain
+  - prowl web search <query> --provider brave
+  - prowl web search <query> --provider searxng --endpoint <url>
+  - prowl research recall <query>
+  - prowl research show <ref> --hash <sha256> --representation text --offset 0 --limit 4096
+  - prowl research forget <ref>

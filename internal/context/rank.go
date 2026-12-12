@@ -21,6 +21,9 @@ type Candidate struct {
 	LowSignalClass  string
 	SymbolMatch     bool
 	PathMatch       bool
+	// IncompleteStructure means upstream returned only part of a required unit.
+	// Pack omits it with a cited recovery route rather than presenting clipped code.
+	IncompleteStructure bool
 }
 
 // SemanticReranker optionally assigns normalized relevance scores. Implementations

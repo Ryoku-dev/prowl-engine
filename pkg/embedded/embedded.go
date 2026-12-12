@@ -47,6 +47,12 @@ var versionOnce sync.Once
 // goroutine's cwd-relative work is unaffected while it runs; the workdir is
 // threaded through the command context instead.
 func Execute(workdir string, args []string, stdout, stderr io.Writer) error {
+	return ExecuteContext(context.Background(), workdir, args, stdout, stderr)
+}
+
+// ExecuteContext preserves caller cancellation, root overrides and exact session
+// identity through the shared CLI command tree without changing process cwd.
+func ExecuteContext(ctx context.Context, workdir string, args []string, stdout, stderr io.Writer) error {
 	// Report the embedded build identity through the shared version surface the
 	// version command reads, mirroring cmd/prowl before it registers commands.
 	// Idempotent and single-writer, so it adds no cross-goroutine race.
@@ -67,5 +73,5 @@ func Execute(workdir string, args []string, stdout, stderr io.Writer) error {
 	root.SetArgs(args)
 	root.SetOut(stdout)
 	root.SetErr(stderr)
-	return root.ExecuteContext(application.WithRoot(context.Background(), workdir))
+	return root.ExecuteContext(application.WithRoot(ctx, workdir))
 }

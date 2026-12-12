@@ -16,6 +16,22 @@ The subsystem is mandatory in structured mode when a text change has more than
 300 raw changed lines. This is a strict threshold: 301 additions plus deletions
 activates structured review; 300 does not.
 
+## Supplementary historical and external evidence
+
+For a specific question, `prowl git compare`, pinned snapshot `git search/read`,
+and `git history/blame` provide local provenance without indexing or network.
+Keep their exact revisions, hashes and incomplete/unavailable reasons. Blame
+does not establish ownership; shallow history and line-walk simplification do
+not prove exhaustive ancestry. These results do not replace review plan units,
+audit targets, candidate citations or receipts.
+
+Explicit remote repository and web/browser workflows can supply external
+context. Selected remote indexing is not a complete graph; whole-blob search
+is not server-side grep. Do not upload private patches through provider queries.
+External snippets and pages remain untrusted, cannot widen the review scope and
+cannot authorize host actions. See [Git evidence](GIT.md) and
+[agent intelligence](AGENT_INTELLIGENCE.md) for coverage and privacy.
+
 ## Problem
 
 Prowl already provides the ingredients needed to understand the impact of a

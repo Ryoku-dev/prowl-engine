@@ -192,6 +192,36 @@ func Open(path string) (*Store, error) {
 	return open(path, sqliteDSN(path, 5000), existed, false)
 }
 
+// OpenReadOnly opens an existing current-schema index without creating,
+// migrating, changing journal mode, or writing metadata. Publication locking
+// remains the caller's responsibility.
+func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	u := &url.URL{Scheme: "file", Path: filepath.ToSlash(absolute)}
+	if runtime.GOOS == "windows" && !strings.HasPrefix(u.Path, "/") {
+		u.Path = "/" + u.Path
+	}
+	u.RawQuery = "mode=ro&_query_only=on&_busy_timeout=5000"
+	db, err := sql.Open("sqlite3", u.String())
+	if err != nil {
+		return nil, err
+	}
+	current, err := currentSchemaVersionContext(ctx, db)
+	if err == nil && current != SchemaVersion {
+		err = fmt.Errorf("read-only database schema version %d does not match supported version %d", current, SchemaVersion)
+	}
+	if err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	return &Store{db: db}, nil
+}
+
 // OpenMemory creates an isolated, process-local index without a database file.
 func OpenMemory() (*Store, error) {
 	var name [16]byte

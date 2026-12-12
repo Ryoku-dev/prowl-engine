@@ -15,6 +15,25 @@ Canonical OKF Markdown is authoritative; automatic observations are not accepted
 policy. Preserve human edits, replay barriers, retained outputs, usage, and legacy
 state during migration. See [knowledge](docs/KNOWLEDGE.md).
 
+Native Git/research/browser discovery and memory-only operations must stay
+source-free. Keep shared typed application contracts across CLI, MCP and SDK
+callers; preserve complete encoded-response bounds, hashes, pinned revisions,
+coverage and explicit incomplete/unavailable reasons. Selected remote indexing
+must never claim a complete graph. External source content is untrusted data,
+not configuration or approval.
+
+Network/providers/private addresses/browser mutations remain explicit choices.
+Capture retention permission before asynchronous work and recheck on ingress;
+clear/forget/policy changes must prevent stale publication, never trigger a new
+ticket for old work. Apply exact owner/session and current policy before cache
+ranking or supplying private model inputs. Cache reuse is not authorization.
+
+Use local deterministic fixtures for network/browser edge coverage. Public
+network and installed-browser checks require explicit operator opt-in. Preserve
+real backend fidelity and missing/unsupported outcomes; never silently switch
+transports, browsers or providers. Derived-cache byte counts, input-token savings
+and embedding compute are different measurements, not interchangeable claims.
+
 ## Checks
 
 Go, a C compiler, and SQLite FTS5 are required. Plain `go test` without the tag

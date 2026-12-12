@@ -42,7 +42,15 @@ func newAgentCmd(version string) *cobra.Command {
 			return err
 		}
 		defer b.Close()
-		brief := agentBoot{Tool: "prowl", Version: version, IndexState: "deferred", Commands: []string{"context search <question>", "find <symbol>", "def <symbol-or-id>", "brain recall <question>", "brain show <ref>", "git status", "git preflight --help", "traverse <path>", "orient"}, Memory: []bootMemory{}, Notice: brainNotice + " Zero-init: code queries lazily index this recognized project. Bootstrap starts no model/helper and opens no source database. Reviewed setup is optional: prowl init."}
+		brief := agentBoot{
+			Tool: "prowl", Version: version, IndexState: "deferred", Memory: []bootMemory{},
+			Commands: []string{
+				"capabilities search <intent>", "context search <question>", "find <symbol>", "def <symbol-or-id>",
+				"brain recall <question>", "brain show <ref>", "research recall <query>",
+				"git status", "git preflight --help", "traverse <path>", "orient",
+			},
+			Notice: brainNotice + " Code queries index on demand. Boot opens no source DB or model. Use capabilities for remote Git, web and browser tools.",
+		}
 		if b.Owner.ProjectID == "" {
 			brief.IndexState = "unattached"
 			brief.Recovery = "prowl brain projects attach PATH"
