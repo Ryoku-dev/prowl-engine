@@ -148,7 +148,7 @@ func TestOwnerModelProfilesBoundedScopedAndPolicyGated(t *testing.T) {
 
 func TestOwnerModelDiskClearKeepsSiblingSession(t *testing.T) {
 	root, state := cacheContextFixture(t)
-	options := ModelCacheOptions{Directory: t.TempDir(), Key: []byte(strings.Repeat("k", 32))}
+	options := ModelCacheOptions{Directory: filepath.Join(t.TempDir(), "cache"), Key: []byte(strings.Repeat("k", 32))}
 	ctx := WithModelCache(WithSession(context.Background(), "one"), options)
 	profiles, err := newModelProfiles(ctx, state)
 	if err != nil {

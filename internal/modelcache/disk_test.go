@@ -15,6 +15,9 @@ import (
 
 func diskFixture(t *testing.T, directory, scope string, allowed func(context.Context) bool, entries int, maxBytes int64) *Disk {
 	t.Helper()
+	if err := os.Chmod(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
 	d, err := OpenDisk(context.Background(), DiskOptions{Directory: directory, Scope: scope, Key: bytes.Repeat([]byte{7}, 32), Allowed: allowed, MaxEntries: entries, MaxBytes: maxBytes, TTL: time.Minute})
 	if err != nil {
 		t.Fatal(err)

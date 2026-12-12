@@ -5,6 +5,7 @@ package embed
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -14,7 +15,7 @@ import (
 
 func TestStaticCacheOptionalDiskRecoveryAndClear(t *testing.T) {
 	ctx := context.Background()
-	disk, err := modelcache.OpenDisk(ctx, modelcache.DiskOptions{Directory: t.TempDir(), Scope: "owner/worktree/session", Key: bytes.Repeat([]byte{9}, 32), Allowed: func(context.Context) bool { return true }, MaxEntries: 8, MaxBytes: 4096, TTL: time.Minute})
+	disk, err := modelcache.OpenDisk(ctx, modelcache.DiskOptions{Directory: filepath.Join(t.TempDir(), "cache"), Scope: "owner/worktree/session", Key: bytes.Repeat([]byte{9}, 32), Allowed: func(context.Context) bool { return true }, MaxEntries: 8, MaxBytes: 4096, TTL: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -161,6 +161,31 @@ func TestManagedMigrationRefusesFutureBeforeDestinationOrLegacyWrites(t *testing
 	}
 }
 
+func TestLegacyPreflightWithAliasedTempParent(t *testing.T) {
+	isolateBrain(t)
+	legacy, _, db := legacyStore(t, t.TempDir())
+	temp := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "tmp")
+	if err := os.Symlink(temp, alias); err != nil {
+		t.Skipf("cannot create temporary directory alias: %v", err)
+	}
+	t.Setenv("TMPDIR", alias)
+	t.Setenv("TMP", alias)
+	t.Setenv("TEMP", alias)
+	if err := preflightLegacy(context.Background(), legacy.DB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE meta SET value=? WHERE key='schema_version'`, strconv.Itoa(store.SchemaVersion+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := preflightLegacy(context.Background(), legacy.DB); err == nil || !strings.Contains(err.Error(), "newer than supported") {
+		t.Fatalf("missed WAL-only schema through temporary directory alias: %v", err)
+	}
+	if entries, err := os.ReadDir(temp); err != nil || len(entries) != 0 {
+		t.Fatalf("preflight left temporary data: %v, %v", entries, err)
+	}
+}
+
 func TestManagedMigrationRefusesFutureCommittedOnlyInWALWithoutSourceWrites(t *testing.T) {
 	for _, shm := range []string{"present", "absent", "empty"} {
 		t.Run(shm, func(t *testing.T) {

@@ -41,7 +41,7 @@ func TestHostileTreeNamesNeverEscapeMaterialization(t *testing.T) {
 			if !errors.Is(err, ErrUnsafePath) || got.Coverage.Complete {
 				t.Fatalf("accepted tree name %q: %#v %v", name, got, err)
 			}
-			parent := t.TempDir()
+			parent := filepath.Join(t.TempDir(), "scratch")
 			materialized, err := repo.Materialize(context.Background(), MaterializeRequest{Full: true, ScratchDir: parent})
 			if !errors.Is(err, ErrUnsafePath) || materialized.Directory != "" {
 				t.Fatalf("unsafe materialization %#v %v", materialized, err)

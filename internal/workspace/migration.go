@@ -208,7 +208,13 @@ func preflightLegacySource(ctx context.Context, path string) (result os.FileInfo
 	}
 	inspectionPath := path
 	if needsSnapshot {
-		dir, err := os.MkdirTemp("", "prowl-legacy-preflight-")
+		// macOS commonly aliases /var to /private/var. Resolve only the
+		// system temp parent, never the supplied database or its sidecars.
+		tempRoot, err := canonicalDirectory(os.TempDir())
+		if err != nil {
+			return nil, err
+		}
+		dir, err := os.MkdirTemp(tempRoot, "prowl-legacy-preflight-")
 		if err != nil {
 			return nil, err
 		}

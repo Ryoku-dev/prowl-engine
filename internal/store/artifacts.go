@@ -80,9 +80,6 @@ func (s *Store) PutArtifactScopes(ctx context.Context, scopes []string, artifact
 	if maxItems < 1 || maxBytes < 1 || artifact.Bytes < 0 {
 		return errors.New("invalid output retention limits")
 	}
-	if err := s.EnsureArtifacts(ctx); err != nil {
-		return err
-	}
 	if artifact.Bytes > maxBytes {
 		return errors.New("output exceeds the artifact retention byte limit")
 	}
@@ -94,10 +91,14 @@ func (s *Store) PutArtifactScopes(ctx context.Context, scopes []string, artifact
 		}
 		defer tx.Rollback()
 	}
-	// Acquire the SQLite writer reservation before reading for a conflict.
-	// A deferred read-then-write transaction cannot safely upgrade under WAL
-	// when another output writer commits between the two operations.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM output_artifacts WHERE 0`); err != nil {
+	// Reserve the WAL writer on a trigger-free table. Preparing a write on
+	// output_artifacts can read FTS metadata before the writer lock is held,
+	// leaving a stale read snapshot that SQLite cannot upgrade.
+	if _, err := tx.ExecContext(ctx, `UPDATE meta SET value=value WHERE 0`); err != nil {
+		return err
+	}
+	writer := Store{db: s.db, tx: tx}
+	if err := writer.EnsureArtifacts(ctx); err != nil {
 		return err
 	}
 	var existingScope string
