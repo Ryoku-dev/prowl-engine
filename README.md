@@ -1,126 +1,125 @@
 # Prowl Engine
 
-Local code intelligence, indexing, and cited context for coding agents and editors,
-with a private automatic global brain for observations and durable notes.
+**Find the code behind a question, see what depends on it, and give your coding agent the relevant lines.**
 
-Prowl incrementally indexes source files into per-worktree managed SQLite indexes
-with FTS5 and sqlite-vec. The bundled `potion-code-16M` model provides semantic
-search in-process without credentials, downloads, a neural runtime, or a service.
+Prowl is a local search and navigation tool for developers, editors and coding agents. Ask where checkout rounds tax, for example, and you can go from a search result to the calculation, its callers and the test worth running. Each step points back to source you can inspect.
 
-## Build
+[Install](#install) · [Try an example](#follow-a-change-from-question-to-test) · [Connect an agent](#connect-an-agent-or-editor) · [Privacy](#what-stays-on-your-machine) · [Releases](https://github.com/neur0map/prowl-engine/releases)
 
-```sh
-git clone https://github.com/neur0map/prowl-engine.git
-cd prowl-engine
-CGO_ENABLED=1 go build -tags sqlite_fts5 -o prowl ./cmd/prowl
-```
+## Start in a project
 
-Go and a C compiler are required. Use the Go version in `go.mod`.
-
-## Use
+Run these commands from a Git repository or a folder with a supported project manifest.
 
 ```sh
-cd /path/to/project
-prowl git status
-prowl agent boot
 prowl overview
-prowl search "how is authentication validated"
-prowl find ValidateToken
-prowl def ValidateToken
-prowl references ValidateToken
-prowl outline internal/auth/service.go
-prowl impact internal/auth/service.go
-prowl peek internal/auth/service.go:40-90
-prowl context search "authentication flow"
-prowl brain status
-prowl brain recall "authentication"
-prowl learn recall "authentication"
-prowl traverse internal/auth/service.go --depth 2
-prowl orient
-prowl changed
-prowl wip
-prowl doctor
+prowl search "where are request timeouts handled?"
+prowl context search "where are request timeouts handled?" --response-bytes 8192
 ```
 
-Recognized Git repositories, linked worktrees, and supported manifest projects
-work without `prowl init` or a project-local `.prowl` source cache. The first code
-query indexes the current project; subsequent code queries refresh changed files.
-Bootstrap and memory-only requests do not index source or load a model.
-Results carry file and line citations. TOON is the default agent-facing output;
-use `--json` for parsing scripts, or `--format human` / `--format markdown`.
-Bare `prowl` prints command help.
+The first command maps the project. The second combines text matches with similarity in meaning. The third collects relevant excerpts and file locations in a reply capped at 8,192 bytes. Change the question to match your project.
 
-Additional tools include scoped automatic observations, recoverable
-tool-output artifacts, documentation indexing, reviewed knowledge proposals,
-Git-aware review plans, typed dependency traversal, structural communities,
-UI sketches, and symbol history. Native evidence workflows add pinned remote
-repository exploration, historical Git source recovery, explicit HTTP/provider
-research, and isolated browser inspection. Discover only the relevant workflow:
+The first code query builds a local index. Later queries refresh changed files. The bundled [Potion Code model](https://huggingface.co/minishlab/potion-code-16M) runs inside Prowl, so local search works offline without an API key or a background service. Use `prowl init` for optional integration setup. A folder without a recognizable project marker can be attached with `prowl brain projects attach .`.
+
+## Install
+
+**Linux and macOS** · x86-64 and ARM64
 
 ```sh
-prowl capabilities search "remote repository"
-prowl capabilities get explore-repository
-prowl explore open https://github.com/neur0map/prowl-engine.git --ref refs/heads/main
-prowl git search --ref HEAD --path internal --pattern cancellation
-prowl web fetch https://example.org --no-retain
-prowl browser capabilities
+curl -fsSL https://raw.githubusercontent.com/neur0map/prowl-engine/main/install.sh -o install-prowl.sh
+sh install-prowl.sh
+export PATH="$HOME/.local/bin:$PATH"
+prowl --version
 ```
 
-Git inspection, web, research and browser requests do not index project source
-or load a model. `explore index` explicitly loads Potion Code for a temporary
-remote index. Network and providers are explicit; browser actions and private-network
-access are separate opt-ins. Permitted temporary research is captured locally
-without init or manual save; snippets and rendered pages remain untrusted.
-Keep immutable commits, hashes and incomplete coverage with results. Remote
-search downloads whole blobs; selected indexing is not a complete graph.
+**Windows** · x64, in PowerShell
 
-`prowl serve` provides MCP over stdio; `--mcp-surface research` selects the small
-optional native evidence surface, while core discovery stays lean.
-`prowl lsp` provides editor navigation. See [agent intelligence](docs/AGENT_INTELLIGENCE.md),
-[Git evidence](docs/GIT.md) and [context](docs/CONTEXT.md) for scope and recovery.
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/neur0map/prowl-engine/main/install.ps1 -OutFile install-prowl.ps1
+.\install-prowl.ps1
+$env:Path = "$HOME\.local\bin;$env:Path"
+prowl --version
+```
 
-See [agent intelligence](docs/AGENT_INTELLIGENCE.md) for complete-response
-budgets, automatic memory, native OMP/Claude hooks, and optional static companion
-models. External generation/reranking helpers are explicit opt-ins; finding an
-installed agent does not invoke it. No gateway or background service is required.
+The [shell installer](install.sh) and [PowerShell installer](install.ps1) verify the stable download against its SHA-256 checksum and install into `.local/bin` under your home folder. Add that folder to your permanent `PATH` for future shells. Use `prowl update` for a standalone installation. If another app or package manager supplied Prowl, update through it.
 
-The global brain retains minimized observations locally, consolidates useful
-evidence, and applies feedback, freshness, expiry, and retirement. This is
-self-improving observational retrieval, not model-weight training, autonomous
-source editing, or accepted policy generation. Cross-project sharing is off by
-default; `PROWL_LEARNING=off` opts out of automatic learning.
+## Follow a change from question to test
 
-See [the global brain and knowledge guide](docs/KNOWLEDGE.md) for stable
-project/worktree identities, explicit cross-project scope, canonical editable OKF
-Markdown, optional Obsidian binding, privacy controls, and honest deletion limits.
-`prowl init` remains optional explicit setup; `prowl knowledge init` only creates
-an optional reviewed OKF bundle. Neither is a memory prerequisite.
+Someone reports that a cart total is off by a cent. You want to know whether tax is rounded once for the whole order or separately for each item.
 
-For agent Git workflows, [Git controls](docs/GIT.md) covers bounded status,
-exact staged-candidate preflights, host-declared task paths, and explicit
-publication gates. These commands need no source index and never mutate Git.
-Agent-facing output stays TOON by default; use `--json` for JSON-parsing scripts.
+<details>
+<summary>Try it in a temporary copy of the included TypeScript example</summary>
 
-## Recovered intelligence work
-
-`consolidation/` retains additional implementations and language-analysis fixes
-recovered from Hyakki, Rashin, and legacy embedded Prowl. The active engine now
-includes the recovered parser/module-resolution, canonical source-snapshot,
-Unicode normalization, embedded refresh/watch, citation-proof, and rollback
-improvements. Other variants remain reference sources; model files and upstream
-license notices are retained.
-
-## Development
+On Linux or macOS, run this in a fresh shell. The example has its own project manifest. Prowl can inspect it without Node or any project dependencies.
 
 ```sh
-CGO_ENABLED=1 go build -tags sqlite_fts5 ./cmd/prowl
-CGO_ENABLED=1 go test -tags sqlite_fts5 ./internal/parse/... ./internal/query/...
+cd "$(mktemp -d)"
+git clone --depth 1 https://github.com/neur0map/prowl-engine.git
+cp -R prowl-engine/testdata/workbench/ts-checkout checkout
+cd checkout
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [architecture](docs/ARCHITECTURE.md),
-and the context, knowledge, and review guides under `docs/`.
+</details>
 
-## License
+| Question | Command | What you find |
+| --- | --- | --- |
+| Where is tax calculated? | `prowl search "where is tax rounded"` | [The checkout module](testdata/workbench/ts-checkout/src/checkout.ts) and its test. |
+| What does the calculation do? | `prowl def checkout` | [Lines 9 to 13](testdata/workbench/ts-checkout/src/checkout.ts#L9-L13) multiply the subtotal by the tax rate, then round once. |
+| Who calls it? | `prowl references checkout` | [A call on line 7](testdata/workbench/ts-checkout/src/checkout.test.ts#L7) with two items and a 10% tax rate. |
+| What depends on the cart? | `prowl impact src/cart.ts` | The checkout module imports it directly. |
+| Which test should I run? | `prowl tests src/checkout.ts` | [The checkout test](testdata/workbench/ts-checkout/src/checkout.test.ts) checks the subtotal, tax and total. |
 
-MIT. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). Original upstream
-copyright and third-party licenses remain intact.
+There is a gap in that test. Two items at 500 cents each produce an even 100 cents of tax. Try two items at 5 cents each instead. At 10%, rounding the order gives **1 cent** of tax. Rounding each item first would give **2 cents**. That is a useful regression case to add.
+
+References and test suggestions come from static analysis. Aliases, dynamic calls and repeated names can obscure a match. When a name is ambiguous, use `prowl find subtotalCents` and pass the function's numeric ID to `prowl def`.
+
+## What else can I do?
+
+| Your goal | Start with | What it gives you |
+| --- | --- | --- |
+| Join an unfamiliar project | `prowl orient` or `prowl graph` | Related groups of files, entry points and an interactive dependency map. |
+| Read one part of a large file | `prowl outline src/cart.ts` then `prowl peek src/cart.ts:7-9` | Signatures and line ranges, followed by just the selected source. |
+| Understand a change | `prowl git status`, `prowl changed`, `prowl review plan` | [Git state](docs/GIT.md), likely affected files and a [review plan](docs/REVIEW.md) split into manageable pieces. |
+| Resume earlier work | `prowl brain recall "checkout"` | [Project memory](docs/KNOWLEDGE.md), including relevant observations and notes. Reviewed project guidance is managed separately with `prowl knowledge`. |
+| Reuse a long build log | `prowl artifacts ingest < build.log` then `prowl artifacts search "error"` | A private, expiring copy of output you supplied on standard input, searchable without rerunning the build. |
+| Look beyond the project | `prowl capabilities search "remote repository"` | Commands for [inspecting a pinned revision](docs/AGENT_INTELLIGENCE.md), searching docs, fetching pages and inspecting an isolated browser. |
+| Check context size | `prowl status` or `prowl bench` | [Estimates](docs/TOKENS.md) comparing compact answers with reading the cited files. Actual provider usage depends on the agent and model. |
+
+Run `prowl --help` to browse commands. Add `--format human` for terminal reading, `--json` for scripts or `--format markdown` for reports.
+
+## Connect an agent or editor
+
+- **Coding agents** can run `prowl agent boot` to see available tools and scoped memory before reading source. Use `prowl context search` for one question or `prowl batch` to share a [response budget](docs/CONTEXT.md) across several.
+- **MCP clients** can start `prowl serve --mcp-surface core` over standard input and output. Set the working directory to your project. A typical client configuration looks like this.
+
+```json
+{
+  "mcpServers": {
+    "prowl": {
+      "command": "prowl",
+      "args": ["serve", "--mcp-surface", "core"]
+    }
+  }
+}
+```
+
+- **Editors** can launch `prowl lsp` as a language server for source navigation.
+- **Agent skills** are available for Claude, OMP, Pi, Hermes, OpenClaw and Prowl Legacy. Run `prowl skills` to preview destinations and choose whether to install. For a single client, use `prowl skills --clients omp`.
+
+## What stays on your machine?
+
+Prowl stores source indexes locally and keeps a separate index for each Git worktree. Local memory is enabled by default. Sharing reusable observations across projects is off by default. Optional web searches, remote repositories, external helpers and extra model downloads involve separate choices.
+
+- Inspect what Prowl knows with `prowl brain status`, `prowl brain projects` and `prowl brain policy`.
+- Set `PROWL_LEARNING=off` before running Prowl to disable automatic learning and recall. Existing data remains until you explicitly remove it.
+- See [storage, privacy and deletion](docs/KNOWLEDGE.md#privacy-and-opt-out) before retaining sensitive tool output, exporting notes or connecting an Obsidian vault.
+
+## Build from source
+
+Install Go 1.26.4 or later and a C toolchain. From the repository root, build with SQLite full-text search enabled.
+
+```sh
+CGO_ENABLED=1 go build -tags sqlite_fts5 -o prowl ./cmd/prowl
+./prowl --version
+```
+
+[Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Release channels](docs/VERSIONING.md) · [Reference sources](consolidation/README.md) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)
