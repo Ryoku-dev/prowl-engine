@@ -27,13 +27,7 @@ jobs:
 
       # gofmt is the cheapest gate, so it runs first and fails fast.
       - name: gofmt
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "These files are not gofmt-clean:"
-            echo "$unformatted"
-            exit 1
-          fi
+        run: scripts/check-gofmt.sh
 
       # The SQLite driver needs cgo and the sqlite_fts5 build tag; a plain
       # go build/test is not a valid check for this project.

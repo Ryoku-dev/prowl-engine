@@ -103,9 +103,11 @@ jobs:
             version="$current"
           fi
 
-          echo "version=v${version}" >> "$GITHUB_OUTPUT"
-          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
-          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=v${version}"
+            echo "channel=${channel}"
+            echo "publish=${publish}"
+          } >> "$GITHUB_OUTPUT"
           echo "resolved v${version} on ${{ github.ref_name }} (channel=${channel}, publish=${publish})"
 
       - name: Commit the bump
@@ -144,11 +146,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: gofmt
-        run: |
-          unformatted=$(gofmt -l .)
-          if [ -n "$unformatted" ]; then
-            echo "These files are not gofmt-clean:"; echo "$unformatted"; exit 1
-          fi
+        run: scripts/check-gofmt.sh
       - name: vet
         run: CGO_ENABLED=1 go vet -tags sqlite_fts5 ./...
       - name: test
@@ -169,13 +167,13 @@ jobs:
           - runner: ubuntu-24.04-arm
             target: linux-arm64
             output: prowl-linux-arm64
-          - runner: macos-14
+          - runner: macos-latest
             target: darwin-arm64
             output: prowl-darwin-arm64
           # darwin-amd64 has no Intel macOS runner that reliably schedules, so
           # it is cross-built on the arm64 runner (the macOS SDK is universal)
           # and not executed here.
-          - runner: macos-14
+          - runner: macos-latest
             target: darwin-amd64
             output: prowl-darwin-amd64
             goarch: amd64
