@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Linux downloads are now self-contained, so they start on Void, Debian and
+  older Ubuntu and Fedora releases. They used to need a newer glibc than those
+  systems have.
 - Add native remote repository tree, find, batched read, search, refs, log and
   explicit selected/full indexing with immutable commits, hashes, honest partial
   coverage and transfer costs. Whole-blob scans are not byte-range fetching;

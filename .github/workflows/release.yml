@@ -198,9 +198,19 @@ jobs:
           arch="${{ matrix.goarch }}"
           [ -n "$arch" ] && export GOARCH="$arch"
           commit=$(git rev-parse HEAD)
-          go build -tags sqlite_fts5 -trimpath \
-            -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${commit}" \
-            -o "$OUTPUT" ./cmd/prowl
+          tags=sqlite_fts5
+          ldflags="-s -w -X main.version=${VERSION} -X main.commit=${commit}"
+          # A dynamic build needs the runner's own glibc, which is newer than the
+          # one on Void, Debian or an older Ubuntu. Static runs on all of them.
+          if [[ $OUTPUT == prowl-linux-* ]]; then
+            tags+=,netgo,osusergo
+            ldflags+=" -linkmode external -extldflags '-static'"
+          fi
+          go build -tags "$tags" -trimpath -ldflags "$ldflags" -o "$OUTPUT" ./cmd/prowl
+          if [[ $OUTPUT == prowl-linux-* ]] && readelf -l "$OUTPUT" | grep -q INTERP; then
+            echo "$OUTPUT still needs the runner's C library" >&2
+            exit 1
+          fi
           shasum -a 256 "$OUTPUT" > "$OUTPUT.sha256"
           # Compatibility asset: installs released under the old prowl-agent name
           # self-update by a fixed filename. Publish a byte-identical copy (and its
