@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -158,6 +159,51 @@ func TestManagedMigrationRefusesFutureBeforeDestinationOrLegacyWrites(t *testing
 	}
 	if _, err := os.Stat(w.Derived); !os.IsNotExist(err) {
 		t.Fatalf("explicit ensure prepared future destination: %v", err)
+	}
+}
+
+func TestLegacyPreflightFullTempRetriesWithWAL(t *testing.T) {
+	isolateBrain(t)
+	legacy, _, db := legacyStore(t, t.TempDir())
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("LOCALAPPDATA", cache)
+	if dir, err := os.UserCacheDir(); err != nil || dir != cache {
+		t.Skip("cannot redirect the platform cache directory")
+	}
+	var attempts []string
+	inspect := func(dir string) (os.FileInfo, error) {
+		attempts = append(attempts, dir)
+		if dir == os.TempDir() {
+			return nil, &os.PathError{Op: "write", Path: "index.db-wal", Err: syscall.ENOSPC}
+		}
+		return inspectLegacySource(context.Background(), legacy.DB, dir)
+	}
+	if info, err := withPreflightTemp(inspect); err != nil || info == nil {
+		t.Fatalf("usable WAL failed with full temp directory: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE meta SET value=? WHERE key='schema_version'`, strconv.Itoa(store.SchemaVersion+1)); err != nil {
+		t.Fatal(err)
+	}
+	before := sourceBytes(t, legacy.Path)
+	attempts = nil
+	_, err := withPreflightTemp(inspect)
+	if !reflect.DeepEqual(attempts, []string{os.TempDir(), cache}) || err == nil || !strings.Contains(err.Error(), "newer than supported") {
+		t.Fatalf("attempts %v missed the future WAL schema: %v", attempts, err)
+	}
+	if entries, err := os.ReadDir(cache); err != nil || len(entries) != 0 || !reflect.DeepEqual(before, sourceBytes(t, legacy.Path)) {
+		t.Fatalf("fallback left temporary data or changed its source: %v, %v", entries, err)
+	}
+}
+
+func TestLegacyPreflightDoesNotRetryOtherErrors(t *testing.T) {
+	attempts := 0
+	_, err := withPreflightTemp(func(string) (os.FileInfo, error) {
+		attempts++
+		return nil, boundedio.ErrChangedIdentity
+	})
+	if attempts != 1 || !errors.Is(err, boundedio.ErrChangedIdentity) {
+		t.Fatalf("unexpected retry or error: attempts=%d, err=%v", attempts, err)
 	}
 }
 

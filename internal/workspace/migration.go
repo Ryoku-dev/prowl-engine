@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/neur0map/prowl/internal/boundedio"
 	"github.com/neur0map/prowl/internal/store"
@@ -122,7 +123,32 @@ func preflightLegacy(ctx context.Context, path string) error {
 // SQLite mode=ro still writes reader marks to SHM and may create WAL/SHM for a
 // closed WAL database. Inspect a stable private copy when a journal exists;
 // immutable is safe only when there are no journal contents to observe.
-func preflightLegacySource(ctx context.Context, path string) (result os.FileInfo, err error) {
+func preflightLegacySource(ctx context.Context, path string) (os.FileInfo, error) {
+	return withPreflightTemp(func(dir string) (os.FileInfo, error) {
+		return inspectLegacySource(ctx, path, dir)
+	})
+}
+
+func withPreflightTemp(inspect func(string) (os.FileInfo, error)) (os.FileInfo, error) {
+	// A large WAL can exhaust a small tmpfs. Retry from fresh descriptors
+	// after the first snapshot is gone, keeping the same source checks.
+	temp := os.TempDir()
+	info, err := inspect(temp)
+	if !errors.Is(err, syscall.ENOSPC) {
+		return info, err
+	}
+	cache, cacheErr := os.UserCacheDir()
+	if cacheErr != nil || !filepath.IsAbs(cache) || filepath.Clean(temp) == filepath.Clean(cache) {
+		return nil, err
+	}
+	info, retryErr := inspect(cache)
+	if retryErr != nil {
+		return nil, errors.Join(err, retryErr)
+	}
+	return info, nil
+}
+
+func inspectLegacySource(ctx context.Context, path, scratch string) (result os.FileInfo, err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("preflight legacy database %s: %w", path, err)
@@ -210,7 +236,7 @@ func preflightLegacySource(ctx context.Context, path string) (result os.FileInfo
 	if needsSnapshot {
 		// macOS commonly aliases /var to /private/var. Resolve only the
 		// system temp parent, never the supplied database or its sidecars.
-		tempRoot, err := canonicalDirectory(os.TempDir())
+		tempRoot, err := canonicalDirectory(scratch)
 		if err != nil {
 			return nil, err
 		}
